@@ -48,6 +48,9 @@ pub(super) fn svg(page: &PageScan) -> String {
             | ConnectionKind::RasterCourseContact
             | ConnectionKind::RecessedStockContact
             | ConnectionKind::RasterCornerSeat
+            | ConnectionKind::RasterTransverseSeat
+            | ConnectionKind::RasterInterruptedCornerSeat
+            | ConnectionKind::BearingStockContact
             | ConnectionKind::MaskedStockContact => ("#0f766e", true),
             _ => ("#008575", false),
         };

@@ -1,7 +1,15 @@
 //! Interpret visible straight strokes in a bounded coloured PDF tiling pattern.
-use super::{Content, Dictionary, Mat, Pdf, Point, Subpath, dict, num, numbers, obj, resource};
-use crate::placement::insulation::{MAX_STROKES, batting, rectangle};
+use super::visibility::VisibleFills;
+use super::{
+    Content, Dictionary, MAX_ITEMS, Mat, Pdf, Point, Rect, Subpath, dict, num, numbers, obj,
+    resource,
+};
+use crate::placement::insulation::{MAX_STROKES, MaterialTile, batting, rectangle};
 use lopdf::Object;
+
+const MAX_SUBDIVIDED_TILES: usize = 4096;
+const MAX_SUBDIVIDED_STROKES: usize = 65_536;
+const SUBDIVIDED_OVERLAP_WORK: usize = 250_000;
 
 pub(super) struct Cell {
     pub origin: Point,
@@ -23,6 +31,149 @@ pub(super) fn paint_rectangle(subs: &[Subpath]) -> Option<[Point; 4]> {
     rectangle(&outline).then_some(outline)
 }
 
+/// Track only newly admitted subdivision proofs through the wider paint ledger.
+pub(super) struct NormalizedTileVisibility {
+    page: Rect,
+    tiles: Vec<MaterialTile>,
+    strokes: usize,
+    overlap_work: usize,
+    visible: Option<VisibleFills<usize>>,
+}
+
+impl NormalizedTileVisibility {
+    pub(super) fn new(page: Rect) -> Self {
+        Self {
+            page,
+            tiles: Vec::new(),
+            strokes: 0,
+            overlap_work: SUBDIVIDED_OVERLAP_WORK,
+            visible: None,
+        }
+    }
+
+    pub(super) fn active(&mut self) -> Option<&mut VisibleFills<usize>> {
+        self.visible.as_mut()
+    }
+
+    pub(super) fn can_add(
+        &mut self,
+        outline: &[Point; 4],
+        strokes: usize,
+        legacy: &[MaterialTile],
+    ) -> bool {
+        self.overlap_work = self.overlap_work.saturating_sub(legacy.len() + 1);
+        self.overlap_work > 0
+            && self.tiles.len() < MAX_SUBDIVIDED_TILES
+            && self.strokes + strokes <= MAX_SUBDIVIDED_STROKES
+            && self
+                .visible
+                .as_ref()
+                .is_none_or(|visibility| !visibility.exhausted())
+            && !legacy.iter().any(|old| overlaps(outline, &old.outline))
+    }
+
+    pub(super) fn add(&mut self, tile: MaterialTile) {
+        let page = self.page;
+        self.visible
+            .get_or_insert_with(|| VisibleFills::new(page))
+            .add(self.tiles.len(), tile.outline);
+        self.strokes += tile.strokes.len();
+        self.tiles.push(tile);
+    }
+
+    pub(super) fn finish(self, legacy: &mut Vec<MaterialTile>) {
+        let Some(visible) = self.visible else { return };
+        let retained = visible.ids();
+        if retained.is_empty() {
+            return;
+        }
+        // Optional evidence must fit the existing material contract without
+        // reducing the legacy inventory's budget or changing its ordering.
+        let stroke_count: usize = legacy.iter().map(|tile| tile.strokes.len()).sum::<usize>()
+            + retained
+                .iter()
+                .map(|&i| self.tiles[i].strokes.len())
+                .sum::<usize>();
+        if legacy.len() + retained.len() > 16_384 || stroke_count > MAX_ITEMS {
+            return;
+        }
+        let mut ids = retained.into_iter().peekable();
+        for (i, tile) in self.tiles.into_iter().enumerate() {
+            if ids.peek() == Some(&i) {
+                ids.next();
+                legacy.push(tile);
+            }
+        }
+    }
+}
+
+/// A tiling footprint can contain intermediate straight stations on its sides.
+/// Keep their original corners and winding. Solid placement evidence continues
+/// to use `paint_rectangle` and its existing source shape requirement.
+pub(super) fn tile_footprint_rectangle(subs: &[Subpath]) -> Option<[Point; 4]> {
+    if let Some(outline) = paint_rectangle(subs) {
+        return Some(outline);
+    }
+    let [sub] = subs else { return None };
+    let mut points = sub.ps.as_slice();
+    if sub.curves != 0 || !(5..=65).contains(&points.len()) {
+        return None;
+    }
+    if points.first() == points.last() {
+        points = &points[..points.len() - 1];
+    }
+    if !(5..=64).contains(&points.len()) || points.iter().any(|p| !p.finite()) {
+        return None;
+    }
+    let scale = points
+        .iter()
+        .map(|p| p.x.abs().max(p.y.abs()))
+        .fold(1., f64::max);
+    let roundoff = 16. * f64::EPSILON * scale;
+    let mut corners = [0; 4];
+    let mut count = 0;
+    let n = points.len();
+    for (i, &p) in points.iter().enumerate() {
+        let u = p - points[(i + n - 1) % n];
+        let v = points[(i + 1) % n] - p;
+        let (a, b) = (u.norm(), v.norm());
+        if !a.is_finite() || !b.is_finite() || a.min(b) <= roundoff {
+            return None;
+        }
+        if u.cross(v).abs() <= roundoff * (a + b) {
+            if u.dot(v) <= 0. {
+                return None;
+            }
+        } else {
+            *corners.get_mut(count)? = i;
+            count += 1;
+        }
+    }
+    let outline = corners.map(|i| points[i]);
+    if count != 4 || !rectangle(&outline) {
+        return None;
+    }
+    // Check each original side against its retained endpoints. A sequence of
+    // short slanted segments cannot accumulate into a different footprint.
+    for (a, b) in corners.into_iter().zip(corners.into_iter().cycle().skip(1)) {
+        let end = if b <= a { b + n } else { b };
+        let axis = (points[b] - points[a]).unit();
+        let mut previous = 0.;
+        for i in a + 1..end {
+            let offset = points[i % n] - points[a];
+            let along = offset.dot(axis);
+            if offset.cross(axis).abs() > roundoff || along <= previous {
+                return None;
+            }
+            previous = along;
+        }
+        if previous >= points[a].distance(points[b]) {
+            return None;
+        }
+    }
+    Some(outline)
+}
+
 pub(super) fn overlaps(a: &[Point; 4], b: &[Point; 4]) -> bool {
     for axis in [a[1] - a[0], a[3] - a[0], b[1] - b[0], b[3] - b[0]] {
         let direction = axis.unit();
@@ -40,6 +191,35 @@ pub(super) fn overlaps(a: &[Point; 4], b: &[Point; 4]) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod footprint_tests {
+    use super::{Point, Subpath, paint_rectangle, tile_footprint_rectangle};
+
+    #[test]
+    fn intermediate_cap_vertices_do_not_change_legacy_solid_shape() {
+        let outline = [
+            Point::new(1., 2.),
+            Point::new(4., 2.),
+            Point::new(4., 6.),
+            Point::new(1., 6.),
+        ];
+        let sub = Subpath {
+            ps: vec![
+                outline[0],
+                Point::new(2., 2.),
+                outline[1],
+                outline[2],
+                Point::new(2., 6.),
+                outline[3],
+            ],
+            closed: true,
+            ..Default::default()
+        };
+        assert_eq!(paint_rectangle(std::slice::from_ref(&sub)), None);
+        assert_eq!(tile_footprint_rectangle(&[sub]), Some(outline));
+    }
 }
 
 fn safe_state(doc: &Pdf, res: Option<&Dictionary>, name: &[u8]) -> bool {

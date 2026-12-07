@@ -3,6 +3,7 @@ mod clip;
 mod contact_paint;
 mod finish;
 mod material;
+pub mod partition_batt_fragments;
 pub mod pocket_stock;
 mod rectangular_remainders;
 mod strokes;
@@ -23,9 +24,12 @@ use std::{
 };
 pub use terminal_stock::capped_stock;
 pub use terminal_stock::local_stock;
+pub use terminal_stock::masked_facade_end;
+pub use terminal_stock::masked_facade_end::masked_facade_corner;
 pub use terminal_stock::masked_junction_stock;
 pub use terminal_stock::recessed_stock;
 pub use terminal_stock::stepped_stock;
+pub use white_nested::exterior_white_stock;
 
 const STREAM_LIMIT: usize = 48 << 20;
 const DOC_BUDGET: usize = 384 << 20;
@@ -493,9 +497,12 @@ struct Draw<'a> {
     page: u32,
     items: Vec<Primitive>,
     material_tiles: Vec<MaterialTile>,
+    normalized_tile_visibility: material::NormalizedTileVisibility,
+    partition_batt_visibility: partition_batt_fragments::Tracker,
     placement_paint: visibility::RectangularFills,
     placement_polygon_paint: visibility::VisibleFills,
     placement_remainders: rectangular_remainders::Tracker,
+    placement_annotation_remainders: Option<rectangular_remainders::Tracker>,
     white_nested: white_nested::Tracker,
     contact_paint: contact_paint::Tracker,
     terminal_stock: terminal_stock::Tracker,
@@ -655,7 +662,14 @@ impl<'a> Draw<'a> {
         }
         self.placement_paint.unknown(bounds);
         self.placement_polygon_paint.unknown(bounds);
+        if let Some(visible) = self.normalized_tile_visibility.active() {
+            visible.unknown(bounds);
+        }
+        self.partition_batt_visibility.unknown(bounds);
         self.placement_remainders.unknown(bounds);
+        if let Some(tracker) = self.placement_annotation_remainders.as_mut() {
+            tracker.unknown(bounds);
+        }
         self.white_nested.unknown(self.path_count as u64, bounds);
         self.contact_paint.unknown(bounds);
         self.stroke_widths.footprints.unknown(bounds);
@@ -725,14 +739,14 @@ impl<'a> Draw<'a> {
             layer,
             even_odd,
         );
-        self.placement_remainders.paint(
-            &format!("pdf:p{}:path:{}:subpath:1", self.page, self.path_count),
-            layer,
-            subs,
-            g,
-            fill,
-            stroke,
-        );
+        let paint_id = format!("pdf:p{}:path:{}:subpath:1", self.page, self.path_count);
+        self.partition_batt_visibility
+            .paint(&paint_id, layer, subs, g, fill, stroke, even_odd);
+        self.placement_remainders
+            .paint(&paint_id, layer, subs, g, fill, stroke);
+        if let Some(tracker) = self.placement_annotation_remainders.as_mut() {
+            tracker.paint(&paint_id, layer, subs, g, fill, stroke);
+        }
         finish::paint(
             &mut self.finish_history,
             subs,
@@ -753,6 +767,15 @@ impl<'a> Draw<'a> {
             && (g.white_pen || g.masked || !g.material_state_safe || !g.pen_state_safe)
         {
             self.placement_polygon_paint.white_stroke(subs, g);
+            if let Some(visible) = self.normalized_tile_visibility.active() {
+                visible.white_stroke(subs, g);
+            }
+        }
+        if fill
+            && g.fill_alpha != 0.
+            && let Some(visible) = self.normalized_tile_visibility.active()
+        {
+            visible.paint_clipped(subs, g, even_odd, |_| true);
         }
         if fill && (g.fill_alpha == 1. || !g.material_state_safe && g.fill_alpha != 0.) {
             // A combined operation may cover the crossing with different stroke ink.
@@ -793,11 +816,12 @@ impl<'a> Draw<'a> {
         if fill
             && g.fill_alpha > 0.
             && (!self.material_tiles.is_empty() || g.material_cell.is_some())
-            && let Some(outline) = material::paint_rectangle(subs)
         {
-            // A later solid rectangle, including white paint, can erase the original
-            // material. Retire its placement evidence independently of wall detection.
+            let legacy_outline = material::paint_rectangle(subs);
+            // Preserve the visibility rules for existing four-corner tiles.
+            // Subdivided additions also need the wider paint ledger to survive.
             if g.fill_alpha == 1.
+                && let Some(outline) = legacy_outline
                 && let Some(clip) = g.clip.and_then(|r| r.intersect(Rect::points(&outline)?))
             {
                 self.point_work += self.material_tiles.len();
@@ -815,24 +839,41 @@ impl<'a> Draw<'a> {
                 && g.material_state_safe
                 && self.stack.is_empty()
                 && let Some(cell) = &g.material_cell
+                && let Some(outline) =
+                    legacy_outline.or_else(|| material::tile_footprint_rectangle(subs))
                 && g.contains_footprint(&outline)
             {
-                self.material_strokes += cell.strokes.len();
-                if self.material_strokes > MAX_ITEMS {
-                    return Err("PDF material stroke limit exceeded".into());
+                let subdivided = legacy_outline.is_none();
+                if !subdivided
+                    || self.normalized_tile_visibility.can_add(
+                        &outline,
+                        cell.strokes.len(),
+                        &self.material_tiles,
+                    )
+                {
+                    let tile = MaterialTile {
+                        id: format!(
+                            "pdf:p{}:path:{}:subpath:1:material",
+                            self.page, self.path_count
+                        ),
+                        layer: layer.map(str::to_owned),
+                        outline,
+                        origin: cell.origin,
+                        repeat: cell.repeat,
+                        across: cell.across,
+                        strokes: cell.strokes.clone(),
+                    };
+                    self.partition_batt_visibility.add(&tile);
+                    if subdivided {
+                        self.normalized_tile_visibility.add(tile);
+                    } else {
+                        self.material_strokes += cell.strokes.len();
+                        if self.material_strokes > MAX_ITEMS {
+                            return Err("PDF material stroke limit exceeded".into());
+                        }
+                        self.material_tiles.push(tile);
+                    }
                 }
-                self.material_tiles.push(MaterialTile {
-                    id: format!(
-                        "pdf:p{}:path:{}:subpath:1:material",
-                        self.page, self.path_count
-                    ),
-                    layer: layer.map(str::to_owned),
-                    outline,
-                    origin: cell.origin,
-                    repeat: cell.repeat,
-                    across: cell.across,
-                    strokes: cell.strokes.clone(),
-                });
             }
         }
         let fill = fill && g.fill && g.fill_alpha > 0.;
@@ -873,6 +914,11 @@ impl<'a> Draw<'a> {
                 {
                     self.placement_remainders
                         .observe(id.clone(), layer, corners, g, stroke);
+                    if !stroke && layer.is_some_and(rectangular_remainders::bearing_interior) {
+                        self.placement_annotation_remainders
+                            .get_or_insert_with(|| self.placement_remainders.annotations())
+                            .observe(id.clone(), layer, corners, g, stroke);
+                    }
                     self.placement_paint
                         .add((id.clone(), g.opaque_native_ink()), corners);
                 }
@@ -962,6 +1008,13 @@ impl<'a> Draw<'a> {
         }
         Ok(())
     }
+    fn remainder_text(&mut self, g: &Graphics, resolved: bool) {
+        self.placement_remainders.text(g, resolved);
+        self.partition_batt_visibility.text(g, resolved);
+        if let Some(tracker) = self.placement_annotation_remainders.as_mut() {
+            tracker.text(g, resolved);
+        }
+    }
     fn text(
         &mut self,
         res: Option<&'a Dictionary>,
@@ -982,7 +1035,7 @@ impl<'a> Draw<'a> {
         else {
             if has_text {
                 finish::unknown_text(&mut self.finish_history, g, self.path_count * 2 + 1);
-                self.placement_remainders.text(g, false);
+                self.remainder_text(g, false);
                 self.contact_paint.text(g, false);
                 self.white_nested.text(self.path_count as u64, g, false);
                 self.terminal_stock.text(self.path_count, g, false);
@@ -997,7 +1050,7 @@ impl<'a> Draw<'a> {
             Some(b"Type1" | b"MMType1" | b"TrueType" | b"Type0")
         );
         if has_text {
-            self.placement_remainders.text(g, known_font);
+            self.remainder_text(g, known_font);
             self.contact_paint.text(g, known_font);
             self.white_nested
                 .text(self.path_count as u64, g, known_font);
@@ -1017,7 +1070,7 @@ impl<'a> Draw<'a> {
             } else {
                 if has_text {
                     finish::unknown_text(&mut self.finish_history, g, self.path_count * 2 + 1);
-                    self.placement_remainders.text(g, false);
+                    self.remainder_text(g, false);
                     self.contact_paint.text(g, false);
                     self.white_nested.text(self.path_count as u64, g, false);
                     self.terminal_stock.text(self.path_count, g, false);
@@ -1182,6 +1235,7 @@ impl<'a> Draw<'a> {
         if g.fill_alpha == 0. && (!g.pen_state_safe || g.masked) {
             self.terminal_stock.unknown(self.path_count, covered);
             self.pocket_stock.unknown(covered);
+            self.partition_batt_visibility.unknown(covered);
             if let Some(bounds) = covered {
                 self.finish_history.record_bounds(
                     self.path_count * 2 + 1,
@@ -1999,9 +2053,12 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             page: number,
             items: vec![],
             material_tiles: vec![],
+            normalized_tile_visibility: material::NormalizedTileVisibility::new(page_bounds),
+            partition_batt_visibility: partition_batt_fragments::Tracker::default(),
             placement_paint: visibility::VisibleFills::new(page_bounds),
             placement_polygon_paint: visibility::VisibleFills::new(page_bounds),
             placement_remainders: rectangular_remainders::Tracker::new(page_bounds),
+            placement_annotation_remainders: None,
             white_nested: white_nested::Tracker::new(number, page_bounds),
             contact_paint: contact_paint::Tracker::new(page_bounds),
             terminal_stock: terminal_stock::Tracker::new(),
@@ -2040,7 +2097,21 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
         }
         draw.stroke_widths.finish(&mut draw.items);
         draw.finish_history.last_order(draw.path_count * 2 + 1);
-        let placement_paint_remainders = draw.placement_remainders.finish(&draw.items, number);
+        let mut placement_paint_remainders = draw.placement_remainders.finish(&draw.items, number);
+        if let Some(tracker) = draw.placement_annotation_remainders {
+            rectangular_remainders::append_annotations(
+                &mut placement_paint_remainders,
+                tracker.finish(&draw.items, number),
+            );
+        }
+        draw.normalized_tile_visibility
+            .finish(&mut draw.material_tiles);
+        let partition_batt_fragments =
+            draw.partition_batt_visibility
+                .finish(number, &draw.material_tiles, &draw.items);
+        let exterior_white_stock = draw
+            .white_nested
+            .finish_exterior(&draw.items, &draw.material_tiles);
         let white_nested_walls = draw.white_nested.finish(&draw.items);
         let polygon_paint = draw.placement_polygon_paint.ids();
         let placement_contact_paint =
@@ -2058,15 +2129,23 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             &recessed_stock,
             number,
         );
+        let masked_facade_ends = draw.terminal_stock.masked_facade_ends(&draw.items, number);
+        let masked_facade_corners = draw.terminal_stock.masked_facade_corners(
+            &masked_facade_ends,
+            &draw.items,
+            &polygon_paint,
+            number,
+        );
         let placement_paint_ids: Vec<_> = draw
             .placement_paint
             .ids()
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        let pocket_stock = draw
-            .pocket_stock
-            .finish(&draw.items, &placement_paint_ids, number);
+        let short_pocket_cuts = draw.pocket_stock.finish_short(&draw.items, number);
+        let (pocket_stock, pocket_door_cuts) =
+            draw.pocket_stock
+                .finish(&draw.items, &placement_paint_ids, number);
         let terminal_stock = draw.terminal_stock.finish(&draw.items, number);
         result.push(Page {
             finish_history: Some(draw.finish_history),
@@ -2081,6 +2160,8 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             placement_polygon_paint_ids: Some(polygon_paint),
             placement_paint_remainders,
             white_nested_walls,
+            exterior_white_stock,
+            partition_batt_fragments,
             placement_contact_paint,
             terminal_stock,
             local_stock,
@@ -2088,7 +2169,11 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             capped_stock,
             recessed_stock,
             masked_junction_stock,
+            masked_facade_ends,
+            masked_facade_corners,
             pocket_stock,
+            pocket_door_cuts,
+            short_pocket_cuts,
         });
     }
     Ok(Document {
@@ -2398,7 +2483,7 @@ mod tests {
             crate::pipeline::scan_document(doc, &Default::default(), None, true).unwrap();
         let bytes = serde_json::to_vec(&scan).unwrap();
         scan = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(scan.schema_version, "openplantrace.rust.scan.v45");
+        assert_eq!(scan.schema_version, "openplantrace.rust.scan.v55");
         crate::export::validate(&scan).unwrap();
         scan.schema_version = "openplantrace.rust.scan.v7".into();
         assert!(crate::export::validate(&scan).is_err());
@@ -2731,6 +2816,117 @@ mod tests {
             assert!(tiles.iter().any(|t| t.outline[0].y == 160.));
         }
     }
+    fn patterned_pdf(content: &str, rotate: i64) -> Document {
+        let mut pdf = Pdf::with_version("1.6");
+        let pattern = pdf.add_object(Stream::new(
+            dictionary! {
+                "PatternType"=>1, "PaintType"=>1, "TilingType"=>1,
+                "BBox"=>vec![0.into(),0.into(),100.into(),100.into()],
+                "XStep"=>100, "YStep"=>100, "Resources"=>dictionary!{}
+            },
+            b"0 G 1 w 0 100 m 18 80 l 9 20 l 25 0 l 41 20 l 32 80 l 50 100 l 68 80 l 59 20 l 75 0 l 91 20 l 82 80 l 100 100 l S".to_vec(),
+        ));
+        let resources = dictionary! {
+            "Pattern"=>dictionary!{"Bat"=>pattern},
+            "ExtGState"=>dictionary!{"Clear"=>dictionary!{"ca"=>0}},
+        };
+        read(&bytes(content, rotate, resources, pdf)).unwrap()
+    }
+
+    const TILING_RECTANGLE: &str = "20 40 60 8 re";
+    const TILING_SUBDIVIDED: &str =
+        "20 40 m 50 40 l 80 40 l 80 44 l 80 48 l 45 48 l 20 48 l 20 42 l h";
+
+    #[test]
+    fn subdivided_pattern_sides_keep_the_same_four_corners() {
+        fn tile(content: &str, rotate: i64) -> MaterialTile {
+            let mut page = patterned_pdf(content, rotate).pages.remove(0);
+            assert_eq!(page.material_tiles.len(), 1, "{content}; {rotate}");
+            page.material_tiles.remove(0)
+        }
+        let implicit_cap = "20 40 m 80 40 l 80 44 l 80 48 l 20 48 l 20 44 l";
+        let single_station = "20 40 m 80 40 l 80 44 l 80 48 l 20 48 l";
+        for angle in [0, 90, 180, 270] {
+            for transform in ["", "0.8 0.6 -0.6 0.8 38 7 cm"] {
+                let base = tile(
+                    &format!("q {transform} /Pattern cs /Bat scn {TILING_RECTANGLE} f Q"),
+                    angle,
+                );
+                for path in [TILING_SUBDIVIDED, implicit_cap, single_station] {
+                    let split = tile(
+                        &format!("q {transform} /Pattern cs /Bat scn {path} f* Q"),
+                        angle,
+                    );
+                    assert_eq!(split.outline, base.outline);
+                    assert_eq!(split.origin, base.origin);
+                    assert_eq!(split.repeat, base.repeat);
+                    assert_eq!(split.across, base.across);
+                    assert_eq!(split.strokes, base.strokes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subdivided_pattern_rejects_notches_reversals_and_clipping() {
+        for contour in [
+            "20 40 m 80 40 l 80 48 l 50 48 l 50 47 l 40 47 l 40 48 l 20 48 l h",
+            "20 40 m 50 40 l 40 40 l 80 40 l 80 48 l 20 48 l h",
+            "20 40 m 50 40 l 50 40 l 80 40 l 80 48 l 20 48 l h",
+            "20 40 m 50 40 l 80 40 l 80 44 l 80 48 l 20 48 l h 30 42 3 2 re",
+            "20 40 m 50 40 l 80 40 l 81 41 81 47 80 48 c 20 48 l h",
+        ] {
+            let pdf = patterned_pdf(&format!("/Pattern cs /Bat scn {contour} f*"), 0);
+            assert!(pdf.pages[0].material_tiles.is_empty(), "{contour}");
+        }
+        let clipped = patterned_pdf(
+            &format!("q 30 36 60 20 re W n /Pattern cs /Bat scn {TILING_SUBDIVIDED} f Q"),
+            0,
+        );
+        assert!(clipped.pages[0].material_tiles.is_empty());
+    }
+
+    #[test]
+    fn only_visible_subdivided_pattern_evidence_survives_later_occlusion() {
+        let plain = "1 g 43 38 4 14 re f";
+        let mask = "43 38 m 45 38 l 47 38 l 47 52 l 45 52 l 43 52 l h";
+        let triangle = "1 g 43 38 m 47 38 l 45 52 l h f";
+        let legacy_triangle = "1 g 43 62 m 47 62 l 45 76 l h f";
+        let stroke = "1 G 1 w 45 38 m 45 52 l S";
+        let paint = format!("q /Pattern cs /Bat scn {TILING_SUBDIVIDED} f* 20 64 60 8 re f Q");
+        for (before, after, retained) in [
+            (triangle.to_owned(), String::new(), 2),
+            (String::new(), plain.to_owned(), 1),
+            (String::new(), format!("1 g {mask} f*"), 1),
+            (String::new(), triangle.to_owned(), 1),
+            (String::new(), stroke.to_owned(), 1),
+            (String::new(), legacy_triangle.to_owned(), 2),
+            (String::new(), format!("q /Clear gs {triangle} Q"), 2),
+            (
+                String::new(),
+                format!("q 44 39 2 10 re W n {triangle} Q"),
+                1,
+            ),
+            (
+                String::new(),
+                format!("q 90 90 10 10 re W n {triangle} Q"),
+                2,
+            ),
+            (String::new(), "1 g 80 38 4 14 re f".to_owned(), 2),
+        ] {
+            let content = format!("{before} {paint} {after}");
+            let pdf = patterned_pdf(&content, 0);
+            let tiles = &pdf.pages[0].material_tiles;
+            assert_eq!(tiles.len(), retained, "{content}");
+            assert!(tiles.iter().any(|t| t.outline[0].y == 156.));
+        }
+        let prior = format!("/Pattern cs /Bat scn {TILING_RECTANGLE} f {TILING_SUBDIVIDED} f*");
+        let pdf = patterned_pdf(&prior, 0);
+        let tiles = &pdf.pages[0].material_tiles;
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].id, "pdf:p1:path:1:subpath:1:material");
+    }
+
     #[test]
     fn only_visible_paint_and_finite_clipped_line_are_ingested() {
         let d = simple(

@@ -36,18 +36,18 @@ struct Candidate {
     joint_sources: Vec<String>,
 }
 
-struct Obstacle<'a> {
-    host: Option<&'a str>,
-    outline: [Point; 4],
+pub(super) struct Obstacle<'a> {
+    pub(super) host: Option<&'a str>,
+    pub(super) outline: [Point; 4],
 }
 
-type Ready<'a> = [(Cow<'a, Wall>, &'a WallDecision)];
+pub(super) type Ready<'a> = [(Cow<'a, Wall>, &'a WallDecision)];
 
 pub(crate) fn is_stock(w: &Wall) -> bool {
     w.id.starts_with(PREFIX)
 }
 
-fn center([a, b, c, d]: [Point; 4]) -> (Point, Point, f64) {
+pub(super) fn center([a, b, c, d]: [Point; 4]) -> (Point, Point, f64) {
     ((a + d) * 0.5, (b + c) * 0.5, a.distance(d))
 }
 
@@ -56,7 +56,7 @@ fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     values.next().is_none().then_some(a)
 }
 
-fn matching_ready<'a>(
+pub(super) fn matching_ready<'a>(
     ready: &'a Ready<'_>,
     reason: WallReason,
     paint: &str,
@@ -79,7 +79,7 @@ fn matching_ready<'a>(
     }))
 }
 
-fn occupied<'a>(page: &'a PageScan, ready: &'a Ready<'_>) -> Vec<Obstacle<'a>> {
+pub(super) fn occupied<'a>(page: &'a PageScan, ready: &'a Ready<'_>) -> Vec<Obstacle<'a>> {
     let outside = |outline| Obstacle {
         host: None,
         outline,
@@ -128,7 +128,7 @@ fn occupied<'a>(page: &'a PageScan, ready: &'a Ready<'_>) -> Vec<Obstacle<'a>> {
 
 /// A finite logical segment can touch an unrelated boundary, but it may not
 /// move through unrelated stock or run through any opening's interior.
-fn crosses([a, b]: [Point; 2], [p, q, _, r]: [Point; 4], eps: f64) -> bool {
+pub(super) fn crosses([a, b]: [Point; 2], [p, q, _, r]: [Point; 4], eps: f64) -> bool {
     let mut t = [0_f64, 1_f64];
     for edge in [q - p, r - p] {
         let length = edge.norm();
@@ -334,9 +334,9 @@ pub(crate) fn append(page: &mut PageScan) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, String> {
+pub(crate) fn rewind_recovery(page: &mut Cow<'_, PageScan>) -> Result<bool, String> {
     let Some(first) = page.walls.iter().position(is_stock) else {
-        return Ok(Cow::Borrowed(page));
+        return Ok(false);
     };
     let decisions = page
         .placement_decisions
@@ -357,9 +357,9 @@ pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, Stri
     }
     let ids = page.walls[first..]
         .iter()
-        .map(|w| w.id.as_str())
+        .map(|w| w.id.clone())
         .collect::<BTreeSet<_>>();
-    let mut base = page.clone();
+    let base = page.to_mut();
     base.walls.truncate(first);
     base.placement_decisions
         .as_mut()
@@ -368,7 +368,7 @@ pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, Stri
     base.semantics
         .routing
         .retain(|r| !ids.contains(r.entity_id.as_str()));
-    Ok(Cow::Owned(base))
+    Ok(true)
 }
 
 pub(crate) fn joints(page: &PageScan) -> Vec<Joint> {

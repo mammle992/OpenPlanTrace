@@ -303,7 +303,11 @@ fn grouped_mm(s: &str) -> Option<f64> {
     }
     positive(&groups.concat())
 }
-fn measurement(s: &str, explicit_dimension: bool, model_scale: Option<f64>) -> Option<(Unit, f64)> {
+pub(crate) fn measurement(
+    s: &str,
+    explicit_dimension: bool,
+    model_scale: Option<f64>,
+) -> Option<(Unit, f64)> {
     let s = s
         .trim()
         .to_ascii_lowercase()
@@ -1456,12 +1460,18 @@ mod tests {
             placement_polygon_paint_ids: None,
             placement_paint_remainders: vec![],
             white_nested_walls: vec![],
+            exterior_white_stock: vec![],
+            partition_batt_fragments: vec![],
             terminal_stock: vec![],
             local_stock: vec![],
             stepped_stock: vec![],
             capped_stock: vec![],
             recessed_stock: vec![],
             masked_junction_stock: vec![],
+            masked_facade_ends: vec![],
+            masked_facade_corners: vec![],
+            pocket_door_cuts: vec![],
+            short_pocket_cuts: vec![],
             pocket_stock: vec![],
             placement_contact_paint: vec![],
             material_tiles: vec![],

@@ -4,6 +4,8 @@ use crate::model::{Primitive, Shape};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+pub mod exterior_white_stock;
+
 const SIDE: usize = 32;
 const EVENT_LIMIT: usize = 160_000;
 const WORK_LIMIT: usize = 16_000_000;
@@ -113,7 +115,7 @@ fn role(name: &str) -> Role {
     }
 }
 
-fn white(g: &Graphics) -> bool {
+pub(super) fn white(g: &Graphics) -> bool {
     g.fill_alpha == 1.
         && g.default_rendering_intent
         && g.solid_fill_safe
@@ -180,6 +182,7 @@ pub(super) struct Tracker {
     rails: Vec<Rail>,
     covers: Vec<Cover>,
     exhausted: bool,
+    exterior: exterior_white_stock::Tracker,
 }
 
 impl Tracker {
@@ -193,6 +196,7 @@ impl Tracker {
             rails: Vec::new(),
             covers: Vec::new(),
             exhausted: false,
+            exterior: exterior_white_stock::Tracker::default(),
         }
     }
 
@@ -234,6 +238,7 @@ impl Tracker {
         if !self.can_record() {
             return;
         }
+        self.exterior.observe(order, subs, g, fill, stroke, layer);
         let fill_seed = fill && !stroke && white(g);
         let hairline = stroke
             && !fill
@@ -370,6 +375,18 @@ impl Tracker {
             receipts.retain(|receipt| validate_one(self.page, receipt, &by_id));
         }
         receipts
+    }
+
+    pub(super) fn finish_exterior(
+        &self,
+        primitives: &[Primitive],
+        tiles: &[crate::placement::insulation::MaterialTile],
+    ) -> Vec<exterior_white_stock::Receipt> {
+        if self.exhausted {
+            return vec![];
+        }
+        self.exterior
+            .finish_with_batts(self.page, self.bounds, &self.covers, primitives, tiles)
     }
 
     fn finish_checked(&self, work: &mut usize) -> Option<Vec<Receipt>> {

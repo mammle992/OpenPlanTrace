@@ -513,17 +513,17 @@ pub(crate) fn append(page: &mut PageScan) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, String> {
+pub(crate) fn rewind_recovery(page: &mut Cow<'_, PageScan>) -> Result<bool, String> {
     let own = page
         .walls
         .iter()
         .filter(|w| is_stock(w))
-        .map(|w| w.id.as_str())
+        .map(|w| w.id.clone())
         .collect::<HashSet<_>>();
     if own.is_empty() {
-        return Ok(Cow::Borrowed(page));
+        return Ok(false);
     }
-    let mut base = page.clone();
+    let base = page.to_mut();
     base.walls.retain(|w| !own.contains(w.id.as_str()));
     base.semantics
         .routing
@@ -532,7 +532,7 @@ pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, Stri
         .as_mut()
         .ok_or("missing capped facade decisions")?
         .retain(|d| !own.contains(d.wall_id.as_str()));
-    Ok(Cow::Owned(base))
+    Ok(true)
 }
 
 pub(crate) fn joints(page: &PageScan) -> Vec<Joint> {

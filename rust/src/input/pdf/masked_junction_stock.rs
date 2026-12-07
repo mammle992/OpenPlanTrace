@@ -1,4 +1,6 @@
 //! An exposed authored wall end behind a white mask, with a measured side branch.
+#[path = "masked_junction_stock/masked_facade_end.rs"]
+pub mod masked_facade_end;
 use super::{Cover, Event, Key, Mask, Pen, Point, Rect, capped_stock, precision, recessed_stock};
 use crate::model::{PageScan, Primitive, Shape};
 use serde::{Deserialize, Serialize};

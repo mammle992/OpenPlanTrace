@@ -29,12 +29,12 @@ fn exterior_layer(name: &str) -> bool {
             .any(|word| matches!(word, "exterior" | "external" | "yttervegg" | "yttervegger"))
 }
 
-struct Core {
-    ends: [Point; 2],
-    width: f64,
+pub(super) struct Core {
+    pub(super) ends: [Point; 2],
+    pub(super) width: f64,
 }
 
-fn core(tile: &MaterialTile) -> Option<Core> {
+pub(super) fn core(tile: &MaterialTile) -> Option<Core> {
     let [a, b, c, d] = tile.outline;
     let repeat = tile.repeat.unit();
     let (mut ends, width) = if repeat.cross((b - a).unit()).abs() <= 1e-5 {

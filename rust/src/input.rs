@@ -5,9 +5,15 @@ pub mod raster;
 #[doc(hidden)]
 pub use pdf::capped_stock;
 #[doc(hidden)]
+pub use pdf::exterior_white_stock;
+#[doc(hidden)]
 pub use pdf::local_stock;
+pub use pdf::masked_facade_corner;
+pub use pdf::masked_facade_end;
 #[doc(hidden)]
 pub use pdf::masked_junction_stock;
+#[doc(hidden)]
+pub use pdf::partition_batt_fragments;
 #[doc(hidden)]
 pub use pdf::pocket_stock;
 #[doc(hidden)]
@@ -55,12 +61,12 @@ pub(crate) fn load_selected(path: &Path, page: Option<u32>) -> Result<Document, 
     let stage = crate::stage_profile::scope("read_input_file");
     let format = DrawingFormat::of(path).ok_or("Unsupported input format; use PDF or ASCII DXF")?;
     let file = File::open(path).map_err(|e| format!("Could not open drawing: {e}"))?;
-    let needs_owned_pdf = format == DrawingFormat::Pdf
+    let uses_local_pdf_limit = format == DrawingFormat::Pdf
         && (page.is_some()
             || file
                 .metadata()
                 .is_ok_and(|metadata| metadata.is_file() && metadata.len() > MAX_FILE));
-    if needs_owned_pdf {
+    if uses_local_pdf_limit {
         let bytes = read_owned_local_pdf(file, page.is_some())?;
         drop(stage);
         return load_owned_pdf(bytes, page);
@@ -73,11 +79,14 @@ pub(crate) fn load_selected(path: &Path, page: Option<u32>) -> Result<Document, 
         return Err("Drawing exceeds 128 MiB input limit".into());
     }
     drop(stage);
-    load_bytes_selected(format, &bytes, page)
+    match format {
+        DrawingFormat::Pdf => load_owned_pdf(bytes, page),
+        DrawingFormat::Dxf => load_bytes_selected(format, &bytes, page),
+    }
 }
 
-// A large or selected local PDF owns one bounded buffer. Hayro can take over that
-// allocation after vector extraction and raster preflight have borrowed it.
+// Large and selected local PDFs have a separate bounded file limit. Hayro can
+// take over the original allocation after vector extraction and raster preflight.
 fn read_owned_local_pdf(mut file: File, selected: bool) -> Result<Vec<u8>, String> {
     let subject = if selected {
         "Selected PDF"

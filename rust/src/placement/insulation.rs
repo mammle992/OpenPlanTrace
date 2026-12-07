@@ -173,6 +173,16 @@ pub(super) fn aligned_row_with_minimum_cells(
     relative_roundoff: f64,
     minimum_cells: f64,
 ) -> bool {
+    aligned_tile_row(w, tile, relative_roundoff, minimum_cells, 0.001)
+}
+
+pub(super) fn aligned_tile_row(
+    w: &Wall,
+    tile: &MaterialTile,
+    relative_roundoff: f64,
+    minimum_cells: f64,
+    phase_tolerance: f64,
+) -> bool {
     let axis = (w.end - w.start).unit();
     let eps = super::roundoff(w).max(w.thickness * relative_roundoff);
     let across = tile.across.unit();
@@ -188,7 +198,7 @@ pub(super) fn aligned_row_with_minimum_cells(
     // The row of tiles must extend from face to face. A centre-shifted strip
     // of a repeating pattern would instead cut two partial rows.
     let phase = (tile.outline[0] - tile.origin).dot(tile.across) / tile.across.dot(tile.across);
-    (phase - phase.round()).abs() <= 0.001
+    (phase - phase.round()).abs() <= phase_tolerance
 }
 
 pub(super) struct TileIndex<'a> {

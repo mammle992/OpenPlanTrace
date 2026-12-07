@@ -312,18 +312,18 @@ pub(crate) fn append(page: &mut PageScan) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, String> {
+pub(crate) fn rewind_recovery(page: &mut Cow<'_, PageScan>) -> Result<bool, String> {
     let Some(first) = page.walls.iter().position(is_stock) else {
-        return Ok(Cow::Borrowed(page));
+        return Ok(false);
     };
     if page.walls[first..].iter().any(|w| !is_stock(w)) {
         return Err("recessed stock must be a consecutive placement suffix".into());
     }
     let expected = page.walls[first..]
         .iter()
-        .map(|w| w.id.as_str())
+        .map(|w| w.id.clone())
         .collect::<BTreeSet<_>>();
-    let mut base = page.clone();
+    let base = page.to_mut();
     base.walls.truncate(first);
     base.semantics
         .routing
@@ -345,7 +345,7 @@ pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, Stri
         return Err("invalid recessed stock wall decisions".into());
     }
     decisions.retain(|d| !expected.contains(d.wall_id.as_str()));
-    Ok(Cow::Owned(base))
+    Ok(true)
 }
 
 pub(crate) fn branches(page: &PageScan) -> Vec<Branch> {

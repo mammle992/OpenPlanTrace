@@ -1,6 +1,7 @@
 //! Find host-specific apertures from finite drawing evidence. Never change an observed wall.
 use crate::model::*;
 use std::collections::BTreeSet;
+pub(crate) mod batt_window_frames;
 pub(crate) mod dashed_swing;
 mod exterior_frame;
 pub(crate) mod exterior_swing;
@@ -11,6 +12,8 @@ pub(crate) mod layerless_overhead;
 pub(crate) mod overhead_frame;
 pub mod physical_jambs;
 mod physical_view;
+pub(crate) mod pocket_sliding;
+pub(crate) mod signed_short_swing;
 pub(crate) use physical_view::{
     apply as refine_physical_jambs, validate as validate_physical_jambs,
 };
@@ -19,10 +22,13 @@ pub(crate) use paired_gap::validate as validate_paired_gap_openings;
 mod segmented_caps;
 mod short_swing;
 mod single_gap;
+mod sketch_frames;
 mod swing;
 #[cfg(test)]
 mod tests;
 pub use swing::door_leaf_walls;
+
+pub(crate) const AUTHORED_GAP_LEAF_TOLERANCE_RATIO: f64 = 0.0125;
 
 pub(crate) fn append_authored_interior_gaps(page: &mut PageScan) -> Result<(), String> {
     let recovered = single_gap::proposals(page)?;
@@ -126,7 +132,7 @@ pub(crate) fn validate_swing_sources(
             && s.leaf_tolerance > 0.
             && s.leaf_tolerance <= radius / 16. + 1e-9
             && sign.abs() >= 0.995 - 1e-9
-            && (i != 0 || sign > 0.)
+            && (i != 0 || sign > 0. || o.evidence == OpeningEvidence::AuthoredShortSwingDoor)
             && x.min(y) < radius * 0.5
             && x.max(y) > radius * 0.5
             && ((a.distance(s.closed_tip) <= 1e-7 && b.distance(s.open_tip) <= 1e-7)
@@ -823,5 +829,9 @@ pub fn detect(page: &Page, walls: &[Wall], o: &Options) -> Result<Vec<Opening>, 
         &mut find_jambs,
         &mut out,
     )?;
+    if page.pdf_input.is_some() && page.primitives.iter().any(sketch_frames::is_sketch) {
+        let sources = page.primitives.iter().map(|p| (p.id.as_str(), p)).collect();
+        out.retain(|opening| !sketch_frames::outside_authored_wall(opening, &sources, &wall_by_id));
+    }
     Ok(out)
 }

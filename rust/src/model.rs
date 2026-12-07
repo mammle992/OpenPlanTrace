@@ -161,13 +161,19 @@ pub struct Page {
     pub placement_polygon_paint_ids: Option<Vec<String>>,
     pub placement_paint_remainders: Vec<PaintRemainder>,
     pub white_nested_walls: Vec<crate::input::white_nested::Receipt>,
+    pub exterior_white_stock: Vec<crate::input::exterior_white_stock::Receipt>,
+    pub partition_batt_fragments: Vec<crate::input::partition_batt_fragments::Receipt>,
     pub terminal_stock: Vec<crate::input::terminal_stock::Receipt>,
     pub local_stock: Vec<crate::input::local_stock::Receipt>,
     pub stepped_stock: Vec<crate::input::stepped_stock::Receipt>,
     pub capped_stock: Vec<crate::input::capped_stock::Receipt>,
     pub recessed_stock: Vec<crate::input::recessed_stock::Receipt>,
     pub masked_junction_stock: Vec<crate::input::masked_junction_stock::Receipt>,
+    pub masked_facade_ends: Vec<crate::input::masked_facade_end::Receipt>,
+    pub masked_facade_corners: Vec<crate::input::masked_facade_corner::Receipt>,
     pub pocket_stock: Vec<crate::input::pocket_stock::Receipt>,
+    pub pocket_door_cuts: Vec<crate::input::pocket_stock::RoughCut>,
+    pub short_pocket_cuts: Vec<crate::input::pocket_stock::short_chase::Receipt>,
     pub placement_contact_paint: Vec<ContactPaint>,
     pub material_tiles: Vec<crate::placement::insulation::MaterialTile>,
     pub width: f64,
@@ -183,6 +189,16 @@ pub struct PaintRemainder {
     pub source_id: String,
     pub outline: [Point; 4],
     pub occluder_source_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_mask: Option<AnnotationMask>,
+}
+
+/// White label backgrounds are omitted from drawing primitives, so the importer retains their original extent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnotationMask {
+    pub layer: String,
+    pub outline: [Point; 4],
 }
 
 /// An opaque authored cell and the original later polygons that obscure parts of it.
@@ -302,9 +318,12 @@ pub enum OpeningEvidence {
     AuthoredExteriorSwingCasing,
     AuthoredExteriorOverheadFrame,
     AuthoredExteriorRoughGlazing,
+    AuthoredExteriorBattWindow,
     LayerlessOverheadProjection,
     RasterFiniteHingedDoor,
     LayerlessDashedSwing,
+    AuthoredPocketSlidingDoor,
+    AuthoredShortSwingDoor,
 }
 /// The authored radial swing stays in source coordinates even when its aperture is on a wall axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -366,9 +385,12 @@ impl Opening {
                     | OpeningEvidence::AuthoredExteriorSwingCasing
                     | OpeningEvidence::AuthoredExteriorOverheadFrame
                     | OpeningEvidence::AuthoredExteriorRoughGlazing
+                    | OpeningEvidence::AuthoredExteriorBattWindow
                     | OpeningEvidence::LayerlessOverheadProjection
                     | OpeningEvidence::RasterFiniteHingedDoor
                     | OpeningEvidence::LayerlessDashedSwing
+                    | OpeningEvidence::AuthoredPocketSlidingDoor
+                    | OpeningEvidence::AuthoredShortSwingDoor
             )
             || !self.host_wall_ids.contains(&wall.id)
         {
@@ -535,6 +557,10 @@ pub struct PageScan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub white_nested_walls: Vec<crate::input::white_nested::Receipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exterior_white_stock: Vec<crate::input::exterior_white_stock::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_batt_fragments: Vec<crate::input::partition_batt_fragments::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_stock: Vec<crate::input::terminal_stock::Receipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_stock: Vec<crate::input::local_stock::Receipt>,
@@ -547,7 +573,15 @@ pub struct PageScan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub masked_junction_stock: Vec<crate::input::masked_junction_stock::Receipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masked_facade_ends: Vec<crate::input::masked_facade_end::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masked_facade_corners: Vec<crate::input::masked_facade_corner::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pocket_stock: Vec<crate::input::pocket_stock::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pocket_door_cuts: Vec<crate::input::pocket_stock::RoughCut>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub short_pocket_cuts: Vec<crate::input::pocket_stock::short_chase::Receipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placement_contact_paint: Vec<ContactPaint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

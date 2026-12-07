@@ -430,7 +430,7 @@ fn certified_rectangle(p: &Primitive, w: &Wall) -> bool {
         && (swept.abs() - 4. * len * half).abs() <= 4. * (len + half) * eps
 }
 
-fn wall_outline(w: &Wall) -> Option<[Point; 4]> {
+pub(crate) fn wall_outline(w: &Wall) -> Option<[Point; 4]> {
     if let Some(c) = w.curve {
         let d = c.radius + w.thickness * 0.5;
         return Some(
@@ -824,7 +824,7 @@ fn proposals(page: &PageScan, work: &mut usize) -> Option<Vec<Proposal>> {
     Some(out)
 }
 
-fn rectangles_overlap(a: [Point; 4], b: [Point; 4]) -> bool {
+pub(crate) fn rectangles_overlap(a: [Point; 4], b: [Point; 4]) -> bool {
     [a[1] - a[0], a[3] - a[0], b[1] - b[0], b[3] - b[0]]
         .into_iter()
         .all(|d| {
@@ -879,15 +879,15 @@ pub(crate) fn append(page: &mut PageScan) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, String> {
+pub(crate) fn rewind_recovery(page: &mut Cow<'_, PageScan>) -> Result<bool, String> {
     let rough = page
         .openings
         .iter()
         .filter(|o| o.evidence == EVIDENCE)
-        .map(|o| o.id.as_str())
+        .map(|o| o.id.clone())
         .collect::<HashSet<_>>();
     if rough.is_empty() {
-        return Ok(Cow::Borrowed(page));
+        return Ok(false);
     }
     let mut indexes = BTreeMap::new();
     let mut owners = HashSet::new();
@@ -898,7 +898,7 @@ pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, Stri
     {
         if !owners.insert(pane.frame_opening_id.as_str())
             || indexes
-                .insert(pane.opening_index, &pane.observation)
+                .insert(pane.opening_index, pane.observation.clone())
                 .is_some()
             || pane.observation.kind != OpeningKind::Window
             || pane.observation.evidence != OpeningEvidence::FiniteWindowAssembly
@@ -906,7 +906,7 @@ pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, Stri
             return Err("invalid retained rough glazing pane".into());
         }
     }
-    let mut replay = page.clone();
+    let replay = page.to_mut();
     replay
         .window_panes
         .retain(|p| !rough.contains(p.frame_opening_id.as_str()));
@@ -919,8 +919,8 @@ pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, Stri
         if index > replay.openings.len() {
             return Err("invalid retained rough glazing pane order".into());
         }
-        replay.openings.insert(index, observation.clone());
-        replay.semantics.routing.push(route(observation));
+        replay.semantics.routing.push(route(&observation));
+        replay.openings.insert(index, observation);
     }
-    Ok(Cow::Owned(replay))
+    Ok(true)
 }

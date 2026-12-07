@@ -691,6 +691,7 @@ fn proposals(
     let remainders: HashMap<_, _> = if stock == Stock::Remainder {
         page.placement_paint_remainders
             .iter()
+            .filter(|r| r.annotation_mask.is_none())
             .map(|r| (r.source_id.as_str(), r))
             .collect()
     } else {

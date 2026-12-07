@@ -375,7 +375,7 @@ pub fn scan_document_with_layers(
     };
     let mut scan = Scan {
         visual_classification: None,
-        schema_version: "openplantrace.rust.scan.v45".into(),
+        schema_version: "openplantrace.rust.scan.v55".into(),
         object_label_profile: None,
         layer_profile: (!rules.is_empty()).then(|| AppliedLayerProfile {
             source_format: format.to_owned(),
@@ -591,13 +591,19 @@ pub fn scan_document_with_layers(
             placement_polygon_paint_ids: Some(page.placement_polygon_paint_ids.unwrap_or_default()),
             placement_paint_remainders: page.placement_paint_remainders,
             white_nested_walls: page.white_nested_walls,
+            exterior_white_stock: page.exterior_white_stock,
+            partition_batt_fragments: page.partition_batt_fragments,
             terminal_stock: page.terminal_stock,
             local_stock: page.local_stock,
             stepped_stock: page.stepped_stock,
             capped_stock: page.capped_stock,
             recessed_stock: page.recessed_stock,
             masked_junction_stock: page.masked_junction_stock,
+            masked_facade_ends: page.masked_facade_ends,
+            masked_facade_corners: page.masked_facade_corners,
             pocket_stock: page.pocket_stock,
+            pocket_door_cuts: page.pocket_door_cuts,
+            short_pocket_cuts: page.short_pocket_cuts,
             placement_contact_paint: page.placement_contact_paint,
             width: page.width,
             height: page.height,
@@ -640,7 +646,7 @@ pub fn scan_document_with_layers(
         crate::placement::select_raster_companions(&scanned, &mut decisions);
         stage.next("raster_offset_pair_placement");
         crate::placement::select_raster_offset_pairs(&scanned, &mut decisions);
-        if crate::placement::authored_scope::supports(&scanned) {
+        if crate::placement::authored_scope::supports_local(&scanned) {
             stage.next("exterior_core_placement");
             crate::placement::append_exterior_cores(&mut scanned, &mut decisions);
             stage.next("exterior_step_placement");
@@ -713,8 +719,27 @@ pub fn scan_document_with_layers(
         crate::placement::pocket_stock::append(&mut scanned)?;
         stage.next("masked_junction_stock");
         crate::placement::masked_junction_stock::append(&mut scanned)?;
+        stage.next("masked_facade_ends");
+        crate::placement::masked_facade_end::append(&mut scanned)?;
+        stage.next("masked_facade_corners");
+        crate::placement::masked_facade_corner::append(&mut scanned)?;
+        stage.next("bearing_spine_stock");
+        crate::placement::bearing_spine_stock::append(&mut scanned)?;
+        stage.next("pocket_seats");
+        crate::placement::bearing_spine_stock::append_pocket_seats(&mut scanned)?;
+        stage.next("annotation_masked_partitions");
+        crate::placement::masked_partition_stock::apply(&mut scanned)?;
+        stage.next("finite_exterior_batts");
+        crate::placement::append_finite_batts(&mut scanned, true, true)?;
+        stage.next("outlined_exterior_white_stock");
+        crate::placement::append_white_stock(&mut scanned)?;
+        stage.next("white_stock_overhead_doors");
+        crate::placement::append_white_overhead(&mut scanned)?;
+        stage.next("outlined_batt_windows");
+        crate::openings::batt_window_frames::append(&mut scanned)?;
         stage.next("exterior_connections");
-        scanned.exterior_connections = Some(crate::placement::connections::build(&scanned)?);
+        scanned.exterior_connections =
+            Some(crate::placement::connections::build_scan_v55(&scanned)?);
         stage.next("raster_hinged_doors");
         crate::placement::raster_hinged_doors::append(&mut scanned)?;
         stage.next("raster_jamb_stocks");
@@ -730,20 +755,35 @@ pub fn scan_document_with_layers(
         let placed_aligned_courses = crate::placement::raster_aligned_course::append(&mut scanned)?;
         stage.next("raster_corner_courses");
         let placed_corner_courses = crate::placement::raster_corner_course::append(&mut scanned)?;
+        stage.next("raster_transverse_courses");
+        let placed_transverse_courses =
+            crate::placement::raster_transverse_course::append(&mut scanned)?;
+        stage.next("raster_interrupted_courses");
+        let placed_interrupted_courses =
+            crate::placement::raster_interrupted_course::append(&mut scanned)?;
         if placed_jambs
             || placed_narrow_course
             || placed_section_course
             || placed_jamb_return
             || placed_aligned_courses
             || placed_corner_courses
+            || placed_transverse_courses
+            || placed_interrupted_courses
         {
-            scanned.exterior_connections = Some(crate::placement::connections::build(&scanned)?);
+            scanned.exterior_connections =
+                Some(crate::placement::connections::build_scan_v55(&scanned)?);
         }
         stage.next("exterior_jamb_backing");
         scanned.exterior_jamb_backings =
             crate::placement::cavity_material::jamb_backing::derive(&scanned);
         stage.next("raster_face_continuation_observations");
         crate::placement::raster_continuations::append(&mut scanned)?;
+        stage.next("authored_pocket_sliding_doors");
+        crate::openings::pocket_sliding::append(&mut scanned)?;
+        stage.next("signed_short_swing_doors");
+        crate::openings::signed_short_swing::append_v51(&mut scanned)?;
+        stage.next("short_pocket_sliding_doors");
+        crate::openings::pocket_sliding::short_chase::append(&mut scanned)?;
         scan.pages.push(scanned);
     }
     Ok(scan)

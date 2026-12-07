@@ -107,6 +107,17 @@ pub fn structure(scan: &Scan) -> Value {
     json!({"schemaVersion":schema,"selection":selection,"pages":pages})
 }
 pub fn placement(scan: &Scan) -> Value {
+    let with_bearing_junction_material = matches!(
+        scan.schema_version.as_str(),
+        "openplantrace.rust.scan.v48"
+            | "openplantrace.rust.scan.v49"
+            | "openplantrace.rust.scan.v50"
+            | "openplantrace.rust.scan.v51"
+            | "openplantrace.rust.scan.v52"
+            | "openplantrace.rust.scan.v53"
+            | "openplantrace.rust.scan.v54"
+            | "openplantrace.rust.scan.v55"
+    );
     let with_enclosures = matches!(
         scan.schema_version.as_str(),
         "openplantrace.rust.scan.v8"
@@ -147,6 +158,16 @@ pub fn placement(scan: &Scan) -> Value {
             | "openplantrace.rust.scan.v43"
             | "openplantrace.rust.scan.v44"
             | "openplantrace.rust.scan.v45"
+            | "openplantrace.rust.scan.v46"
+            | "openplantrace.rust.scan.v47"
+            | "openplantrace.rust.scan.v48"
+            | "openplantrace.rust.scan.v49"
+            | "openplantrace.rust.scan.v50"
+            | "openplantrace.rust.scan.v51"
+            | "openplantrace.rust.scan.v52"
+            | "openplantrace.rust.scan.v53"
+            | "openplantrace.rust.scan.v54"
+            | "openplantrace.rust.scan.v55"
     );
     let (version, pages): (_, Vec<_>) = if matches!(
         scan.schema_version.as_str(),
@@ -193,6 +214,16 @@ pub fn placement(scan: &Scan) -> Value {
             | "openplantrace.rust.scan.v43"
             | "openplantrace.rust.scan.v44"
             | "openplantrace.rust.scan.v45"
+            | "openplantrace.rust.scan.v46"
+            | "openplantrace.rust.scan.v47"
+            | "openplantrace.rust.scan.v48"
+            | "openplantrace.rust.scan.v49"
+            | "openplantrace.rust.scan.v50"
+            | "openplantrace.rust.scan.v51"
+            | "openplantrace.rust.scan.v52"
+            | "openplantrace.rust.scan.v53"
+            | "openplantrace.rust.scan.v54"
+            | "openplantrace.rust.scan.v55"
     ) {
         (
             if with_enclosures {
@@ -222,6 +253,16 @@ pub fn placement(scan: &Scan) -> Value {
                                 | "openplantrace.rust.scan.v43"
                                 | "openplantrace.rust.scan.v44"
                                 | "openplantrace.rust.scan.v45"
+                                | "openplantrace.rust.scan.v46"
+                                | "openplantrace.rust.scan.v47"
+                                | "openplantrace.rust.scan.v48"
+                                | "openplantrace.rust.scan.v49"
+                                | "openplantrace.rust.scan.v50"
+                                | "openplantrace.rust.scan.v51"
+                                | "openplantrace.rust.scan.v52"
+                                | "openplantrace.rust.scan.v53"
+                                | "openplantrace.rust.scan.v54"
+                                | "openplantrace.rust.scan.v55"
                         ),
                         matches!(
                             scan.schema_version.as_str(),
@@ -235,6 +276,24 @@ pub fn placement(scan: &Scan) -> Value {
                                 | "openplantrace.rust.scan.v43"
                                 | "openplantrace.rust.scan.v44"
                                 | "openplantrace.rust.scan.v45"
+                                | "openplantrace.rust.scan.v46"
+                                | "openplantrace.rust.scan.v47"
+                                | "openplantrace.rust.scan.v48"
+                                | "openplantrace.rust.scan.v49"
+                                | "openplantrace.rust.scan.v50"
+                                | "openplantrace.rust.scan.v51"
+                                | "openplantrace.rust.scan.v52"
+                                | "openplantrace.rust.scan.v53"
+                                | "openplantrace.rust.scan.v54"
+                                | "openplantrace.rust.scan.v55"
+                        ),
+                        with_bearing_junction_material,
+                        matches!(
+                            scan.schema_version.as_str(),
+                            "openplantrace.rust.scan.v52"
+                                | "openplantrace.rust.scan.v53"
+                                | "openplantrace.rust.scan.v54"
+                                | "openplantrace.rust.scan.v55"
                         ),
                     )
                 })
@@ -498,7 +557,17 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         | "openplantrace.rust.scan.v42"
         | "openplantrace.rust.scan.v43"
         | "openplantrace.rust.scan.v44"
-        | "openplantrace.rust.scan.v45" => true,
+        | "openplantrace.rust.scan.v45"
+        | "openplantrace.rust.scan.v46"
+        | "openplantrace.rust.scan.v47"
+        | "openplantrace.rust.scan.v48"
+        | "openplantrace.rust.scan.v49"
+        | "openplantrace.rust.scan.v50"
+        | "openplantrace.rust.scan.v51"
+        | "openplantrace.rust.scan.v52"
+        | "openplantrace.rust.scan.v53"
+        | "openplantrace.rust.scan.v54"
+        | "openplantrace.rust.scan.v55" => true,
         _ => return Err("unsupported native scan schema".into()),
     };
     if s.pages.is_empty() {
@@ -528,6 +597,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             | "openplantrace.rust.scan.v43"
             | "openplantrace.rust.scan.v44"
             | "openplantrace.rust.scan.v45"
+            | "openplantrace.rust.scan.v46"
+            | "openplantrace.rust.scan.v47"
+            | "openplantrace.rust.scan.v48"
+            | "openplantrace.rust.scan.v49"
+            | "openplantrace.rust.scan.v50"
+            | "openplantrace.rust.scan.v51"
+            | "openplantrace.rust.scan.v52"
+            | "openplantrace.rust.scan.v53"
+            | "openplantrace.rust.scan.v54"
+            | "openplantrace.rust.scan.v55"
     );
     let composite_schema = matches!(
         s.schema_version.as_str(),
@@ -551,6 +630,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             | "openplantrace.rust.scan.v43"
             | "openplantrace.rust.scan.v44"
             | "openplantrace.rust.scan.v45"
+            | "openplantrace.rust.scan.v46"
+            | "openplantrace.rust.scan.v47"
+            | "openplantrace.rust.scan.v48"
+            | "openplantrace.rust.scan.v49"
+            | "openplantrace.rust.scan.v50"
+            | "openplantrace.rust.scan.v51"
+            | "openplantrace.rust.scan.v52"
+            | "openplantrace.rust.scan.v53"
+            | "openplantrace.rust.scan.v54"
+            | "openplantrace.rust.scan.v55"
     );
     let frame_schema = matches!(
         s.schema_version.as_str(),
@@ -573,8 +662,38 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             | "openplantrace.rust.scan.v43"
             | "openplantrace.rust.scan.v44"
             | "openplantrace.rust.scan.v45"
+            | "openplantrace.rust.scan.v46"
+            | "openplantrace.rust.scan.v47"
+            | "openplantrace.rust.scan.v48"
+            | "openplantrace.rust.scan.v49"
+            | "openplantrace.rust.scan.v50"
+            | "openplantrace.rust.scan.v51"
+            | "openplantrace.rust.scan.v52"
+            | "openplantrace.rust.scan.v53"
+            | "openplantrace.rust.scan.v54"
+            | "openplantrace.rust.scan.v55"
     );
-    let joined_stock_schema = s.schema_version == "openplantrace.rust.scan.v45";
+    let short_partition_batt_piers = s.schema_version == "openplantrace.rust.scan.v55";
+    let junction_batt_schema =
+        short_partition_batt_piers || s.schema_version == "openplantrace.rust.scan.v54";
+    let outlined_batt_schema =
+        junction_batt_schema || s.schema_version == "openplantrace.rust.scan.v53";
+    let native_portal_schema =
+        outlined_batt_schema || s.schema_version == "openplantrace.rust.scan.v52";
+    let native_stock_schema =
+        native_portal_schema || s.schema_version == "openplantrace.rust.scan.v51";
+    let local_authored_scope =
+        native_stock_schema || s.schema_version == "openplantrace.rust.scan.v50";
+    let signed_source_schema =
+        local_authored_scope || s.schema_version == "openplantrace.rust.scan.v49";
+    let current_graph_schema =
+        signed_source_schema || s.schema_version == "openplantrace.rust.scan.v48";
+    let connected_wall_stock_schema =
+        current_graph_schema || s.schema_version == "openplantrace.rust.scan.v47";
+    let source_review_schema =
+        connected_wall_stock_schema || s.schema_version == "openplantrace.rust.scan.v46";
+    let joined_stock_schema =
+        source_review_schema || s.schema_version == "openplantrace.rust.scan.v45";
     let detailed_stock_schema =
         joined_stock_schema || s.schema_version == "openplantrace.rust.scan.v44";
     let north_facade_schema =
@@ -603,12 +722,62 @@ pub fn validate(s: &Scan) -> Result<(), String> {
     let exterior_piers = painted_runs || s.schema_version == "openplantrace.rust.scan.v29";
     let bounded_cores = exterior_piers || s.schema_version == "openplantrace.rust.scan.v28";
     for page in &s.pages {
-        let pre_continuations = crate::placement::raster_continuations::before_replay(
-            page,
+        if junction_batt_schema {
+            crate::input::partition_batt_fragments::validate(page, short_partition_batt_piers)?;
+        } else if !page.partition_batt_fragments.is_empty()
+            || page
+                .exterior_white_stock
+                .iter()
+                .any(|receipt| receipt.batt_corner.is_some() || receipt.batt_mitre.is_some())
+        {
+            return Err(
+                "partition batt and short corner evidence requires scan v54 or newer".into(),
+            );
+        }
+        if !native_portal_schema
+            && page
+                .exterior_white_stock
+                .iter()
+                .any(|r| !r.mitres.is_empty())
+        {
+            return Err("exterior white stock mitres require scan v52 or newer".into());
+        }
+        if !source_review_schema
+            && (!page.pocket_door_cuts.is_empty()
+                || page
+                    .opening_evidence()
+                    .any(|o| o.evidence == OpeningEvidence::AuthoredPocketSlidingDoor))
+        {
+            return Err("authored pocket sliding doors require scan v46 or newer".into());
+        }
+        let mut pre_continuations = std::borrow::Cow::Borrowed(page);
+        crate::openings::pocket_sliding::short_chase::rewind_recovery(
+            &mut pre_continuations,
+            native_portal_schema,
+        )?;
+        if native_stock_schema {
+            crate::openings::signed_short_swing::rewind_recovery_v51(&mut pre_continuations)?;
+        } else {
+            crate::openings::signed_short_swing::rewind_recovery(
+                &mut pre_continuations,
+                signed_source_schema,
+            )?;
+        }
+        crate::openings::pocket_sliding::rewind_recovery(&mut pre_continuations)?;
+        crate::placement::raster_continuations::rewind_for_replay(
+            &mut pre_continuations,
             raster_continuation_schema,
         )?;
-        let pre_corner = crate::placement::raster_corner_course::before_replay(
+        let pre_interrupted = crate::placement::raster_interrupted_course::before_replay(
             &pre_continuations,
+            connected_wall_stock_schema,
+        )?;
+        let pre_transverse = crate::placement::raster_transverse_course::before_replay(
+            &pre_interrupted,
+            source_review_schema,
+        )?;
+        let pre_corner = crate::placement::raster_corner_course::before_replay(
+            &pre_transverse,
             joined_stock_schema,
         )?;
         let pre_aligned = crate::placement::raster_aligned_course::before_replay(
@@ -652,47 +821,76 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         {
             return Err("layerless overhead projections require scan v39 or newer".into());
         }
-        let before_masked_stock =
-            crate::placement::masked_junction_stock::before_recovery(physical_page)?;
-        if !joined_stock_schema && matches!(before_masked_stock, std::borrow::Cow::Owned(_)) {
+        // The saved physical page remains live for comparison. Within the
+        // reverse exterior passes, reuse the first owned working page.
+        let mut before_piers = std::borrow::Cow::Borrowed(physical_page);
+        let batt_windows = crate::openings::batt_window_frames::rewind(&mut before_piers)?;
+        if !outlined_batt_schema && batt_windows {
+            return Err("batt window frames require scan v53 or newer".into());
+        }
+        let white_overhead = crate::placement::rewind_white_overhead(&mut before_piers)?;
+        if !native_portal_schema && white_overhead {
+            return Err("white stock overhead portals require scan v52 or newer".into());
+        }
+        let exterior_white_stock = crate::placement::rewind_white_stock(&mut before_piers)?;
+        if !native_stock_schema && exterior_white_stock {
+            return Err("exterior white wall stock requires scan v51 or newer".into());
+        }
+        let finite_batts = crate::placement::rewind_finite_batts(&mut before_piers)?;
+        if !local_authored_scope && finite_batts {
+            return Err("finite exterior batts require scan v50 or newer".into());
+        }
+        let bearing = crate::placement::bearing_spine_stock::rewind_recovery(&mut before_piers)?;
+        let facade_corner =
+            crate::placement::masked_facade_corner::rewind_recovery(&mut before_piers)?;
+        if connected_wall_stock_schema {
+            crate::input::masked_facade_corner::validate(physical_page)?;
+        } else if !physical_page.masked_facade_corners.is_empty() || bearing || facade_corner {
+            return Err("connected wall stock requires scan v47 or newer".into());
+        }
+        let masked_facade =
+            crate::placement::masked_facade_end::rewind_recovery(&mut before_piers)?;
+        if source_review_schema {
+            crate::input::masked_facade_end::validate(physical_page)?;
+        } else if !physical_page.masked_facade_ends.is_empty() || masked_facade {
+            return Err("visible masked facade ends require scan v46 or newer".into());
+        }
+        let masked_stock =
+            crate::placement::masked_junction_stock::rewind_recovery(&mut before_piers)?;
+        if !joined_stock_schema && masked_stock {
             return Err("masked junction stock placement requires scan v45 or newer".into());
         }
-        let before_pocket = crate::placement::pocket_stock::before_recovery(&before_masked_stock)?;
-        let before_recessed = crate::placement::recessed_stock::before_recovery(&before_pocket)?;
-        if !detailed_stock_schema
-            && (matches!(before_pocket, std::borrow::Cow::Owned(_))
-                || matches!(before_recessed, std::borrow::Cow::Owned(_)))
-        {
+        let pocket = crate::placement::pocket_stock::rewind_recovery(&mut before_piers)?;
+        let recessed = crate::placement::recessed_stock::rewind_recovery(&mut before_piers)?;
+        if !detailed_stock_schema && (pocket || recessed) {
             return Err("detailed stock placement requires scan v44 or newer".into());
         }
-        let before_capped_facade =
-            crate::placement::capped_facade::before_recovery(&before_recessed)?;
-        if !north_facade_schema && matches!(before_capped_facade, std::borrow::Cow::Owned(_)) {
+        let capped_facade = crate::placement::capped_facade::rewind_recovery(&mut before_piers)?;
+        if !north_facade_schema && capped_facade {
             return Err("capped facade requires scan v43 or newer".into());
         }
-        let before_facade =
-            crate::placement::stepped_facade::before_recovery(&before_capped_facade)?;
-        if !facade_stock_schema && matches!(before_facade, std::borrow::Cow::Owned(_)) {
+        let stepped_facade = crate::placement::stepped_facade::rewind_recovery(&mut before_piers)?;
+        if !facade_stock_schema && stepped_facade {
             return Err("stepped facade requires scan v42 or newer".into());
         }
-        let before_dashed = crate::openings::dashed_swing::before_recovery(&before_facade)?;
-        if !connected_stock_schema && matches!(before_dashed, std::borrow::Cow::Owned(_)) {
+        let dashed = crate::openings::dashed_swing::rewind_recovery(&mut before_piers)?;
+        if !connected_stock_schema && dashed {
             return Err("dashed native doorway stock requires scan v41 or newer".into());
         }
-        let before_terminal = crate::openings::layerless_overhead::before_terminal_recovery(
-            &before_dashed,
+        crate::openings::layerless_overhead::rewind_terminal_recovery(
+            &mut before_piers,
             terminal_stock_schema,
         )?;
-        let before_layerless = if late_opening_schema {
-            crate::openings::layerless_overhead::before_recovery(&before_terminal)?
+        if late_opening_schema {
+            crate::openings::layerless_overhead::rewind_recovery(&mut before_piers)?;
         } else {
-            std::borrow::Cow::Borrowed(physical_page)
-        };
-        let before_rough = if rough_glazing_schema {
-            crate::windows::rough_glazing::before_recovery(&before_layerless)?
+            before_piers = std::borrow::Cow::Borrowed(physical_page);
+        }
+        if rough_glazing_schema {
+            crate::windows::rough_glazing::rewind_recovery(&mut before_piers)?;
         } else {
-            std::borrow::Cow::Borrowed(physical_page)
-        };
+            before_piers = std::borrow::Cow::Borrowed(physical_page);
+        }
         if !contacts_schema
             && physical_page
                 .opening_evidence()
@@ -721,8 +919,8 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         {
             return Err("authored window frames require scan v27 or newer".into());
         }
-        let before_piers = if exterior_piers {
-            crate::placement::before_exterior_recovery(&before_rough)
+        if exterior_piers {
+            crate::placement::rewind_exterior_recovery(&mut before_piers);
         } else {
             if physical_page
                 .opening_evidence()
@@ -730,8 +928,8 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             {
                 return Err("authored exterior swing casings require scan v29 or newer".into());
             }
-            std::borrow::Cow::Borrowed(physical_page)
-        };
+            before_piers = std::borrow::Cow::Borrowed(physical_page);
+        }
         // Only a saved late owner needs its earlier decision inventory reconstructed.
         // Every page still replays the late passes and compares every final decision.
         let replay_vector_selection = double_inset_schema
@@ -820,6 +1018,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                     | "openplantrace.rust.scan.v43"
                     | "openplantrace.rust.scan.v44"
                     | "openplantrace.rust.scan.v45"
+                    | "openplantrace.rust.scan.v46"
+                    | "openplantrace.rust.scan.v47"
+                    | "openplantrace.rust.scan.v48"
+                    | "openplantrace.rust.scan.v49"
+                    | "openplantrace.rust.scan.v50"
+                    | "openplantrace.rust.scan.v51"
+                    | "openplantrace.rust.scan.v52"
+                    | "openplantrace.rust.scan.v53"
+                    | "openplantrace.rust.scan.v54"
+                    | "openplantrace.rust.scan.v55"
             )
         {
             return Err("material tile evidence requires scan v5 or newer".into());
@@ -866,6 +1074,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         );
         if uses_paint && p.placement_paint_ids.is_none() {
             return Err("missing placement paint inventory".into());
@@ -918,6 +1136,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         ) && p.walls.iter().any(crate::placement::stroked::is_recovered)
         {
             return Err("recovered stroke-pair walls require scan v8 or newer".into());
@@ -963,6 +1191,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         ) && p
             .primitives
             .iter()
@@ -1008,7 +1246,17 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v42"
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45" => 1,
+                | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55" => 1,
                 _ => return Err("automatic PDF metadata requires scan v9 or newer".into()),
             };
             if info.analysis_revision != revision {
@@ -1065,6 +1313,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         );
         if !matches!(
             s.schema_version.as_str(),
@@ -1099,6 +1357,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         ) && p.placement_decisions.iter().flatten().any(|d| {
             matches!(
                 d.reason,
@@ -1139,6 +1407,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         ) {
             crate::finish_visibility::validate(p)?;
         } else if p.finish_visibility.is_some()
@@ -1153,7 +1431,7 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             return Err("finish visibility evidence requires scan v16 or newer".into());
         }
         if paint_remainders {
-            crate::input::validate_paint_remainders(p)?;
+            crate::input::validate_paint_remainders(p, signed_source_schema)?;
         } else if !p.placement_paint_remainders.is_empty() {
             return Err("terminal paint remainders require scan v32 or newer".into());
         }
@@ -1165,6 +1443,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             )?;
         } else if !p.white_nested_walls.is_empty() {
             return Err("white wall framing receipts require scan v33 or newer".into());
+        }
+        if native_stock_schema {
+            crate::input::exterior_white_stock::validate(
+                p.page_number,
+                &p.exterior_white_stock,
+                &p.primitives,
+                &p.material_tiles,
+            )?;
+        } else if !p.exterior_white_stock.is_empty() {
+            return Err("exterior white wall framing receipts require scan v51 or newer".into());
         }
         if terminal_stock_schema {
             crate::input::terminal_stock::validate(p)?;
@@ -1257,6 +1545,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         ) {
             crate::openings::validate_paired_gap_openings(p)?;
         }
@@ -1291,6 +1589,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         ) && p
             .openings
             .iter()
@@ -1324,6 +1632,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         ) && p
             .openings
             .iter()
@@ -1656,6 +1974,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                     | "openplantrace.rust.scan.v43"
                     | "openplantrace.rust.scan.v44"
                     | "openplantrace.rust.scan.v45"
+                    | "openplantrace.rust.scan.v46"
+                    | "openplantrace.rust.scan.v47"
+                    | "openplantrace.rust.scan.v48"
+                    | "openplantrace.rust.scan.v49"
+                    | "openplantrace.rust.scan.v50"
+                    | "openplantrace.rust.scan.v51"
+                    | "openplantrace.rust.scan.v52"
+                    | "openplantrace.rust.scan.v53"
+                    | "openplantrace.rust.scan.v54"
+                    | "openplantrace.rust.scan.v55"
             ),
         )?;
         for v in &p.objects {
@@ -1740,7 +2068,11 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         validation_stage.next("validate_placement_and_enclosures_replay");
         let base_selection = if replay_late_selection {
             let mut early = p.clone();
-            early.placement_decisions = Some(crate::placement::select(p)?);
+            early.placement_decisions = Some(if local_authored_scope {
+                crate::placement::select_scan_v50(p)?
+            } else {
+                crate::placement::select(p)?
+            });
             crate::windows::validate_window_units(
                 &before_piers,
                 &early,
@@ -1794,10 +2126,24 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             | "openplantrace.rust.scan.v42"
             | "openplantrace.rust.scan.v43"
             | "openplantrace.rust.scan.v44"
-            | "openplantrace.rust.scan.v45" => {
+            | "openplantrace.rust.scan.v45"
+            | "openplantrace.rust.scan.v46"
+            | "openplantrace.rust.scan.v47"
+            | "openplantrace.rust.scan.v48"
+            | "openplantrace.rust.scan.v49"
+            | "openplantrace.rust.scan.v50"
+            | "openplantrace.rust.scan.v51"
+            | "openplantrace.rust.scan.v52"
+            | "openplantrace.rust.scan.v53"
+            | "openplantrace.rust.scan.v54"
+            | "openplantrace.rust.scan.v55" => {
                 if paint_remainders {
                     if !replay_late_selection {
-                        crate::placement::validate(p, true)?;
+                        if local_authored_scope {
+                            crate::placement::validate_scan_v50(p)?;
+                        } else {
+                            crate::placement::validate(p, true)?;
+                        }
                     }
                 } else if mitre_stock {
                     crate::placement::validate_preview36(p)?;
@@ -1887,6 +2233,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         ) && p.exterior_enclosures.is_some()
         {
             return Err("exterior enclosure inventory requires scan v8 or newer".into());
@@ -1914,6 +2270,15 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                     capped_facade: north_facade_schema,
                     detailed_wall_stock: detailed_stock_schema,
                     joined_wall_stock: joined_stock_schema,
+                    masked_facade_ends: source_review_schema,
+                    connected_wall_stock: connected_wall_stock_schema,
+                    pocket_seats: current_graph_schema,
+                    masked_partition_stock: signed_source_schema,
+                    finite_exterior_batts: local_authored_scope,
+                    outlined_exterior_batts: outlined_batt_schema,
+                    short_partition_batt_piers,
+                    exterior_white_stock: native_stock_schema,
+                    white_stock_overhead: native_portal_schema,
                 },
             )?;
         }
@@ -1953,6 +2318,16 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         ) {
             let saved = p
                 .exterior_connections
@@ -1979,14 +2354,34 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 | "openplantrace.rust.scan.v42"
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45" => {
+                | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55" => {
                     let graph_page = if raster_stock_graph {
                         &pre_continuations
                     } else {
                         physical_page
                     };
-                    if north_facade_schema {
+                    if short_partition_batt_piers {
+                        crate::placement::connections::build_scan_v55(graph_page)?
+                    } else if outlined_batt_schema {
+                        crate::placement::connections::build_scan_v53(graph_page)?
+                    } else if native_portal_schema {
+                        crate::placement::connections::build_scan_v52(graph_page)?
+                    } else if local_authored_scope {
+                        crate::placement::connections::build_scan_v50(graph_page)?
+                    } else if current_graph_schema {
                         crate::placement::connections::build(graph_page)?
+                    } else if north_facade_schema {
+                        crate::placement::connections::build_scan_v47(graph_page)?
                     } else {
                         crate::placement::connections::build_scan_v42(graph_page)?
                     }
@@ -2172,6 +2567,16 @@ pub fn write_bundle_with_extra(
                 | "openplantrace.rust.scan.v43"
                 | "openplantrace.rust.scan.v44"
                 | "openplantrace.rust.scan.v45"
+                | "openplantrace.rust.scan.v46"
+                | "openplantrace.rust.scan.v47"
+                | "openplantrace.rust.scan.v48"
+                | "openplantrace.rust.scan.v49"
+                | "openplantrace.rust.scan.v50"
+                | "openplantrace.rust.scan.v51"
+                | "openplantrace.rust.scan.v52"
+                | "openplantrace.rust.scan.v53"
+                | "openplantrace.rust.scan.v54"
+                | "openplantrace.rust.scan.v55"
         ) {
             json_file(temp.join("connections.json"), &connections(scan), false)?;
         }

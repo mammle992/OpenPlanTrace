@@ -119,6 +119,16 @@ pub(super) fn draft(path: &Path, args: &Args) -> Result<Value, String> {
             | "openplantrace.rust.scan.v43"
             | "openplantrace.rust.scan.v44"
             | "openplantrace.rust.scan.v45"
+            | "openplantrace.rust.scan.v46"
+            | "openplantrace.rust.scan.v47"
+            | "openplantrace.rust.scan.v48"
+            | "openplantrace.rust.scan.v49"
+            | "openplantrace.rust.scan.v50"
+            | "openplantrace.rust.scan.v51"
+            | "openplantrace.rust.scan.v52"
+            | "openplantrace.rust.scan.v53"
+            | "openplantrace.rust.scan.v54"
+            | "openplantrace.rust.scan.v55"
     ) {
         let typed: Scan = serde_json::from_value(scan).map_err(|e| e.to_string())?;
         export::validate(&typed)?;

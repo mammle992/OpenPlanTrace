@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod authored;
+mod batt_door_thresholds;
+mod batt_thresholds;
 mod exterior_boundaries;
 mod exterior_finite_contacts;
 mod exterior_paint_joints;
@@ -63,7 +65,10 @@ pub enum ConnectionKind {
     RasterCourseContact,
     RecessedStockContact,
     RasterCornerSeat,
+    RasterTransverseSeat,
+    RasterInterruptedCornerSeat,
     MaskedStockContact,
+    BearingStockContact,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -494,7 +499,11 @@ struct SourcePath {
 }
 
 impl SourcePath {
-    fn facade(p: super::stepped_facade::Joint, evidence: &'static str) -> Self {
+    fn from_joint(
+        p: super::stepped_facade::Joint,
+        kind: ConnectionKind,
+        evidence: &'static str,
+    ) -> Self {
         let [start, end] = p.points;
         Self {
             wall_ids: p.wall_ids,
@@ -504,7 +513,7 @@ impl SourcePath {
                 .chain([end])
                 .collect(),
             source_ids: p.source_ids,
-            kind: ConnectionKind::MeasuredCorner,
+            kind,
             evidence,
         }
     }
@@ -813,7 +822,10 @@ impl Builder {
                     | ConnectionKind::RasterCourseContact
                     | ConnectionKind::RecessedStockContact
                     | ConnectionKind::RasterCornerSeat
+                    | ConnectionKind::RasterTransverseSeat
+                    | ConnectionKind::RasterInterruptedCornerSeat
                     | ConnectionKind::MaskedStockContact
+                    | ConnectionKind::BearingStockContact
             ),
             adds_wall_material: false,
             requires_review: true,
@@ -825,11 +837,89 @@ impl Builder {
 /// Build a separate graph from a validated native scan. Observed walls, existing
 /// graph nodes, aperture measurements and placement material remain unchanged.
 pub fn build(page: &PageScan) -> Result<ConnectionPass, String> {
+    build_certified_facades(
+        page,
+        true,
+        super::authored_scope::supports(page),
+        false,
+        false,
+        false,
+    )
+}
+
+pub(crate) fn build_scan_v50(page: &PageScan) -> Result<ConnectionPass, String> {
+    build_certified_facades(
+        page,
+        true,
+        super::authored_scope::supports_local(page),
+        false,
+        false,
+        false,
+    )
+}
+
+pub(crate) fn build_scan_v52(page: &PageScan) -> Result<ConnectionPass, String> {
+    build_certified_facades(
+        page,
+        true,
+        super::authored_scope::supports_local(page),
+        true,
+        false,
+        false,
+    )
+}
+
+pub(crate) fn build_scan_v53(page: &PageScan) -> Result<ConnectionPass, String> {
+    build_certified_facades(
+        page,
+        true,
+        super::authored_scope::supports_local(page),
+        true,
+        true,
+        false,
+    )
+}
+
+pub(crate) fn build_scan_v55(page: &PageScan) -> Result<ConnectionPass, String> {
+    build_certified_facades(
+        page,
+        true,
+        super::authored_scope::supports_local(page),
+        true,
+        true,
+        true,
+    )
+}
+
+pub(crate) fn build_scan_v47(page: &PageScan) -> Result<ConnectionPass, String> {
+    build_certified_facades(
+        page,
+        false,
+        super::authored_scope::supports(page),
+        false,
+        false,
+        false,
+    )
+}
+
+fn build_certified_facades(
+    page: &PageScan,
+    interrupted_corners: bool,
+    authored_vectors: bool,
+    white_stock_portals: bool,
+    batt_portals: bool,
+    partition_batt_portals: bool,
+) -> Result<ConnectionPass, String> {
     build_measured(
         &crate::placement::effective_page(page),
-        super::authored_scope::supports(page),
+        authored_vectors,
         true,
-        ExteriorLinks::CertifiedFacades,
+        ExteriorLinks::CertifiedFacades {
+            interrupted_corners,
+            white_stock_portals,
+            batt_portals,
+            partition_batt_portals,
+        },
     )
 }
 
@@ -902,19 +992,24 @@ enum ExteriorLinks {
     Legacy,
     Exact,
     SteppedJambs,
-    CertifiedFacades,
+    CertifiedFacades {
+        interrupted_corners: bool,
+        white_stock_portals: bool,
+        batt_portals: bool,
+        partition_batt_portals: bool,
+    },
 }
 
 impl ExteriorLinks {
     fn exact_contacts(self) -> bool {
         matches!(
             self,
-            Self::Exact | Self::SteppedJambs | Self::CertifiedFacades
+            Self::Exact | Self::SteppedJambs | Self::CertifiedFacades { .. }
         )
     }
 
     fn stepped_jambs(self) -> bool {
-        matches!(self, Self::SteppedJambs | Self::CertifiedFacades)
+        matches!(self, Self::SteppedJambs | Self::CertifiedFacades { .. })
     }
 }
 
@@ -1009,11 +1104,64 @@ fn build_measured(
                 .push(&page.walls[i]);
         }
     }
+    let use_stock_portals = matches!(
+        exterior,
+        ExteriorLinks::CertifiedFacades {
+            white_stock_portals: true,
+            ..
+        }
+    );
+    let mut white_stock_portals = HashMap::new();
+    if use_stock_portals {
+        use super::exterior_cores::white_stock::{PortalProof, white_pedestrian_portals};
+        for PortalProof {
+            opening_id,
+            start,
+            end,
+            half,
+            host_ids,
+            source_ids,
+        } in white_pedestrian_portals(page)
+        {
+            white_stock_portals.insert(
+                opening_id,
+                (
+                    Rect {
+                        a: start,
+                        b: end,
+                        half,
+                    },
+                    FramedDoor {
+                        host_ids,
+                        source_ids,
+                    },
+                ),
+            );
+        }
+    }
     let mut apertures = vec![];
     let source = authored_vectors.then(|| authored::Source::new(page));
     for o in &page.openings {
         charge(&mut work, 1)?;
         charge(&mut work, o.host_wall_ids.len())?;
+        let mut stock_portal = white_stock_portals.remove(&o.id);
+        if use_stock_portals && super::exterior_cores::white_stock::is_white_overhead(o) {
+            let hosts: Vec<_> = o
+                .host_wall_ids
+                .iter()
+                .filter(|id| ready.contains(id.as_str()))
+                .filter_map(|id| wall_by_id.get(id.as_str()).map(|&i| &page.walls[i]))
+                .collect();
+            stock_portal = finite_capped_wall_axis(o, &hosts, eps);
+        }
+        if let Some((rect, proof)) = stock_portal {
+            apertures.push(Aperture {
+                opening: o,
+                rect,
+                framed_door: Some(proof),
+            });
+            continue;
+        }
         if let Some((rect, proof)) =
             framed_hosts
                 .get(o.id.as_str())
@@ -1363,12 +1511,20 @@ fn build_measured(
     }
     let facade_paths = super::stepped_facade::joints(page)
         .into_iter()
-        .map(|p| SourcePath::facade(p, "source_bounded_stepped_facade_contact"))
-        .chain(
-            super::capped_facade::joints(page)
-                .into_iter()
-                .map(|p| SourcePath::facade(p, "source_bounded_capped_facade_contact")),
-        );
+        .map(|p| {
+            SourcePath::from_joint(
+                p,
+                ConnectionKind::MeasuredCorner,
+                "source_bounded_stepped_facade_contact",
+            )
+        })
+        .chain(super::capped_facade::joints(page).into_iter().map(|p| {
+            SourcePath::from_joint(
+                p,
+                ConnectionKind::MeasuredCorner,
+                "source_bounded_capped_facade_contact",
+            )
+        }));
     let shoulders = super::raster_jamb_return::contacts(page)?
         .into_iter()
         .map(|p| SourcePath {
@@ -1406,6 +1562,15 @@ fn build_measured(
             kind: ConnectionKind::RasterCornerSeat,
             evidence: "source_bounded_raster_corner_seat",
         });
+    let raster_transverse_seats = super::raster_transverse_course::contacts(page)?
+        .into_iter()
+        .map(|p| SourcePath {
+            wall_ids: p.wall_ids,
+            path: p.points,
+            source_ids: p.source_ids,
+            kind: ConnectionKind::RasterTransverseSeat,
+            evidence: "source_bounded_raster_transverse_seat",
+        });
     let masked_junctions = super::masked_junction_stock::joints(page)
         .into_iter()
         .map(|p| SourcePath {
@@ -1415,12 +1580,52 @@ fn build_measured(
             kind: ConnectionKind::MaskedStockContact,
             evidence: "source_bounded_masked_stock_junction",
         });
+    let masked_facade_corners = super::masked_facade_corner::joints(page)
+        .into_iter()
+        .map(|p| SourcePath {
+            wall_ids: p.wall_ids,
+            path: p.points.to_vec(),
+            source_ids: p.source_ids,
+            kind: ConnectionKind::MaskedStockContact,
+            evidence: "source_bounded_masked_facade_corner",
+        });
+    let bearing_spine = super::bearing_spine_stock::joints(page)
+        .into_iter()
+        .map(|p| {
+            SourcePath::from_joint(
+                p,
+                ConnectionKind::BearingStockContact,
+                "source_bounded_bearing_spine_contact",
+            )
+        });
+    let interrupted_corners = if matches!(
+        exterior,
+        ExteriorLinks::CertifiedFacades {
+            interrupted_corners: true,
+            ..
+        }
+    ) {
+        super::raster_interrupted_corner::contacts(page)?
+    } else {
+        vec![]
+    };
+    let interrupted_corners = interrupted_corners.into_iter().map(|p| SourcePath {
+        wall_ids: p.wall_ids,
+        path: p.points.to_vec(),
+        source_ids: p.source_ids,
+        kind: ConnectionKind::RasterInterruptedCornerSeat,
+        evidence: "source_bounded_raster_interrupted_corner_seat",
+    });
     for proof in facade_paths
         .chain(shoulders)
         .chain(aligned_courses)
         .chain(recessed_branches)
         .chain(raster_corner_seats)
         .chain(masked_junctions)
+        .chain(raster_transverse_seats)
+        .chain(masked_facade_corners)
+        .chain(bearing_spine)
+        .chain(interrupted_corners)
     {
         let mut path = proof.path;
         path.dedup_by(|a, b| a.distance(*b) <= eps);
@@ -1717,6 +1922,39 @@ fn build_measured(
                 .push("Exact stepped jamb review exceeded the optional graph work limit.".into());
         }
     }
+    if let ExteriorLinks::CertifiedFacades {
+        batt_portals: true,
+        partition_batt_portals,
+        ..
+    } = exterior
+    {
+        let previous = links.len();
+        let complete = batt_thresholds::append(
+            page,
+            &solids,
+            &apertures,
+            &mut links,
+            eps,
+            &mut work,
+            partition_batt_portals,
+        );
+        let recessed_complete = !partition_batt_portals
+            || batt_door_thresholds::append(page, &solids, &apertures, &mut links, eps, &mut work);
+        if complete && recessed_complete {
+            let resolved: HashSet<_> = links[previous..]
+                .iter()
+                .flat_map(|link| &link.opening_ids)
+                .map(|id| format!("Opening {id} has an unsupported jamb in the ready-wall graph; its threshold remains unresolved."))
+                .collect();
+            report
+                .diagnostics
+                .retain(|message| !resolved.contains(message));
+        } else {
+            report.diagnostics.push(
+                "Batt opening threshold review exceeded its optional graph work limit.".into(),
+            );
+        }
+    }
     // Resolve all cuts before emitting links so exact shared points retain one
     // deterministic coordinate even when source projections differ by roundoff.
     for s in &mut solids {
@@ -1880,7 +2118,7 @@ fn finish(
             &adj,
             &wall_by_id,
             exterior.stepped_jambs(),
-            exterior == ExteriorLinks::CertifiedFacades,
+            matches!(exterior, ExteriorLinks::CertifiedFacades { .. }),
             eps,
             work,
         );
@@ -2214,12 +2452,18 @@ mod tests {
                     placement_contact_paint: vec![],
                     placement_paint_remainders: vec![],
                     white_nested_walls: vec![],
+                    exterior_white_stock: vec![],
+                    partition_batt_fragments: vec![],
                     terminal_stock: vec![],
                     local_stock: vec![],
                     stepped_stock: vec![],
                     capped_stock: vec![],
                     recessed_stock: vec![],
                     masked_junction_stock: vec![],
+                    masked_facade_ends: vec![],
+                    masked_facade_corners: vec![],
+                    pocket_door_cuts: vec![],
+                    short_pocket_cuts: vec![],
                     pocket_stock: vec![],
                 }],
                 warnings: vec![],
@@ -2433,12 +2677,18 @@ mod tests {
                         placement_contact_paint: vec![],
                         placement_paint_remainders: vec![],
                         white_nested_walls: vec![],
+                        exterior_white_stock: vec![],
+                        partition_batt_fragments: vec![],
                         terminal_stock: vec![],
                         local_stock: vec![],
                         stepped_stock: vec![],
                         capped_stock: vec![],
                         recessed_stock: vec![],
                         masked_junction_stock: vec![],
+                        masked_facade_ends: vec![],
+                        masked_facade_corners: vec![],
+                        pocket_door_cuts: vec![],
+                        short_pocket_cuts: vec![],
                         pocket_stock: vec![],
                     }],
                     warnings: vec![],

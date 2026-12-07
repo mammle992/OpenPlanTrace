@@ -1,11 +1,15 @@
 //! Choose coordinate-ready walls from observations. Opening hosts and measured wall extents
 //! remain in the source scan regardless of their placement status.
 pub(crate) mod authored_scope;
+pub(crate) mod bearing_spine_stock;
 pub mod connections;
 mod effective;
 pub mod enclosures;
 mod exterior;
 mod exterior_cores;
+pub(crate) use exterior_cores::white_stock::{append_white_overhead, rewind_white_overhead};
+pub(crate) use exterior_cores::{append_finite_batts, rewind_finite_batts};
+pub(crate) use exterior_cores::{append_white_stock, rewind_white_stock};
 mod exterior_piers;
 pub(crate) mod finish_attachments;
 mod inner_mitre_stock;
@@ -23,7 +27,10 @@ mod hatching;
 pub mod insulation;
 pub(crate) mod jamb;
 mod laminates;
+pub(crate) mod masked_facade_corner;
+pub(crate) mod masked_facade_end;
 pub(crate) mod masked_junction_stock;
+pub(crate) mod masked_partition_stock;
 mod material;
 mod overlap;
 pub(crate) mod pocket_stock;
@@ -32,15 +39,19 @@ pub(crate) mod raster_aligned_course;
 pub(crate) mod raster_continuations;
 pub(crate) mod raster_corner_course;
 pub(crate) mod raster_hinged_doors;
+pub(crate) mod raster_interrupted_corner;
+pub(crate) mod raster_interrupted_course;
 pub(crate) mod raster_jamb_return;
 pub(crate) mod raster_jamb_stocks;
 pub(crate) mod raster_narrow_course;
+pub(crate) mod raster_transverse_course;
 pub(crate) mod recessed_stock;
 mod skew_cores;
 mod staggered_cores;
 pub(crate) mod stepped_facade;
 pub(crate) mod stroked;
 pub(crate) mod wall_layers;
+pub(crate) mod white_mitres;
 pub(crate) mod white_nested;
 use crate::model::{PageScan, Point, Wall};
 use material::{WallMaterial, materials};
@@ -124,6 +135,12 @@ pub enum WallReason {
     SourceBoundedPocketStock,
     SourceBoundedMaskedJunctionStock,
     SourceBoundedRasterCornerCourse,
+    SourceBoundedMaskedFacadeEnd,
+    SourceBoundedRasterTransverseCourse,
+    SourceBoundedRasterInterruptedCourse,
+    SourceBoundedMaskedFacadeCorner,
+    SourceBoundedBearingSpine,
+    SourceBoundedAnnotatedPartition,
     RasterFacesNeedReview,
     RasterContextBudgetExceeded,
 }
@@ -428,13 +445,24 @@ fn select_preview27(page: &PageScan, authored: bool) -> Result<Vec<WallDecision>
 }
 
 pub(crate) fn select(page: &PageScan) -> Result<Vec<WallDecision>, String> {
-    let mut decisions = select_before_remainders(page)?;
+    select_with_authored_scope(page, authored_scope::supports(page))
+}
+
+pub(crate) fn select_scan_v50(page: &PageScan) -> Result<Vec<WallDecision>, String> {
+    select_with_authored_scope(page, authored_scope::supports_local(page))
+}
+
+fn select_with_authored_scope(
+    page: &PageScan,
+    authored: bool,
+) -> Result<Vec<WallDecision>, String> {
+    let mut decisions = select_before_remainders(page, authored)?;
     select_remainders(page, &mut decisions);
     Ok(decisions)
 }
 
-fn select_before_remainders(page: &PageScan) -> Result<Vec<WallDecision>, String> {
-    let mut decisions = select_before_interior_mitre(page)?;
+fn select_before_remainders(page: &PageScan, authored: bool) -> Result<Vec<WallDecision>, String> {
+    let mut decisions = select_before_interior_mitre(page, authored)?;
     select_interior_mitre(page, &mut decisions);
     Ok(decisions)
 }
@@ -443,8 +471,11 @@ pub(crate) fn select_remainders(page: &PageScan, decisions: &mut [WallDecision])
     cavity_cores::select_remainders(page, decisions);
 }
 
-fn select_before_interior_mitre(page: &PageScan) -> Result<Vec<WallDecision>, String> {
-    let mut decisions = select_before_painted_runs(page)?;
+fn select_before_interior_mitre(
+    page: &PageScan,
+    authored: bool,
+) -> Result<Vec<WallDecision>, String> {
+    let mut decisions = select_before_painted_runs(page, authored)?;
     select_painted_runs(page, &mut decisions);
     Ok(decisions)
 }
@@ -453,8 +484,11 @@ pub(crate) fn select_interior_mitre(page: &PageScan, decisions: &mut [WallDecisi
     inner_mitre_stock::select(page, decisions);
 }
 
-fn select_before_painted_runs(page: &PageScan) -> Result<Vec<WallDecision>, String> {
-    let mut decisions = select_after_staggered_cores(page, authored_scope::supports(page))?;
+fn select_before_painted_runs(
+    page: &PageScan,
+    authored: bool,
+) -> Result<Vec<WallDecision>, String> {
+    let mut decisions = select_after_staggered_cores(page, authored)?;
     select_bounded_wall_cores(page, &mut decisions);
     Ok(decisions)
 }
@@ -536,7 +570,7 @@ pub(crate) fn has_bounded_wall_context(page: &PageScan) -> bool {
             .is_some_and(|pdf| pdf.route == crate::input::raster::PdfRoute::Raster)
 }
 
-pub(crate) fn before_exterior_recovery(page: &PageScan) -> std::borrow::Cow<'_, PageScan> {
+pub(crate) fn rewind_exterior_recovery(page: &mut std::borrow::Cow<'_, PageScan>) {
     let first = page.walls.iter().position(exterior_pier);
     let door = |o: &crate::model::Opening| {
         matches!(
@@ -546,21 +580,21 @@ pub(crate) fn before_exterior_recovery(page: &PageScan) -> std::borrow::Cow<'_, 
         )
     };
     if first.is_none() && !page.openings.iter().any(door) {
-        return std::borrow::Cow::Borrowed(page);
+        return;
     }
-    let mut base = page.clone();
     let omit: HashSet<_> = page
         .walls
         .iter()
         .skip(first.unwrap_or(page.walls.len()))
-        .map(|w| w.id.as_str())
+        .map(|w| w.id.clone())
         .chain(
             page.openings
                 .iter()
                 .filter(|o| door(o))
-                .map(|o| o.id.as_str()),
+                .map(|o| o.id.clone()),
         )
         .collect();
+    let base = page.to_mut();
     if let Some(first) = first {
         base.walls.truncate(first);
         if let Some(decisions) = &mut base.placement_decisions {
@@ -571,7 +605,6 @@ pub(crate) fn before_exterior_recovery(page: &PageScan) -> std::borrow::Cow<'_, 
     base.semantics
         .routing
         .retain(|r| !omit.contains(r.entity_id.as_str()));
-    std::borrow::Cow::Owned(base)
 }
 
 pub(crate) struct ExteriorReplayPolicy {
@@ -589,6 +622,15 @@ pub(crate) struct ExteriorReplayPolicy {
     pub capped_facade: bool,
     pub detailed_wall_stock: bool,
     pub joined_wall_stock: bool,
+    pub masked_facade_ends: bool,
+    pub connected_wall_stock: bool,
+    pub pocket_seats: bool,
+    pub masked_partition_stock: bool,
+    pub finite_exterior_batts: bool,
+    pub outlined_exterior_batts: bool,
+    pub short_partition_batt_piers: bool,
+    pub exterior_white_stock: bool,
+    pub white_stock_overhead: bool,
 }
 
 pub(crate) fn validate_exterior_recovery(
@@ -647,6 +689,35 @@ pub(crate) fn validate_exterior_recovery(
     if policy.joined_wall_stock {
         masked_junction_stock::append(&mut measured)?;
     }
+    if policy.masked_facade_ends {
+        masked_facade_end::append(&mut measured)?;
+    }
+    if policy.connected_wall_stock {
+        masked_facade_corner::append(&mut measured)?;
+        bearing_spine_stock::append(&mut measured)?;
+    }
+    if policy.pocket_seats {
+        bearing_spine_stock::append_pocket_seats(&mut measured)?;
+    }
+    if policy.masked_partition_stock {
+        masked_partition_stock::apply(&mut measured)?;
+    }
+    if policy.finite_exterior_batts {
+        append_finite_batts(
+            &mut measured,
+            policy.outlined_exterior_batts,
+            policy.short_partition_batt_piers,
+        )?;
+    }
+    if policy.exterior_white_stock {
+        append_white_stock(&mut measured)?;
+    }
+    if policy.white_stock_overhead {
+        append_white_overhead(&mut measured)?;
+    }
+    if policy.outlined_exterior_batts {
+        crate::openings::batt_window_frames::append(&mut measured)?;
+    }
     if measured.walls.len() != saved.walls.len() || measured.walls[first..] != saved.walls[first..]
     {
         return Err(format!(
@@ -677,7 +748,7 @@ pub(crate) fn validate_exterior_recovery(
                         | crate::model::OpeningEvidence::AuthoredExteriorRoughGlazing
                         | crate::model::OpeningEvidence::LayerlessOverheadProjection
                         | crate::model::OpeningEvidence::LayerlessDashedSwing
-                )
+                ) || crate::openings::batt_window_frames::is_recovered(o)
             })
             .map(|o| o.id.as_str())
             .chain(
@@ -692,6 +763,11 @@ pub(crate) fn validate_exterior_recovery(
                             || recessed_stock::is_stock(w)
                             || pocket_stock::is_stock(w)
                             || masked_junction_stock::is_stock(w)
+                            || masked_facade_end::is_stock(w)
+                            || masked_facade_corner::is_stock(w)
+                            || bearing_spine_stock::is_stock(w)
+                            || exterior_cores::is_finite_batt(w)
+                            || exterior_cores::is_white_stock(w)
                     })
                     .map(|w| w.id.as_str()),
             )
@@ -750,6 +826,8 @@ pub(crate) fn original_wall_observations(page: &PageScan) -> &[Wall] {
                 || exterior_cores::is_step(wall)
                 || late_vector_wall(wall)
                 || exterior_pier(wall)
+                || exterior_cores::is_finite_batt(wall)
+                || exterior_cores::is_white_stock(wall)
         })
         .unwrap_or(page.walls.len());
     &page.walls[..end]
@@ -1190,8 +1268,23 @@ pub fn validate(page: &PageScan, required: bool) -> Result<(), String> {
     }
 }
 
+pub(crate) fn validate_scan_v50(page: &PageScan) -> Result<(), String> {
+    if page.placement_decisions.as_ref() == Some(&select_scan_v50(page)?) {
+        return Ok(());
+    }
+    Err(format!(
+        "placement wall decisions disagree with source evidence on page {}",
+        page.page_number
+    ))
+}
+
 pub(crate) fn validate_preview34(page: &PageScan) -> Result<(), String> {
-    if page.placement_decisions.as_ref() == Some(&select_before_painted_runs(page)?) {
+    if page.placement_decisions.as_ref()
+        == Some(&select_before_painted_runs(
+            page,
+            authored_scope::supports(page),
+        )?)
+    {
         return Ok(());
     }
     Err(format!(
@@ -1201,7 +1294,12 @@ pub(crate) fn validate_preview34(page: &PageScan) -> Result<(), String> {
 }
 
 pub(crate) fn validate_preview35(page: &PageScan) -> Result<(), String> {
-    if page.placement_decisions.as_ref() == Some(&select_before_interior_mitre(page)?) {
+    if page.placement_decisions.as_ref()
+        == Some(&select_before_interior_mitre(
+            page,
+            authored_scope::supports(page),
+        )?)
+    {
         return Ok(());
     }
     Err(format!(
@@ -1211,7 +1309,12 @@ pub(crate) fn validate_preview35(page: &PageScan) -> Result<(), String> {
 }
 
 pub(crate) fn validate_preview36(page: &PageScan) -> Result<(), String> {
-    if page.placement_decisions.as_ref() == Some(&select_before_remainders(page)?) {
+    if page.placement_decisions.as_ref()
+        == Some(&select_before_remainders(
+            page,
+            authored_scope::supports(page),
+        )?)
+    {
         return Ok(());
     }
     Err(format!(

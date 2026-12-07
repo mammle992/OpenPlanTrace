@@ -149,7 +149,7 @@ pub(crate) fn proposals(page: &PageScan) -> Result<Vec<Opening>, String> {
                     {
                         continue;
                     }
-                    let leaf_tolerance = radius * 0.0125;
+                    let leaf_tolerance = radius * AUTHORED_GAP_LEAF_TOLERANCE_RATIO;
                     let open = leaves.fit(center, tips[1 - side], leaf_tolerance)?.ids;
                     let closed = leaves.fit(center, tips[side], leaf_tolerance)?.ids;
                     if open.is_empty()

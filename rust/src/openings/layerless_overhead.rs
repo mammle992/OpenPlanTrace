@@ -1329,14 +1329,14 @@ fn append_projection(page: &mut PageScan, terminal: bool) -> Result<(), String> 
     Ok(())
 }
 
-pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, String> {
-    before_projection(page, |o| o.evidence == EVIDENCE && !terminal_gate(o))
+pub(crate) fn rewind_recovery(page: &mut Cow<'_, PageScan>) -> Result<bool, String> {
+    rewind_projection(page, |o| o.evidence == EVIDENCE && !terminal_gate(o))
 }
 
-pub(crate) fn before_terminal_recovery(
-    page: &PageScan,
+pub(crate) fn rewind_terminal_recovery(
+    page: &mut Cow<'_, PageScan>,
     supported: bool,
-) -> Result<Cow<'_, PageScan>, String> {
+) -> Result<bool, String> {
     let first = page
         .walls
         .iter()
@@ -1349,12 +1349,13 @@ pub(crate) fn before_terminal_recovery(
         {
             return Err("terminal overhead stock requires scan v40 or newer".into());
         }
-        return Ok(Cow::Borrowed(page));
+        return Ok(false);
     }
-    let mut base = before_projection(page, terminal_gate)?;
-    if first < page.walls.len() {
-        let ids: HashSet<_> = page.walls[first..].iter().map(|w| w.id.as_str()).collect();
-        let base = base.to_mut();
+    let projected = rewind_projection(page, terminal_gate)?;
+    let stock = first < page.walls.len();
+    if stock {
+        let ids: HashSet<_> = page.walls[first..].iter().map(|w| w.id.clone()).collect();
+        let base = page.to_mut();
         base.walls.truncate(first);
         base.semantics
             .routing
@@ -1364,21 +1365,21 @@ pub(crate) fn before_terminal_recovery(
             .ok_or("missing terminal overhead stock decisions")?
             .truncate(first);
     }
-    Ok(base)
+    Ok(projected || stock)
 }
 
-fn before_projection(
-    page: &PageScan,
+fn rewind_projection(
+    page: &mut Cow<'_, PageScan>,
     projected: impl Fn(&Opening) -> bool,
-) -> Result<Cow<'_, PageScan>, String> {
+) -> Result<bool, String> {
     let gates = page
         .openings
         .iter()
         .filter(|o| projected(o))
-        .map(|o| o.id.as_str())
+        .map(|o| o.id.clone())
         .collect::<HashSet<_>>();
     if gates.is_empty() {
-        return Ok(Cow::Borrowed(page));
+        return Ok(false);
     }
     let mut restored = BTreeMap::new();
     for p in page
@@ -1388,12 +1389,14 @@ fn before_projection(
     {
         if p.observation.kind != OpeningKind::Window
             || p.observation.evidence != OpeningEvidence::FiniteWindowAssembly
-            || restored.insert(p.opening_index, &p.observation).is_some()
+            || restored
+                .insert(p.opening_index, p.observation.clone())
+                .is_some()
         {
             return Err("invalid retained overhead glazing pane".into());
         }
     }
-    let mut base = page.clone();
+    let base = page.to_mut();
     base.openings.retain(|o| !projected(o));
     base.window_panes
         .retain(|p| !gates.contains(p.frame_opening_id.as_str()));
@@ -1404,8 +1407,8 @@ fn before_projection(
         if i > base.openings.len() {
             return Err("invalid retained overhead glazing pane order".into());
         }
-        base.openings.insert(i, p.clone());
-        base.semantics.routing.push(route(p));
+        base.semantics.routing.push(route(&p));
+        base.openings.insert(i, p);
     }
-    Ok(Cow::Owned(base))
+    Ok(true)
 }

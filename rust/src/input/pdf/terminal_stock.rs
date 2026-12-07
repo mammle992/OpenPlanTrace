@@ -5,6 +5,7 @@ pub mod capped_stock;
 pub mod local_stock;
 #[path = "masked_junction_stock.rs"]
 pub mod masked_junction_stock;
+pub use masked_junction_stock::masked_facade_end;
 #[path = "recessed_stock.rs"]
 pub mod recessed_stock;
 #[path = "stepped_stock.rs"]
@@ -686,6 +687,36 @@ impl Tracker {
             primitives,
             capped,
             recessed,
+            page,
+        )
+    }
+
+    pub(super) fn masked_facade_ends(
+        &self,
+        primitives: &[Primitive],
+        page: u32,
+    ) -> Vec<masked_facade_end::Receipt> {
+        if self.exhausted {
+            return vec![];
+        }
+        masked_facade_end::derive(&self.capped_sources, &self.events, primitives, page)
+    }
+
+    pub(super) fn masked_facade_corners(
+        &self,
+        facade: &[masked_facade_end::Receipt],
+        primitives: &[Primitive],
+        polygon_paint: &[String],
+        page: u32,
+    ) -> Vec<masked_facade_end::masked_facade_corner::Receipt> {
+        if self.exhausted {
+            return vec![];
+        }
+        masked_facade_end::masked_facade_corner::derive(
+            facade,
+            &self.events,
+            primitives,
+            polygon_paint,
             page,
         )
     }

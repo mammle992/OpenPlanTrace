@@ -804,23 +804,23 @@ pub(crate) fn append(page: &mut PageScan) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, String> {
+pub(crate) fn rewind_recovery(page: &mut Cow<'_, PageScan>) -> Result<bool, String> {
     let walls = page
         .walls
         .iter()
         .filter(|w| w.id.starts_with(STOCK_PREFIX))
-        .map(|w| w.id.as_str())
+        .map(|w| w.id.clone())
         .collect::<HashSet<_>>();
     let doors = page
         .openings
         .iter()
         .filter(|o| o.evidence == EVIDENCE)
-        .map(|o| o.id.as_str())
+        .map(|o| o.id.clone())
         .collect::<HashSet<_>>();
     if walls.is_empty() && doors.is_empty() {
-        return Ok(Cow::Borrowed(page));
+        return Ok(false);
     }
-    let mut base = page.clone();
+    let base = page.to_mut();
     base.walls.retain(|w| !walls.contains(w.id.as_str()));
     base.openings.retain(|o| !doors.contains(o.id.as_str()));
     base.placement_decisions
@@ -830,7 +830,7 @@ pub(crate) fn before_recovery(page: &PageScan) -> Result<Cow<'_, PageScan>, Stri
     base.semantics
         .routing
         .retain(|r| !walls.contains(r.entity_id.as_str()) && !doors.contains(r.entity_id.as_str()));
-    Ok(Cow::Owned(base))
+    Ok(true)
 }
 
 pub(crate) fn validate_swing(o: &Opening, sources: &HashMap<&str, &Primitive>) -> bool {

@@ -1,23 +1,27 @@
-# OpenPlanTrace Rust 0.12.62-alpha.50
+# OpenPlanTrace Rust 0.12.70-alpha.60
 
-Experimental floor-plan scanning for vector, raster and mixed PDF and ASCII DXF. Native scan schema **v45** keeps observations separate from Ready wall material and source-supported connections. Structure v2 and placement v3 remain derived projections.
+Experimental floor-plan scanning for vector, raster and mixed PDF and ASCII DXF. Native scan schema **v55** keeps observed geometry, ready wall material and source-supported connections separate. Structure v2 and placement v3 remain derived projections.
 
 ```sh
-cargo test --locked --jobs 2 --manifest-path rust/Cargo.toml --features onnx
+cargo test --locked --manifest-path rust/Cargo.toml --features onnx
 cargo run --release --locked --manifest-path rust/Cargo.toml --features onnx -- scan samples/self-test/01-insulated-wall.pdf --out scan-output
-cargo run --release --locked --manifest-path rust/Cargo.toml -- validate scan-output/placement.json --source-scan scan-output/scan.json
+cargo run --release --locked --manifest-path rust/Cargo.toml -- validate scan-output/placement.json --deep
 ```
 
-Rust 1.99.1 is the tested compiler. Use a new output directory for each run. Coordinates remain drawing units unless a supported scale or explicit units are available. Read warnings and review each Ready span against the original, especially furniture, duplicate strips, physical doorways, windows and exterior gaps.
+Rust 1.99.1 is the tested compiler. Coordinates remain in drawing units unless a supported scale or explicit units are available. Review proposed placements against the original drawing, including furniture, duplicate strips, actual door and window openings, and exterior gaps.
 
-The optional local viewer can be built with:
+The optional local viewer can be started with:
 
 ```sh
 cargo run --release --locked --manifest-path rust/viewer/Cargo.toml -- --root . --port 5077
 ```
 
-Open the local address printed by the viewer. It uses the existing JavaScript/CSS browser interface; new scanner implementation is Rust. PDF browser preview can fetch PDF.js. The production scan path itself does not depend on Python, Poppler, PDFium, OCR services or trained models.
+Open the local address printed by the viewer. PDF preview in the browser can fetch PDF.js. The production scan path runs in Rust. The optional `onnx` feature builds advisory model commands. Trained model weights and client drawings are not part of the public tree.
 
-The `onnx` feature builds optional advisory-model commands. Trained weights, training metadata and the evaluator executable are omitted from the public Windows package. No learned inference was used for the reported wall-readiness results.
+Run the source-scoring unit checks with:
 
-See the [public QA report](../docs/alpha/PUBLIC-QA.md), [usage](../docs/alpha/USAGE.md), [synthetic samples](../samples/self-test/README.md) and [build provenance](../docs/alpha/BUILD.md). Native validation checks provenance and consistency; original-source review remains necessary. Full house closure and general wall recall remain incomplete.
+```sh
+python -B -m unittest discover -s rust/qa -p "test_score*.py"
+```
+
+The [scoring CLI](qa/score_scans.py) compares native Rust export JSON from a paired replay against independently annotated source regions. The included tests use synthetic geometry. [Alpha 60 QA](../docs/alpha/ALPHA-60-QA.md)

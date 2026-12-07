@@ -6,6 +6,7 @@ use crate::model::{Document, Point, Primitive, Shape};
 pub(crate) use extract::dense_material_tone;
 pub(crate) use extract::verified_face_continuations;
 pub(crate) use extract::verified_hinged_doors;
+pub(crate) use extract::verified_interrupted_courses;
 pub(crate) use extract::verified_jamb_stocks;
 pub(crate) use extract::{
     VerifiedRasterAlignedCourse, VerifiedRasterCornerCourse, verified_aligned_courses,
@@ -15,6 +16,7 @@ pub(crate) use extract::{VerifiedRasterCourse, verified_course};
 pub(crate) use extract::{VerifiedRasterJambReturn, verified_jamb_returns};
 pub(crate) use extract::{VerifiedRasterNarrowCourse, verified_narrow_courses};
 pub(crate) use extract::{VerifiedRasterSectionCourse, verified_section_courses};
+pub(crate) use extract::{VerifiedRasterTransverseCourse, verified_transverse_courses};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -161,6 +163,31 @@ pub struct RasterCornerCourseReceipt {
     pub corner_seat: RasterCoursePatch,
 }
 
+/// Native stock and unfilled seats between a verified jamb return and corner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RasterTransverseCourseReceipt {
+    pub jamb_return_index: usize,
+    pub corner_course_index: usize,
+    pub middle_band_index: usize,
+    pub far_band_index: usize,
+    pub head: RasterCoursePatch,
+    pub body: [RasterCoursePatch; 2],
+    pub short_seat: RasterCoursePatch,
+    pub corner_seat: RasterCoursePatch,
+}
+
+/// Independent native samples surrounding a finite interrupted wall course.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RasterInterruptedCourseReceipt {
+    pub turn_band_index: usize,
+    pub near_band_index: usize,
+    pub far_band_index: usize,
+    pub core_patches: Vec<RasterCoursePatch>,
+    pub stop_patch: RasterCoursePatch,
+}
+
 /// Pixels for a transverse wall where two verified hosts seat on opposite sides.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,6 +231,10 @@ pub struct PdfInput {
     pub raster_aligned_courses: Vec<RasterAlignedCourseReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raster_corner_courses: Vec<RasterCornerCourseReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_transverse_courses: Vec<RasterTransverseCourseReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_interrupted_courses: Vec<RasterInterruptedCourseReceipt>,
 }
 
 const COVERAGE_SIDE: usize = 256;
@@ -217,6 +248,8 @@ const MAX_DOCUMENT_SECTION_COURSE_SAMPLES: usize = 131_072;
 const MAX_DOCUMENT_JAMB_RETURN_SAMPLES: usize = 131_072;
 const MAX_DOCUMENT_ALIGNED_COURSE_SAMPLES: usize = 131_072;
 const MAX_DOCUMENT_CORNER_COURSE_SAMPLES: usize = 131_072;
+const MAX_DOCUMENT_TRANSVERSE_COURSE_SAMPLES: usize = 131_072;
+const MAX_DOCUMENT_INTERRUPTED_COURSE_SAMPLES: usize = 131_072;
 
 fn image_rectangles(primitives: &[Primitive]) -> Vec<(&str, Point, Point)> {
     primitives
@@ -321,6 +354,10 @@ fn interpret_with(
     let mut aligned_course_pages = Vec::new();
     let mut corner_course_samples = 0usize;
     let mut corner_course_pages = Vec::new();
+    let mut transverse_course_samples = 0usize;
+    let mut transverse_course_pages = Vec::new();
+    let mut interrupted_course_samples = 0usize;
+    let mut interrupted_course_pages = Vec::new();
     let renderer = doc
         .pages
         .iter()
@@ -376,6 +413,8 @@ fn interpret_with(
             raster_jamb_returns: vec![],
             raster_aligned_courses: vec![],
             raster_corner_courses: vec![],
+            raster_transverse_courses: vec![],
+            raster_interrupted_courses: vec![],
         };
         if route != PdfRoute::Vector {
             // Spend fewer pixels on small raster assets without discarding their provenance.
@@ -421,6 +460,10 @@ fn interpret_with(
                 pure_raster && jamb_return_samples <= MAX_DOCUMENT_JAMB_RETURN_SAMPLES,
                 pure_raster && aligned_course_samples <= MAX_DOCUMENT_ALIGNED_COURSE_SAMPLES,
                 pure_raster && corner_course_samples <= MAX_DOCUMENT_CORNER_COURSE_SAMPLES,
+                pure_raster && transverse_course_samples <= MAX_DOCUMENT_TRANSVERSE_COURSE_SAMPLES,
+                pure_raster
+                    && hinged_door_samples <= MAX_DOCUMENT_HINGED_DOOR_SAMPLES
+                    && interrupted_course_samples <= MAX_DOCUMENT_INTERRUPTED_COURSE_SAMPLES,
             )?;
             stage.next("raster_source_inventory");
             // A raster face can coincide with a vector grid or a real vector
@@ -545,6 +588,34 @@ fn interpret_with(
                 info.raster_corner_courses = extracted.raster_corner_courses;
                 corner_course_pages.push(page_index);
             }
+            if !extracted.raster_transverse_courses.is_empty() {
+                let samples = extracted
+                    .raster_transverse_courses
+                    .iter()
+                    .map(|r| {
+                        r.head.luma.len()
+                            + r.body.iter().map(|patch| patch.luma.len()).sum::<usize>()
+                            + r.short_seat.luma.len()
+                            + r.corner_seat.luma.len()
+                    })
+                    .sum::<usize>();
+                transverse_course_samples = transverse_course_samples.saturating_add(samples);
+                info.raster_transverse_courses = extracted.raster_transverse_courses;
+                transverse_course_pages.push(page_index);
+            }
+            if !extracted.raster_interrupted_courses.is_empty() {
+                let samples = extracted
+                    .raster_interrupted_courses
+                    .iter()
+                    .map(|r| {
+                        r.core_patches.iter().map(|p| p.luma.len()).sum::<usize>()
+                            + r.stop_patch.luma.len()
+                    })
+                    .sum::<usize>();
+                interrupted_course_samples = interrupted_course_samples.saturating_add(samples);
+                info.raster_interrupted_courses = extracted.raster_interrupted_courses;
+                interrupted_course_pages.push(page_index);
+            }
             page.primitives.extend(raster);
             doc.warnings.push(format!("PDF page {} automatically selected {:?}: {:.1}% combined image coverage, {} vector primitives, {} pixel-derived faces.", page.number, route, coverage*100., vectors, info.raster_source_ids.len()));
         }
@@ -556,6 +627,7 @@ fn interpret_with(
             for (page_index, prefix) in residual_appendices.drain(..) {
                 if let Some(info) = &mut doc.pages[page_index].pdf_input {
                     info.bands.truncate(prefix);
+                    info.raster_interrupted_courses.clear();
                     info.raster_face_continuations.clear();
                     info.raster_jamb_stocks.clear();
                     info.raster_jamb_returns.clear();
@@ -563,6 +635,7 @@ fn interpret_with(
                     info.raster_section_courses.clear();
                     info.raster_aligned_courses.clear();
                     info.raster_corner_courses.clear();
+                    info.raster_transverse_courses.clear();
                 }
             }
         }
@@ -579,6 +652,7 @@ fn interpret_with(
                     info.raster_face_continuations.clear();
                     info.raster_aligned_courses.clear();
                     info.raster_corner_courses.clear();
+                    info.raster_transverse_courses.clear();
                 }
             }
         }
@@ -586,12 +660,14 @@ fn interpret_with(
             for page_index in hinged_door_pages.drain(..) {
                 if let Some(info) = &mut doc.pages[page_index].pdf_input {
                     info.raster_hinged_doors.clear();
+                    info.raster_interrupted_courses.clear();
                     info.raster_jamb_stocks.clear();
                     info.raster_jamb_returns.clear();
                     info.raster_narrow_courses.clear();
                     info.raster_section_courses.clear();
                     info.raster_aligned_courses.clear();
                     info.raster_corner_courses.clear();
+                    info.raster_transverse_courses.clear();
                 }
             }
         }
@@ -604,6 +680,7 @@ fn interpret_with(
                     info.raster_section_courses.clear();
                     info.raster_aligned_courses.clear();
                     info.raster_corner_courses.clear();
+                    info.raster_transverse_courses.clear();
                 }
             }
         }
@@ -614,6 +691,7 @@ fn interpret_with(
                     info.raster_section_courses.clear();
                     info.raster_aligned_courses.clear();
                     info.raster_corner_courses.clear();
+                    info.raster_transverse_courses.clear();
                 }
             }
         }
@@ -623,6 +701,7 @@ fn interpret_with(
                     info.raster_section_courses.clear();
                     info.raster_aligned_courses.clear();
                     info.raster_corner_courses.clear();
+                    info.raster_transverse_courses.clear();
                 }
             }
         }
@@ -631,6 +710,7 @@ fn interpret_with(
                 if let Some(info) = &mut doc.pages[page_index].pdf_input {
                     info.raster_aligned_courses.clear();
                     info.raster_corner_courses.clear();
+                    info.raster_transverse_courses.clear();
                 }
             }
         }
@@ -638,6 +718,7 @@ fn interpret_with(
             for page_index in corner_course_pages.drain(..) {
                 if let Some(info) = &mut doc.pages[page_index].pdf_input {
                     info.raster_corner_courses.clear();
+                    info.raster_transverse_courses.clear();
                 }
             }
         }
@@ -645,6 +726,21 @@ fn interpret_with(
             for page_index in jamb_return_pages.drain(..) {
                 if let Some(info) = &mut doc.pages[page_index].pdf_input {
                     info.raster_jamb_returns.clear();
+                    info.raster_transverse_courses.clear();
+                }
+            }
+        }
+        if transverse_course_samples > MAX_DOCUMENT_TRANSVERSE_COURSE_SAMPLES {
+            for page_index in transverse_course_pages.drain(..) {
+                if let Some(info) = &mut doc.pages[page_index].pdf_input {
+                    info.raster_transverse_courses.clear();
+                }
+            }
+        }
+        if interrupted_course_samples > MAX_DOCUMENT_INTERRUPTED_COURSE_SAMPLES {
+            for page_index in interrupted_course_pages.drain(..) {
+                if let Some(info) = &mut doc.pages[page_index].pdf_input {
+                    info.raster_interrupted_courses.clear();
                 }
             }
         }
@@ -865,12 +961,17 @@ pub fn validate(
     }
     validate_course_receipts(info, width, height)?;
     verified_face_continuations(info, sources, width, height)?;
-    if !info.raster_jamb_returns.is_empty() {
+    if !info.raster_interrupted_courses.is_empty() {
+        verified_interrupted_courses(info, sources, width, height)?;
+    }
+    if !info.raster_transverse_courses.is_empty() {
+        verified_transverse_courses(info, sources, width, height)?;
+    } else if !info.raster_jamb_returns.is_empty() {
         verified_jamb_returns(info, sources, width, height)?;
     }
-    if !info.raster_corner_courses.is_empty() {
+    if info.raster_transverse_courses.is_empty() && !info.raster_corner_courses.is_empty() {
         verified_corner_courses(info, sources, width, height)?;
-    } else if !info.raster_aligned_courses.is_empty() {
+    } else if info.raster_corner_courses.is_empty() && !info.raster_aligned_courses.is_empty() {
         verified_aligned_courses(info, sources, width, height)?;
     }
     if !info.raster_section_courses.is_empty() {

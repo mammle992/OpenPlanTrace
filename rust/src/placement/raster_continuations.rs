@@ -75,7 +75,10 @@ pub(crate) fn append(page: &mut PageScan) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn before_replay(page: &PageScan, supported: bool) -> Result<Cow<'_, PageScan>, String> {
+pub(crate) fn rewind_for_replay(
+    page: &mut Cow<'_, PageScan>,
+    supported: bool,
+) -> Result<bool, String> {
     let first = page
         .walls
         .iter()
@@ -86,7 +89,7 @@ pub(crate) fn before_replay(page: &PageScan, supported: bool) -> Result<Cow<'_, 
         .as_ref()
         .is_some_and(|input| !input.raster_face_continuations.is_empty());
     if !receipts && first == page.walls.len() {
-        return Ok(Cow::Borrowed(page));
+        return Ok(false);
     }
     if !supported {
         return Err("raster face continuations require scan v38 or newer".into());
@@ -117,12 +120,12 @@ pub(crate) fn before_replay(page: &PageScan, supported: bool) -> Result<Cow<'_, 
         );
     }
     if walls.is_empty() {
-        return Ok(Cow::Borrowed(page));
+        return Ok(false);
     }
-    let mut base = page.clone();
+    let base = page.to_mut();
     base.walls.truncate(first);
     if let Some(decisions) = base.placement_decisions.as_mut() {
         decisions.truncate(first);
     }
-    Ok(Cow::Owned(base))
+    Ok(true)
 }

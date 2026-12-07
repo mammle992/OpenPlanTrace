@@ -7,6 +7,8 @@ use crate::model::{LayerKind, PageScan, Primitive, Shape};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+pub mod short_chase;
+
 const MAX_SEEDS: usize = 128;
 const MAX_WORK: usize = 4_000_000;
 const MAX_RETURN_PIECES: usize = 4;
@@ -21,6 +23,14 @@ pub struct Receipt {
     pub outline: [Point; 4],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_faces: Option<AuthoredFaces>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoughCut {
+    pub pocket_paint_source_id: String,
+    pub white_source_id: String,
+    pub outline: [Point; 4],
 }
 
 impl Receipt {
@@ -105,6 +115,14 @@ fn range(values: impl IntoIterator<Item = f64>) -> [f64; 2] {
 
 impl Form {
     fn new(points: &[Point]) -> Option<Self> {
+        Self::parse(points, |heel, width| heel >= 5. * width)
+    }
+
+    fn short(points: &[Point]) -> Option<Self> {
+        Self::parse(points, |heel, width| (0.15 * width..=width).contains(&heel))
+    }
+
+    fn parse(points: &[Point], valid_heel: impl Fn(f64, f64) -> bool) -> Option<Self> {
         let points = match points {
             [a, b, c, d, e, f, g, h] => [*a, *b, *c, *d, *e, *f, *g, *h],
             [a, b, c, d, e, f, g, h, end] if a.distance(*end) < 1e-7 => {
@@ -149,7 +167,7 @@ impl Form {
             let chase = range(inside.iter().map(|p| p.y));
             let pocket_width = chase[1] - chase[0];
             let width = half * 2.;
-            if chase_start < 5. * width
+            if !valid_heel(chase_start, width)
                 || !(5. * width..=24. * width).contains(&(length - chase_start))
                 || !(0.35 * width..=0.70 * width).contains(&pocket_width)
                 || (chase[0] + chase[1]).abs() > 0.05 * width
@@ -278,6 +296,18 @@ impl Form {
             && self.eq(b, self.length)
     }
 
+    fn rough_cut(self, outline: [Point; 4]) -> bool {
+        let Some([[a, b], [c, d]]) = self.local_rectangle(outline) else {
+            return false;
+        };
+        let w = self.width();
+        let side = 0.02 * w..=0.22 * w;
+        self.eq(a, self.length)
+            && (3. * w..=22. * w).contains(&(b - a))
+            && side.contains(&(-c - self.half))
+            && side.contains(&(d - self.half))
+    }
+
     fn terminal_interval(self, range: [[f64; 2]; 2], limit: f64) -> Option<[f64; 2]> {
         let [[a, b], [c, d]] = range;
         (self.eq(c, -self.half) && self.eq(d, self.half) && b <= self.eps && a >= limit - self.eps)
@@ -340,12 +370,14 @@ struct Seed {
     layer: String,
     form: Form,
     masks: Vec<(u64, [Point; 4])>,
+    rough_cuts: Vec<(u64, [Point; 4])>,
 }
 
 pub(super) struct Tracker {
     stocks: VisibleFills<u64>,
     masks: VisibleFills<u64>,
     seeds: Vec<Seed>,
+    short: short_chase::Tracker,
 }
 
 impl Tracker {
@@ -354,12 +386,14 @@ impl Tracker {
             stocks: VisibleFills::new(bounds),
             masks: VisibleFills::new(bounds),
             seeds: Vec::new(),
+            short: short_chase::Tracker::new(bounds),
         }
     }
 
     pub(super) fn unknown(&mut self, bounds: Option<Rect>) {
         self.stocks.unknown(bounds);
         self.masks.unknown(bounds);
+        self.short.unknown(bounds);
     }
 
     pub(super) fn text(&mut self, g: &Graphics, known_font: bool) {
@@ -392,6 +426,8 @@ impl Tracker {
         layer: Option<&str>,
         even_odd: bool,
     ) {
+        self.short
+            .paint(path, subs, g, fill, stroke, layer, even_odd);
         if fill && g.fill_alpha != 0. {
             self.stocks.paint_clipped(subs, g, even_odd, |_| true);
             self.masks.paint_clipped(subs, g, even_odd, |_| true);
@@ -446,6 +482,7 @@ impl Tracker {
                 layer: name.to_owned(),
                 form,
                 masks: Vec::new(),
+                rough_cuts: Vec::new(),
             });
         }
         if tone == 1.
@@ -454,15 +491,17 @@ impl Tracker {
         {
             let mut uses = false;
             for s in &mut self.seeds {
-                if path > s.order
-                    && path - s.order <= 64
-                    && name == s.layer
-                    && s.form.white_chase(&outline)
-                {
+                if path <= s.order || path - s.order > 64 || name != s.layer {
+                    continue;
+                }
+                if s.form.white_chase(&outline) {
                     if s.masks.len() < 2 {
                         s.masks.push((path, outline));
                     }
                     uses = true;
+                } else if s.masks.is_empty() && s.rough_cuts.len() < 2 && s.form.rough_cut(outline)
+                {
+                    s.rough_cuts.push((path, outline));
                 }
             }
             if uses {
@@ -471,16 +510,24 @@ impl Tracker {
         }
     }
 
+    pub(super) fn finish_short(
+        &mut self,
+        primitives: &[Primitive],
+        page: u32,
+    ) -> Vec<short_chase::Receipt> {
+        self.short.finish(primitives, page)
+    }
+
     pub(super) fn finish(
         self,
         primitives: &[Primitive],
         paint_ids: &[String],
         page: u32,
-    ) -> Vec<Receipt> {
+    ) -> (Vec<Receipt>, Vec<RoughCut>) {
         let stocks = self.stocks.ids();
         let masks = self.masks.ids();
         if stocks.is_empty() || masks.is_empty() {
-            return vec![];
+            return (vec![], vec![]);
         }
         let index: HashMap<_, _> = primitives.iter().map(|p| (p.id.as_str(), p)).collect();
         let layers: HashSet<_> = self.seeds.iter().map(|s| s.layer.as_str()).collect();
@@ -497,6 +544,7 @@ impl Tracker {
         let mut backing = None;
         let mut work = MAX_WORK;
         let mut out = Vec::new();
+        let mut rough_cuts = Vec::new();
         for s in &self.seeds {
             let [(mask, mask_outline)] = s.masks.as_slice() else {
                 continue;
@@ -505,7 +553,7 @@ impl Tracker {
                 continue;
             }
             let Some(left) = work.checked_sub(pens.len()) else {
-                return vec![];
+                return (vec![], vec![]);
             };
             work = left;
             let mut matches: [Vec<Pen<'_>>; 2] = [Vec::new(), Vec::new()];
@@ -561,10 +609,17 @@ impl Tracker {
             };
             let certified = backing.as_ref().map(|(_, ids)| ids).unwrap_or(&empty);
             if interpreted(&r, &index, certified, page).is_some() {
+                if let [(white, outline)] = s.rough_cuts.as_slice() {
+                    rough_cuts.push(RoughCut {
+                        pocket_paint_source_id: r.paint_source_id.clone(),
+                        white_source_id: source_id(page, *white),
+                        outline: *outline,
+                    });
+                }
                 out.push(r);
             }
         }
-        out
+        (out, rough_cuts)
     }
 }
 

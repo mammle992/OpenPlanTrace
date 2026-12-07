@@ -1,13 +1,16 @@
 //! Retain an independently proved part of a rectangle when a wall junction
 //! overpaints a limited terminal portion. Whole-fill receipts are independent.
 use super::{Graphics, Point, Rect, Subpath, visibility::NativeInk};
-use crate::model::{PageScan, PaintRemainder, Primitive, Shape};
+use crate::model::{AnnotationMask, PageScan, PaintRemainder, Primitive, Shape};
 use std::collections::HashMap;
 
 const GRID: usize = 32;
 const MAX_TRACKED: usize = 8192;
 const MAX_WORK: usize = 4_000_000;
 const END_FRACTION: f64 = 0.125;
+// The small angular allowance qualifies authored label frames only. The
+// clipped footprint keeps its exact vertices and gains no geometric reach.
+const CAPTION_ANGLE: f64 = 2.5e-4;
 
 #[derive(Clone, Copy)]
 struct Stock {
@@ -107,6 +110,62 @@ impl Stock {
             .fold([hi, lo], |[a, b], x| [a.min(x), b.max(x)]);
         (along[1] > along[0]).then_some(along)
     }
+
+    /// Measure the visible stock that anchors a narrow caption at an end of a bearing run.
+    fn caption_limit(self, polygon: &[Point]) -> Option<[f64; 2]> {
+        let outline: [Point; 4] = polygon.try_into().ok()?;
+        let edges = caption_axes(&outline)?;
+        if edges.iter().any(|axis| {
+            self.axis.dot(*axis).abs().min(self.axis.cross(*axis).abs()) > CAPTION_ANGLE
+        }) {
+            return None;
+        }
+        let points = outline.map(|p| {
+            let offset = p - self.origin;
+            Point::new(offset.dot(self.axis), self.axis.cross(offset))
+        });
+        let [start, end] = self.overlap(polygon, [0., self.length])?;
+        let [low, high] = self.cross.map(|at| caption_face_interval(points, at));
+        let [a, b] = low?;
+        let [c, d] = high?;
+        let eps = self.epsilon;
+        if b.min(d).min(self.length) - a.max(c).max(0.) <= eps {
+            return None;
+        }
+        let near = self.length * 0.25;
+        if end > eps && end <= near && start < end - eps {
+            Some([end, self.length])
+        } else if start < self.length - eps && start >= self.length - near && end > start + eps {
+            Some([0., start])
+        } else {
+            None
+        }
+    }
+}
+
+fn caption_axes(outline: &[Point; 4]) -> Option<[Point; 4]> {
+    convex_ring(outline)?;
+    let axes = std::array::from_fn(|i| (outline[(i + 1) % 4] - outline[i]).unit());
+    (0..4)
+        .all(|i| axes[i].dot(axes[(i + 1) % 4]).abs() <= CAPTION_ANGLE)
+        .then_some(axes)
+}
+
+fn caption_face_interval(points: [Point; 4], at: f64) -> Option<[f64; 2]> {
+    let mut range = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut take = |x: f64| range = [range[0].min(x), range[1].max(x)];
+    for (a, b) in points.into_iter().zip(points.into_iter().cycle().skip(1)) {
+        if at < a.y.min(b.y) || at > a.y.max(b.y) {
+            continue;
+        }
+        if a.y == b.y {
+            take(a.x);
+            take(b.x);
+        } else {
+            take(a.x + (b.x - a.x) * ((at - a.y) / (b.y - a.y)));
+        }
+    }
+    (range[1] > range[0]).then_some(range)
 }
 
 struct Witnesses {
@@ -123,6 +182,7 @@ struct Seed {
     bounds: Rect,
     remaining: [f64; 2],
     witnesses: Option<Witnesses>,
+    caption: Option<(String, AnnotationMask)>,
     active: bool,
     visited: usize,
 }
@@ -177,6 +237,14 @@ impl Seed {
     }
 
     fn receipt(self) -> Option<PaintRemainder> {
+        if let Some((id, caption)) = self.caption {
+            return self.active.then(|| PaintRemainder {
+                source_id: self.source_id,
+                outline: self.stock.outline(self.remaining),
+                occluder_source_ids: vec![id],
+                annotation_mask: Some(caption),
+            });
+        }
         let cut = self.witnesses?;
         let anchor = cut.anchor?;
         if !self.active {
@@ -190,7 +258,36 @@ impl Seed {
             source_id: self.source_id,
             outline,
             occluder_source_ids: sources.into_iter().map(|(_, id)| id).collect(),
+            annotation_mask: None,
         })
+    }
+
+    fn caption_cover(&mut self, polygon: &[Point], source: Option<(&str, &str)>) {
+        // A second later overlap must withhold the covered continuation even
+        // when it falls completely inside the caption's existing footprint.
+        if self
+            .stock
+            .overlap(polygon, [0., self.stock.length])
+            .is_none()
+        {
+            return;
+        }
+        if let Some((id, layer)) = source
+            && self.caption.is_none()
+            && let Some(remaining) = self.stock.caption_limit(polygon)
+            && let Ok(outline) = polygon.try_into()
+        {
+            self.remaining = remaining;
+            self.caption = Some((
+                id.to_owned(),
+                AnnotationMask {
+                    layer: layer.to_owned(),
+                    outline,
+                },
+            ));
+        } else {
+            self.active = false;
+        }
     }
 }
 
@@ -220,6 +317,18 @@ fn interior(layer: &str) -> bool {
             })
 }
 
+pub(super) fn bearing_interior(layer: &str) -> bool {
+    interior(layer) && crate::placement::bearing_spine_stock::bearing_layer(layer)
+}
+
+fn annotation(layer: &str) -> bool {
+    !crate::layers::is_named_wall(layer)
+        && layer
+            .to_lowercase()
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| matches!(word, "skisse" | "sketch" | "annotation" | "annotations"))
+}
+
 fn convex_paint(path: &Subpath) -> Option<&[Point]> {
     if path.curves != 0 {
         return None;
@@ -244,10 +353,83 @@ pub(super) fn convex_ring(mut points: &[Point]) -> Option<&[Point]> {
     (sign != 0. && (0..points.len()).all(|i| turn(i) * sign > 0.)).then_some(points)
 }
 
-fn replay(receipt: &PaintRemainder, prefix: &str, by_id: &HashMap<&str, &Primitive>) -> Option<()> {
+fn is_area_label(text: &str) -> bool {
+    text.split_whitespace().any(|word| {
+        matches!(
+            word.trim_matches(|ch: char| ch.is_ascii_punctuation()),
+            "kvm" | "m²" | "m2" | "sqm"
+        )
+    }) && text.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn is_unit_label(value: &str) -> bool {
+    let text = value.trim();
+    let letters = text.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let digits = text[letters..].trim_start_matches('-');
+    letters > 0
+        && text.len() <= 12
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn has_caption(mask: &AnnotationMask, labels: &[&Primitive]) -> bool {
+    let Some(edges) = caption_axes(&mask.outline) else {
+        return false;
+    };
+    let sign = edges[0].cross(edges[1]).signum();
+    let mut has_unit = false;
+    let mut has_area = false;
+    for label in labels {
+        let Shape::Text { at, height, value } = &label.shape else {
+            continue;
+        };
+        if label.layer.as_deref() == Some(mask.layer.as_str())
+            && label.layer_category_override.is_none()
+            && height.is_finite()
+            && *height > 0.
+            && edges
+                .into_iter()
+                .zip(mask.outline)
+                .all(|(axis, point)| axis.cross(*at - point) * sign > 0.)
+        {
+            has_unit |= is_unit_label(value);
+            has_area |= is_area_label(value);
+        }
+        if has_unit && has_area {
+            return true;
+        }
+    }
+    false
+}
+
+fn replay(
+    receipt: &PaintRemainder,
+    prefix: &str,
+    by_id: &HashMap<&str, &Primitive>,
+    labels: &[&Primitive],
+) -> Option<()> {
     let source = by_id.get(receipt.source_id.as_str())?;
     let order = original_order(&receipt.source_id)?;
     let stock = crate::placement::painted_rectangle(&source.shape).and_then(Stock::new)?;
+    if let Some(caption) = &receipt.annotation_mask {
+        let [mask] = receipt.occluder_source_ids.as_slice() else {
+            return None;
+        };
+        if !source.id.starts_with(prefix)
+            || !source.layer.as_deref().is_some_and(bearing_interior)
+            || (source.layer_category_override.is_some()
+                && source.layer_kind() != crate::model::LayerKind::Wall)
+            || !mask.starts_with(prefix)
+            || original_order(mask)? <= order
+            || by_id.contains_key(mask.as_str())
+            || !annotation(&caption.layer)
+            || !has_caption(caption, labels)
+        {
+            return None;
+        }
+        let expected = stock.outline(stock.caption_limit(&caption.outline)?);
+        return (expected == receipt.outline).then_some(());
+    }
     if !source.id.starts_with(prefix)
         || !source.layer.as_deref().is_some_and(interior)
         || !(1..=2).contains(&receipt.occluder_source_ids.len())
@@ -262,6 +444,7 @@ fn replay(receipt: &PaintRemainder, prefix: &str, by_id: &HashMap<&str, &Primiti
         bounds: Rect::points(&receipt.outline)?,
         remaining: [0., stock.length],
         witnesses: None,
+        caption: None,
         active: true,
         visited: 0,
     };
@@ -303,12 +486,13 @@ fn replay(receipt: &PaintRemainder, prefix: &str, by_id: &HashMap<&str, &Primiti
     .then_some(())
 }
 
-pub(crate) fn validate(page: &PageScan) -> Result<(), String> {
+pub(crate) fn validate(page: &PageScan, allow_annotation: bool) -> Result<(), String> {
     let receipts = &page.placement_paint_remainders;
     if receipts.is_empty() {
         return Ok(());
     }
     if receipts.len() > MAX_TRACKED
+        || (!allow_annotation && receipts.iter().any(|r| r.annotation_mask.is_some()))
         || receipts
             .windows(2)
             .any(|r| r[0].source_id >= r[1].source_id)
@@ -320,11 +504,34 @@ pub(crate) fn validate(page: &PageScan) -> Result<(), String> {
     }
     let prefix = format!("pdf:p{}:path:", page.page_number);
     let by_id: HashMap<_, _> = page.primitives.iter().map(|p| (p.id.as_str(), p)).collect();
+    let labels = caption_labels(receipts, &page.primitives).ok_or_else(|| {
+        format!(
+            "annotation mask replay budget exceeded on page {}",
+            page.page_number
+        )
+    })?;
     for r in receipts {
-        replay(r, &prefix, &by_id)
+        replay(r, &prefix, &by_id, &labels)
             .ok_or_else(|| format!("invalid terminal paint remainder `{}`", r.source_id))?;
     }
     Ok(())
+}
+
+fn caption_labels<'a>(
+    receipts: &[PaintRemainder],
+    primitives: &'a [Primitive],
+) -> Option<Vec<&'a Primitive>> {
+    let count = receipts
+        .iter()
+        .filter(|r| r.annotation_mask.is_some())
+        .count();
+    if count == 0 {
+        return Some(vec![]);
+    }
+    let labels: Vec<_> = primitives.iter().filter(|p| {
+        matches!(&p.shape, Shape::Text { value, .. } if is_area_label(value) || is_unit_label(value))
+    }).collect();
+    (count.saturating_mul(labels.len()) <= MAX_WORK).then_some(labels)
 }
 
 pub(super) struct Tracker {
@@ -333,6 +540,7 @@ pub(super) struct Tracker {
     seeds: Vec<Seed>,
     visit: usize,
     budget: usize,
+    annotations: bool,
 }
 
 impl Tracker {
@@ -343,6 +551,14 @@ impl Tracker {
             seeds: Vec::new(),
             visit: 0,
             budget: MAX_WORK,
+            annotations: false,
+        }
+    }
+
+    pub(super) fn annotations(&self) -> Self {
+        Self {
+            annotations: true,
+            ..Self::new(self.page)
         }
     }
 
@@ -372,7 +588,11 @@ impl Tracker {
     ) {
         if self.budget == 0
             || stroke
-            || !layer.is_some_and(interior)
+            || !layer.is_some_and(if self.annotations {
+                bearing_interior
+            } else {
+                interior
+            })
             || g.finish_clip_unsafe
             || !g.contains_footprint(&outline)
         {
@@ -405,6 +625,7 @@ impl Tracker {
             bounds,
             remaining: [0., stock.length],
             witnesses: None,
+            caption: None,
             active: true,
             visited: 0,
         });
@@ -452,7 +673,11 @@ impl Tracker {
         }
         if let Some(r) = bounds {
             let polygon = r.corners();
-            self.visit(r, 16, |s| s.cover(&polygon, None));
+            if self.annotations {
+                self.visit(r, 16, |s| s.caption_cover(&polygon, None));
+            } else {
+                self.visit(r, 16, |s| s.cover(&polygon, None));
+            }
         }
     }
 
@@ -483,7 +708,16 @@ impl Tracker {
                     .filter(|_| !stroke && layer.is_some_and(crate::layers::is_named_wall))
                     .map(|(order, ink)| (id, order, ink));
                 if let Some(r) = bounds.and_then(|r| r.intersect(clip)) {
-                    self.visit(r, 16, |s| s.cover(polygon, source));
+                    if self.annotations {
+                        let mask = layer
+                            .filter(|layer| {
+                                !stroke && annotation(layer) && super::white_nested::white(g)
+                            })
+                            .map(|layer| (id, layer));
+                        self.visit(r, 16, |s| s.caption_cover(polygon, mask));
+                    } else {
+                        self.visit(r, 16, |s| s.cover(polygon, source));
+                    }
                 }
             } else {
                 self.unknown(bounds.and_then(|r| r.intersect(clip)));
@@ -532,11 +766,35 @@ impl Tracker {
         if !receipts.is_empty() {
             let by_id = primitives.iter().map(|p| (p.id.as_str(), p)).collect();
             let prefix = format!("pdf:p{page_number}:path:");
-            receipts.retain(|r| replay(r, &prefix, &by_id).is_some());
+            let Some(labels) = caption_labels(&receipts, primitives) else {
+                return vec![];
+            };
+            receipts.retain(|r| replay(r, &prefix, &by_id, &labels).is_some());
         }
         receipts.sort_unstable_by(|a, b| a.source_id.cmp(&b.source_id));
         receipts
     }
+}
+
+pub(super) fn append_annotations(
+    original: &mut Vec<PaintRemainder>,
+    additional: Vec<PaintRemainder>,
+) {
+    if additional.is_empty() || original.len() + additional.len() > MAX_TRACKED {
+        return;
+    }
+    let permitted: Vec<_> = additional
+        .into_iter()
+        .filter(|r| {
+            // Matching native stock may already have an older junction receipt.
+            // That proof keeps its previous priority.
+            original
+                .binary_search_by(|old| old.source_id.cmp(&r.source_id))
+                .is_err()
+        })
+        .collect();
+    original.extend(permitted);
+    original.sort_unstable_by(|a, b| a.source_id.cmp(&b.source_id));
 }
 
 #[cfg(test)]
@@ -557,6 +815,7 @@ mod tests {
             bounds,
             remaining: [0., 100.],
             witnesses: None,
+            caption: None,
             active: true,
             visited: 0,
         }
@@ -600,5 +859,88 @@ mod tests {
             Some(("pdf:p1:path:4:subpath:1", 4, ink)),
         );
         assert!(conflict.receipt().is_none());
+    }
+
+    #[test]
+    fn annotated_stock_replays_only_a_white_box_with_both_source_labels() {
+        let layer = "Interior bearing wall";
+        let sketch = "Sketch annotations";
+        let mask = rectangle(79., -8., 95., 12.).corners();
+        let source_id = "pdf:p1:path:1:subpath:1";
+        let mask_id = "pdf:p1:path:3:subpath:1";
+        let source = Primitive {
+            id: source_id.into(),
+            layer: Some(layer.into()),
+            stroke_width: None,
+            layer_category_override: None,
+            shape: Shape::Polyline {
+                points: rectangle(0., 0., 100., 3.).corners().into(),
+                filled: true,
+                closed: true,
+            },
+        };
+        let mut seed = seed();
+        seed.caption_cover(&mask, Some((mask_id, sketch)));
+        let receipt = seed.receipt().unwrap();
+        assert_eq!(receipt.outline, rectangle(0., 0., 79., 3.).corners());
+        let text = |id: &str, value: &str, at| Primitive {
+            id: id.into(),
+            layer: Some(sketch.into()),
+            stroke_width: None,
+            layer_category_override: None,
+            shape: Shape::Text {
+                at,
+                value: value.into(),
+                height: 4.,
+            },
+        };
+        let unit = text("pdf:p1:text:8", "A-123", Point::new(84., 0.5));
+        let area = text("pdf:p1:text:9", "32 m²", Point::new(84., 8.));
+        let outsider = text("pdf:p1:text:10", "32 m²", Point::new(96., 8.));
+        let map = HashMap::from([(source_id, &source)]);
+        assert!(replay(&receipt, "pdf:p1:path:", &map, &[&unit, &area]).is_some());
+        assert!(replay(&receipt, "pdf:p1:path:", &map, &[&unit]).is_none());
+        assert!(replay(&receipt, "pdf:p1:path:", &map, &[&unit, &outsider]).is_none());
+        let mut shifted = receipt;
+        shifted.outline[0].x += 0.25;
+        assert!(replay(&shifted, "pdf:p1:path:", &map, &[&unit, &area]).is_none());
+
+        let mut obscured = self::seed();
+        obscured.caption_cover(&mask, Some((mask_id, sketch)));
+        obscured.caption_cover(&rectangle(83., -1., 90., 4.).corners(), None);
+        assert!(obscured.receipt().is_none());
+
+        let mut partial = self::seed();
+        partial.caption_cover(
+            &rectangle(79., 1., 94., 4.).corners(),
+            Some((mask_id, sketch)),
+        );
+        assert!(partial.receipt().is_none());
+    }
+
+    #[test]
+    fn near_parallel_caption_keeps_the_original_projected_mask_plane() {
+        let body = seed().stock;
+        let center = Point::new(84., 1.5);
+        let rotated = |angle: f64, low, high| {
+            let (sin, cos) = angle.sin_cos();
+            rectangle(79., low, 95., high).corners().map(|p| {
+                let d = p - center;
+                center + Point::new(cos * d.x - sin * d.y, sin * d.x + cos * d.y)
+            })
+        };
+        let angle: f64 = 0.00018;
+        let [start, end] = body.caption_limit(&rotated(angle, -8., 12.)).unwrap();
+        // The closest edge crosses the far face first. Measure that
+        // intersection on the authored slant, without an axis snap.
+        let far = center.x + (79. - center.x) / angle.cos() - (3. - center.y) * angle.tan();
+        assert_eq!(start, 0.);
+        assert!((end - far).abs() < 1e-10 && end < 79.);
+        assert!(body.caption_limit(&rotated(0.025, -8., 12.)).is_none());
+        assert!(body.caption_limit(&rotated(angle, 1., 12.)).is_none());
+        assert!(
+            body.caption_limit(&rectangle(41., -8., 55., 12.).corners())
+                .is_none()
+        );
     }
 }

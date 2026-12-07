@@ -16,12 +16,14 @@ pub(crate) use course_receipts::{MAX_COURSE_RECEIPTS, VerifiedRasterCourse, veri
 pub(crate) use face_continuation::verified_face_continuations;
 pub(crate) use hinged_doors::verified_hinged_doors;
 pub(crate) use jamb_stocks::verified_jamb_stocks;
+pub(crate) use narrow_courses::verified_interrupted_courses;
 pub(crate) use narrow_courses::{
     VerifiedRasterAlignedCourse, VerifiedRasterCornerCourse, VerifiedRasterJambReturn,
     VerifiedRasterNarrowCourse, VerifiedRasterSectionCourse, verified_aligned_courses,
     verified_corner_courses, verified_jamb_returns, verified_narrow_courses,
     verified_section_courses,
 };
+pub(crate) use narrow_courses::{VerifiedRasterTransverseCourse, verified_transverse_courses};
 
 pub struct Extracted {
     pub primitives: Vec<Primitive>,
@@ -38,6 +40,8 @@ pub struct Extracted {
     pub(super) raster_jamb_returns: Vec<super::RasterJambReturnReceipt>,
     pub(super) raster_aligned_courses: Vec<super::RasterAlignedCourseReceipt>,
     pub(super) raster_corner_courses: Vec<super::RasterCornerCourseReceipt>,
+    pub(super) raster_transverse_courses: Vec<super::RasterTransverseCourseReceipt>,
+    pub(super) raster_interrupted_courses: Vec<super::RasterInterruptedCourseReceipt>,
 }
 
 const THRESHOLD: u8 = 174;
@@ -286,6 +290,8 @@ pub fn extract(
         false,
         false,
         false,
+        false,
+        false,
     )
 }
 
@@ -308,6 +314,8 @@ pub(super) fn extract_with_residual_hatch(
     recover_jamb_returns: bool,
     recover_aligned_courses: bool,
     recover_corner_courses: bool,
+    recover_transverse_courses: bool,
+    recover_interrupted_courses: bool,
 ) -> Result<Extracted, String> {
     let recover_residual_hatch = recover_thin_fringe && recover_residual_hatch;
     let mut stage = crate::stage_profile::scope("raster_luma_mask");
@@ -1006,6 +1014,28 @@ pub(super) fn extract_with_residual_hatch(
     } else {
         vec![]
     };
+    let raster_transverse_courses = if recover_transverse_courses
+        && !raster_jamb_returns.is_empty()
+        && !raster_corner_courses.is_empty()
+    {
+        let _profile = crate::stage_profile::scope("raster_transverse_course_measurement");
+        narrow_courses::collect_transverse_courses(
+            &source_pixels,
+            &bands,
+            &raster_hinged_doors,
+            &raster_jamb_stocks,
+            &raster_jamb_returns,
+            &raster_corner_courses,
+        )
+    } else {
+        vec![]
+    };
+    let raster_interrupted_courses = if recover_interrupted_courses {
+        let _profile = crate::stage_profile::scope("raster_interrupted_course_measurement");
+        narrow_courses::collect_interrupted_courses(&source_pixels, &bands, &raster_hinged_doors)
+    } else {
+        vec![]
+    };
     Ok(Extracted {
         primitives,
         bands,
@@ -1020,6 +1050,8 @@ pub(super) fn extract_with_residual_hatch(
         raster_jamb_returns,
         raster_aligned_courses,
         raster_corner_courses,
+        raster_transverse_courses,
+        raster_interrupted_courses,
     })
 }
 

@@ -7,11 +7,16 @@ use crate::model::{
 use std::collections::HashMap;
 
 mod corner_patch;
+mod finite_batts;
 mod interior;
 mod interior_corners;
 mod interior_jambs;
 mod interior_seams;
 mod returns;
+pub(crate) mod white_stock;
+
+pub(crate) use finite_batts::{append_finite_batts, is_finite_batt, rewind_finite_batts};
+pub(crate) use white_stock::{append_white_stock, is_white_stock, rewind_white_stock};
 
 pub(super) fn append_interiors(page: &mut PageScan, decisions: &mut Vec<WallDecision>) {
     interior::append(page, decisions);
@@ -44,6 +49,16 @@ fn body(tile: &insulation::MaterialTile, page: u32, index: usize) -> Option<Wall
 }
 
 fn batt_body(tile: &insulation::MaterialTile, page: u32, index: usize, cells: f64) -> Option<Wall> {
+    batt_body_with_phase(tile, page, index, cells, 0.001)
+}
+
+fn batt_body_with_phase(
+    tile: &insulation::MaterialTile,
+    page: u32,
+    index: usize,
+    cells: f64,
+    phase_tolerance: f64,
+) -> Option<Wall> {
     let [a, b, c, d] = tile.outline;
     let u = (b - a).unit();
     let v = (d - a).unit();
@@ -75,7 +90,7 @@ fn batt_body(tile: &insulation::MaterialTile, page: u32, index: usize, cells: f6
     // Independent PDF clip coordinates and lattice transforms round at
     // different stages. This tolerance compares material width to the cell;
     // the published solid still uses the original finite clip exactly.
-    (thickness > 0. && insulation::aligned_row_with_minimum_cells(&wall, tile, 3e-5, cells))
+    (thickness > 0. && insulation::aligned_tile_row(&wall, tile, 3e-5, cells, phase_tolerance))
         .then_some(wall)
 }
 

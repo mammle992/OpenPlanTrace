@@ -1,3 +1,4 @@
+mod bearing_junctions;
 mod graph;
 use super::wall_coverage;
 use crate::{
@@ -115,6 +116,8 @@ pub(super) fn page(
     with_enclosures: bool,
     with_source_finishes: bool,
     with_cavity_material: bool,
+    with_bearing_junction_material: bool,
+    with_white_mitres: bool,
 ) -> Value {
     let observed = page;
     let view = crate::placement::effective_page(page);
@@ -172,6 +175,19 @@ pub(super) fn page(
                 "outline": outline,
                 "sourceIds": [id],
             }));
+        }
+    }
+    if with_white_mitres {
+        for mitre in crate::placement::white_mitres::placements(page, &occupied) {
+            occupied.push(mitre.outline);
+            junction_material
+                .entry(mitre.owner)
+                .or_default()
+                .push(json!({
+                    "touchingWallId": mitre.mate,
+                    "outline": mitre.outline,
+                    "sourceIds": mitre.ids,
+                }));
         }
     }
     let mut source_finishes: HashMap<&str, Vec<Value>> = HashMap::new();
@@ -353,6 +369,10 @@ pub(super) fn page(
         .iter()
         .map(|o| {
             let mut row = json!(o);
+            if o.evidence == crate::model::OpeningEvidence::AuthoredShortSwingDoor {
+                row["placementHostWallIds"] = json!([]);
+                return row;
+            }
             let mut hosts: Vec<_> = if stepped_openings.contains(o.id.as_str()) {
                 Vec::new()
             } else {
@@ -374,6 +394,9 @@ pub(super) fn page(
             row
         })
         .collect();
+    if with_bearing_junction_material {
+        bearing_junctions::append(page, &mut barriers, &joints);
+    }
     let mut packet = json!({
         "pageNumber": page.page_number, "width": page.width, "height": page.height,
         "unitsToMillimeters": page.units_to_millimeters, "scaleSource": page.scale_source,

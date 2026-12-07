@@ -13,17 +13,23 @@ use crate::{
     model::{Point, Primitive},
 };
 mod aligned_course;
+mod interrupted_course;
 mod jamb_return;
 mod section;
+mod transverse_course;
 pub(crate) use aligned_course::{
     VerifiedRasterAlignedCourse, VerifiedRasterCornerCourse, verified_aligned_courses,
     verified_corner_courses,
 };
 pub(super) use aligned_course::{collect_aligned_courses, collect_corner_courses};
+pub(super) use interrupted_course::collect_interrupted_courses;
+pub(crate) use interrupted_course::verified_interrupted_courses;
 pub(super) use jamb_return::collect_jamb_returns;
 pub(crate) use jamb_return::{VerifiedRasterJambReturn, verified_jamb_returns};
 pub(super) use section::collect_sections;
 pub(crate) use section::{VerifiedRasterSectionCourse, verified_section_courses};
+pub(super) use transverse_course::collect_transverse_courses;
+pub(crate) use transverse_course::{VerifiedRasterTransverseCourse, verified_transverse_courses};
 
 const MAX_COURSES: usize = 16;
 const MAX_PATCH: usize = 4_096;

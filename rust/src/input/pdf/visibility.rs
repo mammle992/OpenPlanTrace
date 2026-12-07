@@ -423,7 +423,7 @@ fn convex_overlap(a: &[Point], b: &[Point]) -> bool {
 
 // Either a fill boundary runs inside the measured band, or the entire band
 // sits inside a painted face. Counting signed crossings preserves holes.
-fn polygon_overlaps(rect: &[Point; 4], paths: &[Subpath], even_odd: bool) -> bool {
+pub(super) fn polygon_overlaps(rect: &[Point; 4], paths: &[Subpath], even_odd: bool) -> bool {
     let u = (rect[1] - rect[0]).unit();
     let v = (rect[3] - rect[0]).unit();
     let local = |p: Point| Point::new((p - rect[0]).dot(u), (p - rect[0]).dot(v));
