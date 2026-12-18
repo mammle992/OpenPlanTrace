@@ -2,7 +2,7 @@
 
 OpenPlanTrace reads PDF floor plans and ASCII DXF files and turns them into proposed geometry for review. The Rust scanner works locally. It detects walls, doorways and windows, then uses supported connections to propose room outlines.
 
-**Experimental Â· 0.74.0-dev.9**
+**Experimental · 0.74.0-dev.9**
 
 Check every proposed placement against the drawing. Incomplete walls, furniture, symbols and uncertain scale can change a room boundary. The [Windows downloads](https://github.com/mammle992/OpenPlanTrace/releases) are older alphas. Build this checkout to try the latest scanner.
 
@@ -39,4 +39,4 @@ On vector sheets drawn with consistent double lines, OPT can use wall faces, jam
 
 On 16 generated plans, the latest scanner recovered 132 previously withheld real wall spans and reconstructed all 37 reference room shapes. On 80 existing PDF controls the placement output was unchanged. These sets cover specific drawing styles. [Results, limits and test method](docs/validation.md)
 
-[CLI and contributor guide](rust/README.md) Â· [Earlier versions](docs/history.md) Â· [BSD 2-Clause license](LICENSE) Â· [Third-party notices](THIRD-PARTY-NOTICES.md)
+[CLI and contributor guide](rust/README.md) · [Earlier versions](docs/history.md) · [BSD 2-Clause license](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md)
