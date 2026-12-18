@@ -1,4 +1,5 @@
 mod projection;
+mod review;
 use axum::{
     Json, Router,
     body::Body,
@@ -29,6 +30,7 @@ struct Viewer {
     root: PathBuf,
     authority: String,
     scans: Arc<Semaphore>,
+    reviews: Arc<review::Store>,
 }
 type Error = (StatusCode, Json<Value>);
 fn error(status: StatusCode, message: impl ToString) -> Error {
@@ -222,7 +224,7 @@ async fn scan(State(state): State<Viewer>, mut data: Multipart) -> Result<Json<V
             format == input::DrawingFormat::Pdf,
         )?;
         export::validate(&scan)?;
-        Ok::<_, String>(projection::view(&scan, &name))
+        projection::view(&scan, &name)
     })
     .await
     .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -259,7 +261,9 @@ async fn native_view(State(state): State<Viewer>, request: Request) -> Result<Js
             }
         };
         export::validate(&scan).map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
-        Ok(Json(projection::view(&scan, "OpenPlanTrace scan")))
+        projection::view(&scan, "OpenPlanTrace scan")
+            .map(Json)
+            .map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, e))
     })
     .await
     .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -267,7 +271,15 @@ async fn native_view(State(state): State<Viewer>, request: Request) -> Result<Js
 
 fn routes(state: Viewer) -> Router {
     Router::new()
-        .route("/", get(|| async { asset_response("") }))
+        .route("/", get(review::home))
+        .route("/index.html", get(review::home))
+        .route("/legacy", get(|| async { asset_response("") }))
+        .route(
+            "/review/upload",
+            post(review::upload).layer(DefaultBodyLimit::max(257 * MIB as usize)),
+        )
+        .route("/review/{id}", get(review::show))
+        .route("/review/{id}/{kind}", get(review::download))
         .route(
             "/api/health",
             get(|| async { Json(json!({"status":"ready","engine":"rust"})) }),
@@ -326,6 +338,7 @@ async fn main() -> Result<(), String> {
             root,
             authority,
             scans: Arc::new(Semaphore::new(1)),
+            reviews: Arc::new(review::Store::default()),
         }),
     )
     .await

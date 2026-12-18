@@ -10,6 +10,10 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+mod inset;
+pub(super) use inset::leaf_insets;
+pub(crate) use inset::validate_observations;
+
 const MAX_WORK: usize = 2_000_000;
 
 struct Casing<'a> {

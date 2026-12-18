@@ -82,6 +82,79 @@ fn finite_window_requires_two_distinct_rails_and_both_actual_jambs() {
     );
 }
 #[test]
+fn isolated_tick_inside_two_complete_rails_does_not_erase_the_window() {
+    let mut f = frames();
+    let host = wall("host", pt(0., 0.), pt(100., 0.), 8.);
+    let detect = |p: &Page, w: &Wall| {
+        openings::detect(p, std::slice::from_ref(w), &Options::default()).unwrap()
+    };
+    let original = detect(&f, &host);
+    assert_eq!(original.len(), 1);
+    f.primitives
+        .push(line("tick", pt(50., -0.05), pt(50., 0.05)));
+    assert_eq!(detect(&f, &host), original);
+    f.primitives[4] = line("tick", pt(50., -0.7), pt(50., 0.7));
+    assert_eq!(detect(&f, &host), original);
+    f.primitives.reverse();
+    assert_eq!(detect(&f, &host), original);
+    let mut reversed = host.clone();
+    std::mem::swap(&mut reversed.start, &mut reversed.end);
+    let windows = detect(&f, &reversed);
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].source_ids, original[0].source_ids);
+    // A center jamb, a mark on a rail and a partial rail are not evidence
+    // of an uninterrupted opening between the outer ends.
+    f.primitives[0] = line("crossbar", pt(50., -4.), pt(50., 4.));
+    assert!(detect(&f, &host).is_empty());
+    f.primitives[0] = line("on-rail", pt(50., 1.9), pt(50., 2.1));
+    assert!(detect(&f, &host).is_empty());
+    f.primitives[0] = line("tick", pt(50., -0.05), pt(50., 0.05));
+    f.primitives[1] = line("r2", pt(30., 2.), pt(55., 2.));
+    assert!(detect(&f, &host).is_empty());
+}
+
+#[test]
+fn native_dxf_frame_survives_an_isolated_mark_but_not_a_full_post() {
+    use openplantrace_rs::{export, input, pipeline};
+    for wall_layer in ["0", "A-WALL"] {
+        for (low, high, expected) in [(-0.7, 0.7, 1), (12., 13.4, 1), (-4., 4., 0)] {
+            let mut source = "0 SECTION 2 ENTITIES ".to_owned();
+            for (layer, x, y, u, v) in [
+                (wall_layer, 0., -3., 100., -3.),
+                (wall_layer, 100., 3., 0., 3.),
+                ("0", 30., -4., 30., 4.),
+                ("0", 70., -4., 70., 4.),
+                ("0", 30., -2., 70., -2.),
+                ("0", 70., 2., 30., 2.),
+                ("0", 50., low, 50., high),
+            ] {
+                source.push_str(&format!("0 LINE 8 {layer} 10 {x} 20 {y} 11 {u} 21 {v} "));
+            }
+            source.push_str("0 ENDSEC 0 EOF ");
+            let raw = source.replace(' ', "\n");
+            let drawing = input::load_bytes(input::DrawingFormat::Dxf, raw.as_bytes()).unwrap();
+            let scan = pipeline::scan_document(drawing, &Options::default(), None, false).unwrap();
+            export::validate(&scan).unwrap();
+            let found = &scan.pages[0].openings;
+            assert_eq!(
+                found.len(),
+                expected,
+                "wall layer {wall_layer}, mark {low}..{high}"
+            );
+            if let Some(frame) = found.first() {
+                assert_eq!(frame.evidence, OpeningEvidence::FiniteWindowAssembly);
+                assert_eq!(frame.start.distance(frame.end), 40.);
+            }
+            assert!(
+                export::placement(&scan)["pages"][0]["barriers"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+#[test]
 fn one_frame_cannot_cut_two_neighboring_hosts() {
     let walls = [
         wall("a", pt(0., 0.), pt(100., 0.), 4.),

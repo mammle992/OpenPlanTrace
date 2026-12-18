@@ -1,6 +1,6 @@
 [package]
 name = "openplantrace-viewer"
-version = "0.12.32-alpha.20"
+version = "0.74.0-dev.9"
 edition = "2024"
 rust-version = "1.99"
 license = "BSD-2-Clause"

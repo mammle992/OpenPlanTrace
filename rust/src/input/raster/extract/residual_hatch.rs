@@ -23,7 +23,7 @@ pub(super) struct Pixels<'a> {
 }
 
 impl Pixels<'_> {
-    fn point(&self, vertical: bool, along: f64, across: f64) -> Point {
+    pub(super) fn point(&self, vertical: bool, along: f64, across: f64) -> Point {
         let [sx, sy] = self.scale;
         if vertical {
             Point::new(across * sx, along * sy)
@@ -32,7 +32,7 @@ impl Pixels<'_> {
         }
     }
 
-    fn index(&self, vertical: bool, along: usize, across: usize) -> usize {
+    pub(super) fn index(&self, vertical: bool, along: usize, across: usize) -> usize {
         if vertical {
             along * self.width + across
         } else {

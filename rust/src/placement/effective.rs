@@ -81,7 +81,12 @@ pub(crate) fn corner_joints(page: &PageScan) -> Vec<super::stroked::CornerJoint>
         .iter()
         .flatten()
         .filter(|d| {
-            d.placement_extent.is_some() || d.reason == super::WallReason::SourceBoundedExteriorCore
+            d.placement_extent.is_some()
+                || matches!(
+                    d.reason,
+                    super::WallReason::SourceBoundedExteriorCore
+                        | super::WallReason::SourceBoundedPrecastPanel
+                )
         })
         .map(|d| d.wall_id.as_str())
         .collect();

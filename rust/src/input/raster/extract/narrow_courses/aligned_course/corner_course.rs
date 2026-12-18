@@ -6,9 +6,8 @@ use super::{
 use super::{Pixels, Samples};
 use crate::{
     input::raster::{
-        PdfInput, PdfRoute, RasterAlignedCourseReceipt, RasterCornerCourseReceipt,
-        RasterCoursePatch, RasterFaceContinuationReceipt, RasterHingedDoorReceipt,
-        RasterSectionCourseReceipt,
+        PdfInput, RasterAlignedCourseReceipt, RasterCornerCourseReceipt, RasterCoursePatch,
+        RasterFaceContinuationReceipt, RasterHingedDoorReceipt, RasterSectionCourseReceipt,
     },
     model::{Point, Primitive},
 };
@@ -429,12 +428,17 @@ fn collect(
                         continue;
                     }
                     let [a, n, k] = boxes(frame, body);
+                    let [Some(body_patch), Some(north_seat), Some(corner_seat)] =
+                        [a, n, k].map(|rect| samples.capture(rect))
+                    else {
+                        continue;
+                    };
                     let receipt = RasterCornerCourseReceipt {
                         aligned_course_index: index,
                         incoming_band_index: incoming,
-                        body: samples.capture(a)?,
-                        north_seat: samples.capture(n)?,
-                        corner_seat: samples.capture(k)?,
+                        body: body_patch,
+                        north_seat,
+                        corner_seat,
                     };
                     if verify_patches(frame, body, &receipt, terminal).is_none() {
                         continue;
@@ -484,8 +488,7 @@ pub(crate) fn verified_corner_courses(
     if records.is_empty() {
         return Ok(vec![]);
     }
-    if info.route != PdfRoute::Raster
-        || info.analysis_revision != 1
+    if !info.allows_raster_recovery()
         || info.threshold != THRESHOLD
         || info.render_width == 0
         || info.render_height == 0

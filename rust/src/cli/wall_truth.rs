@@ -4,11 +4,10 @@ mod input;
 mod tests;
 
 use input::{Dataset, Entry, GATES, Line, Run, Structure, TRUTH_SCHEMA};
-use openplantrace_rs::model::on_segment;
+use openplantrace_rs::model::{ArcGeometry, on_segment};
 use serde_json::{Value, json};
 use std::{
     cmp::Ordering,
-    fs,
     path::{Path, PathBuf},
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
@@ -93,6 +92,68 @@ impl Difference {
     }
 }
 
+// The parameter along a line or a constant-radius arc is proportional to
+// length. Clip that parameter instead of counting sample points in the box.
+fn line_in_box(line: Line, [x, y, w, h]: [f64; 4]) -> f64 {
+    let d = line.end - line.start;
+    let (mut lo, mut hi) = (0_f64, 1_f64);
+    for (origin, delta, min, max) in [(line.start.x, d.x, x, x + w), (line.start.y, d.y, y, y + h)]
+    {
+        if delta == 0. {
+            if origin < min || origin > max {
+                return 0.;
+            }
+            continue;
+        }
+        let a = (min - origin) / delta;
+        let b = (max - origin) / delta;
+        lo = lo.max(a.min(b));
+        hi = hi.min(a.max(b));
+    }
+    (hi - lo).max(0.)
+}
+
+fn arc_in_box(c: ArcGeometry, [x, y, w, h]: [f64; 4]) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    // Work on one turn and weight complete turns separately. This bounds
+    // the number of intervals even for a multi-turn or clockwise arc.
+    let sweep = c.sweep.abs();
+    let remainder = sweep % TAU;
+    let turns = (sweep / TAU).floor();
+    let direction = c.sweep.signum();
+    let start = c.start_angle.rem_euclid(TAU);
+    let mut cuts = vec![0., remainder, TAU];
+    let mut cut = |angle: f64| cuts.push(((angle - start) * direction).rem_euclid(TAU));
+    for edge in [x, x + w] {
+        let ratio = (edge - c.center.x) / c.radius;
+        if ratio.abs() <= 1. {
+            let a = ratio.acos();
+            cut(a);
+            cut(-a);
+        }
+    }
+    for edge in [y, y + h] {
+        let ratio = (edge - c.center.y) / c.radius;
+        if ratio.abs() <= 1. {
+            let a = ratio.asin();
+            cut(a);
+            cut(PI - a);
+        }
+    }
+    cuts.sort_unstable_by(f64::total_cmp);
+    let mut covered = 0.;
+    for pair in cuts.windows(2) {
+        let angle = start + direction * (pair[0] + pair[1]) * 0.5;
+        let px = c.center.x + c.radius * angle.cos();
+        let py = c.center.y + c.radius * angle.sin();
+        if px >= x && px <= x + w && py >= y && py <= y + h {
+            let copies = turns + f64::from(pair[1] <= remainder);
+            covered += (pair[1] - pair[0]) * copies;
+        }
+    }
+    (covered / sweep).clamp(0., 1.)
+}
+
 fn not_wall_overlap(truth: &Entry, run: &Run) -> f64 {
     if let Some(line) = truth.line {
         if run.curve.is_some() {
@@ -105,17 +166,13 @@ fn not_wall_overlap(truth: &Entry, run: &Run) -> f64 {
             0.
         };
     }
-    let Some([x, y, w, h]) = truth.bounds else {
+    let Some(bounds) = truth.bounds else {
         return 0.;
     };
-    let inside = (0..=24)
-        .filter(|i| {
-            let t = *i as f64 / 24.;
-            let p = run.curve.map_or_else(|| run.line.at(t), |c| c.at(t));
-            p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h
-        })
-        .count();
-    inside as f64 / 25.
+    match run.curve {
+        Some(c) => arc_in_box(c, bounds),
+        None => line_in_box(run.line, bounds),
+    }
 }
 struct Found<'a> {
     truth: &'a Entry,
@@ -231,7 +288,7 @@ fn evaluate(dataset: &Dataset, structure: &Structure) -> Value {
     for t in dataset.entries.iter().filter(|e| !e.is_wall) {
         for r in structure.runs.iter().filter(|r| r.page == t.page) {
             let overlap = not_wall_overlap(t, r);
-            if overlap >= t.overlap {
+            if overlap > 0. && overlap + 1e-12 >= t.overlap {
                 violations.push((t, r, round(r.length * overlap), overlap));
             }
         }
@@ -422,7 +479,7 @@ pub fn run(args: Vec<String>) -> Result<ExitCode, String> {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.to_ascii_lowercase().as_str() {
-            "--json" | "--out" => {
+            "--json" | "--out" if output.is_none() => {
                 output = Some(PathBuf::from(
                     args.next().ok_or("missing evaluation output path")?,
                 ))
@@ -444,16 +501,13 @@ pub fn run(args: Vec<String>) -> Result<ExitCode, String> {
     );
     let passed = report["passed"] == true;
     if let Some(path) = output {
-        if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
         let bytes = if compact {
             serde_json::to_vec(&report)
         } else {
             serde_json::to_vec_pretty(&report)
         }
         .map_err(|e| e.to_string())?;
-        fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        super::batch::write_report(&path, &bytes)?;
         println!(
             "Wall truth evaluation: {}\nResult: {}",
             path.display(),

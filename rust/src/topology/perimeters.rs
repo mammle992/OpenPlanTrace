@@ -460,7 +460,7 @@ pub(crate) fn append(
             requires_review: true,
         });
     }
-    super::assign_room_layer_labels(page, &mut rooms[old_count..], &mut work)
+    super::assign_room_layer_labels(&page.primitives, &mut rooms[old_count..], &mut work)
 }
 
 pub(crate) fn validate(

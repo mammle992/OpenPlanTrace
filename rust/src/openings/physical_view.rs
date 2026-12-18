@@ -1,11 +1,40 @@
 //! Publish physical cuts after frozen observation stages, with replayable proof.
 use crate::{
-    model::{OpeningEvidence, PageScan},
+    model::{Opening, OpeningEvidence, PageScan},
     semantics::RoutingKind,
 };
 
+// An inset lane is a measured door symbol. The outer frame is a separate
+// pair of measured jambs and confers no material authority on that lane.
+fn corrections(
+    page: &PageScan,
+    openings: &[Opening],
+    revision: u8,
+) -> Result<Vec<super::physical_jambs::PhysicalJambCorrection>, String> {
+    let mut changes = super::physical_jambs::proposals(&page.primitives, &page.walls, openings)?;
+    if revision >= 59 {
+        let mut frames = super::rebated_swing::corrections(page, openings)?;
+        if revision >= 60 {
+            frames.extend(crate::placement::grouped_hosts::corrections(
+                page, openings,
+            )?);
+        }
+        if !frames.is_empty() {
+            let mut seen: std::collections::HashSet<_> =
+                changes.iter().map(|c| &c.opening_id).collect();
+            if frames.iter().any(|c| !seen.insert(&c.opening_id)) {
+                return Err("competing physical jamb measurements".into());
+            }
+            changes.extend(frames);
+        }
+    }
+    Ok(changes)
+}
+
 pub(crate) fn apply(page: &mut PageScan) -> Result<(), String> {
-    let changes = super::physical_jambs::proposals(&page.primitives, &page.walls, &page.openings)?;
+    let revision = crate::model::native_scan_revision(crate::model::CURRENT_NATIVE_SCAN)
+        .expect("published native scan revision");
+    let changes = corrections(page, &page.openings, revision)?;
     for change in changes {
         let opening = page
             .openings
@@ -27,8 +56,7 @@ pub(crate) fn apply(page: &mut PageScan) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn validate(page: &PageScan) -> Result<(), String> {
-    let observed = crate::placement::observation_page(page);
+pub(crate) fn validate(page: &PageScan, observed: &PageScan, revision: u8) -> Result<(), String> {
     let mut expected = observed.openings.clone();
     // Full-frame portals are discovered after physical jamb refinement. Replay
     // the same earlier input before checking the final ordered opening list.
@@ -44,8 +72,7 @@ pub(crate) fn validate(page: &PageScan) -> Result<(), String> {
             true
         }
     });
-    let changes =
-        super::physical_jambs::proposals(&observed.primitives, &observed.walls, &expected)?;
+    let changes = corrections(observed, &expected, revision)?;
     for change in changes {
         let opening = expected
             .iter_mut()

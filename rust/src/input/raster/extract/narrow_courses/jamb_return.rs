@@ -5,7 +5,7 @@ use super::{
     protected, range, section::same_overlap, verified_jamb_stocks,
 };
 use crate::input::raster::{
-    PdfInput, PdfRoute, RasterCoursePatch, RasterHingedDoorReceipt, RasterJambReturnReceipt,
+    PdfInput, RasterCoursePatch, RasterHingedDoorReceipt, RasterJambReturnReceipt,
     RasterJambStockReceipt,
 };
 use crate::model::{Point, Primitive};
@@ -375,8 +375,7 @@ pub(crate) fn verified_jamb_returns(
     if rows.is_empty() {
         return Ok(vec![]);
     }
-    if info.route != PdfRoute::Raster
-        || info.analysis_revision != 1
+    if !info.allows_raster_recovery()
         || info.threshold != THRESHOLD
         || info.render_width == 0
         || info.render_height == 0

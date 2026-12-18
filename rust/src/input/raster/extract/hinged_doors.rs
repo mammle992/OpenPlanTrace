@@ -1,10 +1,15 @@
 //! Bounded original-pixel evidence for an orthogonal hinged opening.
 use super::{Face, THRESHOLD, residual_hatch::Pixels};
 use crate::{
-    input::raster::{PdfInput, PdfRoute, RasterCoursePatch, RasterHingedDoorReceipt},
+    input::raster::{PdfInput, RasterCoursePatch, RasterHingedDoorReceipt},
     model::{Point, Primitive, Shape},
 };
 use std::collections::HashSet;
+mod framed;
+mod windows;
+pub(super) use framed::collect as collect_framed;
+pub(super) use windows::collect as collect_windows;
+pub(crate) use windows::verified_window_frames;
 
 const MAX_PATCH_SIDE: i32 = 224;
 const MAX_PATCH_PIXELS: usize = 32_768;
@@ -162,12 +167,11 @@ impl<'a> Samples<'a> {
             return None;
         }
         let i = ((y - b) * (u - a) + (x - a)) as usize;
-        let covered = self.mask.is_none_or(|m| m[i]);
-        Some(if covered {
-            (self.luma[i], self.ink[i])
-        } else {
-            (255, false)
-        })
+        // The caller must observe real paper to establish a clear throat.
+        if self.mask.is_some_and(|m| !m[i]) {
+            return None;
+        }
+        Some((self.luma[i], self.ink[i]))
     }
 
     pub(super) fn at(self, vertical: bool, a: i32, c: i32) -> Option<(u8, bool)> {
@@ -608,14 +612,37 @@ pub(crate) fn verified_hinged_doors(
     page_width: f64,
     page_height: f64,
 ) -> Result<Vec<VerifiedRasterHingedDoor>, String> {
-    let records = &info.raster_hinged_doors;
-    if records.is_empty() {
+    measurements(info, sources, page_width, page_height, false)
+}
+
+pub(crate) fn verified_framed_doors(
+    info: &PdfInput,
+    sources: &[Primitive],
+    page_width: f64,
+    page_height: f64,
+) -> Result<Vec<VerifiedRasterHingedDoor>, String> {
+    measurements(info, sources, page_width, page_height, true)
+}
+
+fn measurements(
+    info: &PdfInput,
+    sources: &[Primitive],
+    page_width: f64,
+    page_height: f64,
+    framed: bool,
+) -> Result<Vec<VerifiedRasterHingedDoor>, String> {
+    let count = if framed {
+        info.raster_framed_doors.len()
+    } else {
+        info.raster_hinged_doors.len()
+    };
+    if count == 0 {
         return Ok(vec![]);
     }
-    if info.route != PdfRoute::Raster
-        || info.analysis_revision != 1
+    if !info.allows_raster_recovery()
         || info.threshold != THRESHOLD
-        || records.len() > MAX_RECEIPTS
+        || count > MAX_RECEIPTS
+        || (framed && info.raster_hinged_doors.len() > MAX_RECEIPTS)
         || info.render_width == 0
         || info.render_height == 0
         || !page_width.is_finite()
@@ -631,11 +658,25 @@ pub(crate) fn verified_hinged_doors(
     ];
     let error =
         || "hinged raster opening disagrees with measured jambs, leaf or swing pixels".to_string();
-    let mut output = Vec::with_capacity(records.len());
+    let mut output = Vec::with_capacity(count);
     let mut previous = Vec::<Mark>::new();
     let mut work = MAX_WORK;
-    for record in records {
-        let mark = Mark::from_receipt(record).ok_or_else(error)?;
+    for i in 0..count {
+        let (mark, patch) = if framed {
+            let record = &info.raster_framed_doors[i];
+            let mark = framed::read(record).ok_or_else(error)?;
+            if info
+                .raster_hinged_doors
+                .iter()
+                .any(|r| Mark::from_receipt(r).is_none_or(|m| m.overlaps(mark)))
+            {
+                return Err(error());
+            }
+            (mark, &record.patch)
+        } else {
+            let record = &info.raster_hinged_doors[i];
+            (Mark::from_receipt(record).ok_or_else(error)?, &record.patch)
+        };
         let bounds = mark.bounds().ok_or_else(error)?;
         let [x, y, u, v] = bounds;
         if u as usize > info.render_width
@@ -645,8 +686,16 @@ pub(crate) fn verified_hinged_doors(
         {
             return Err(error());
         }
-        let crop = Samples::from_patch(&record.patch, bounds).ok_or_else(error)?;
-        let proof = verify(crop, mark, &mut work).ok_or_else(error)?;
+        let crop = Samples::from_patch(patch, bounds).ok_or_else(error)?;
+        let (proof, active) = if framed {
+            let (proof, active) = framed::verify(crop, mark, &mut work).ok_or_else(error)?;
+            if active.map(|x| x as u32) != info.raster_framed_doors[i].active_jambs {
+                return Err(error());
+            }
+            (proof, active)
+        } else {
+            (verify(crop, mark, &mut work).ok_or_else(error)?, mark.rough)
+        };
         previous.push(mark);
         let axis = usize::from(mark.vertical);
         let point = |a: f64, c: f64| {
@@ -679,8 +728,8 @@ pub(crate) fn verified_hinged_doors(
             return Err(error());
         }
         output.push(VerifiedRasterHingedDoor {
-            start: point(mark.rough[0] as f64, midpoint),
-            end: point(mark.rough[1] as f64, midpoint),
+            start: point(active[0] as f64, midpoint),
+            end: point(active[1] as f64, midpoint),
             hinge: point(mark.leaf[0] as f64 + 0.5, proof.hinge as f64 + 0.5),
             leaf_tip: point(mark.leaf[0] as f64 + 0.5, mark.leaf[1] as f64 + 0.5),
             wall_thickness: (mark.cross[1] - mark.cross[0]) as f64 * scale[1 - axis],

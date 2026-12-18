@@ -617,7 +617,7 @@ pub(crate) fn select(page: &PageScan, decisions: &mut [WallDecision]) -> Result<
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::model::{OpeningEvidence, WallSelectionReason, WithheldWall};
     use crate::openings::physical_jambs::{proposals, tests::fixture as frame_fixture};
@@ -636,7 +636,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> (PageScan, Vec<WallDecision>) {
+    pub(crate) fn fixture() -> (PageScan, Vec<WallDecision>) {
         let (mut primitives, w, mut door) = frame_fixture();
         let correction = proposals(
             &primitives,
@@ -717,6 +717,8 @@ mod tests {
             withheld_walls: None,
             openings: vec![door],
             window_panes: vec![],
+            pocket_glazing_observations: vec![],
+            frame_axis: vec![],
             nodes: vec![],
             edges: vec![],
             rooms: vec![],

@@ -88,10 +88,12 @@ impl Args {
                 "--layer-profile" => options.layers.path(next()?.into()),
                 "--object-label-profile" => options.object_profiles.push(next()?.into()),
                 "--layer-category" => options.layers.inline(&next()?)?,
-                "--out-dir" | "--out" => options.out = Some(next()?.into()),
+                "--out-dir" | "--out" if options.out.is_none() => {
+                    options.out = Some(next()?.into())
+                }
                 "--manifest" => options.manifest = Some(next()?.into()),
-                "--json" => options.json = Some(next()?.into()),
-                "--markdown" => options.md = Some(next()?.into()),
+                "--json" if options.json.is_none() => options.json = Some(next()?.into()),
+                "--markdown" if options.md.is_none() => options.md = Some(next()?.into()),
                 "--parallel" => {
                     options.parallel = Some(next()?.parse().map_err(|_| "invalid --parallel")?)
                 }
@@ -274,16 +276,7 @@ fn item(
 }
 
 pub(super) fn write_report(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let mut file = fs::File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Err(e) = file.write_all(bytes).and_then(|_| file.flush()) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(format!("{}: {e}", path.display()));
-    }
-    Ok(())
+    super::outputs::write_reports(&[(path, bytes)])
 }
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
@@ -378,17 +371,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         .map(std::path::absolute)
         .transpose()
         .map_err(|e| e.to_string())?;
-    if json_path.is_some() && json_path == md {
-        return Err("JSON and Markdown report paths coincide".into());
-    }
-    if md.as_ref() == Some(&default_report) {
-        return Err("Markdown would overwrite batch.json".into());
-    }
-    for path in json_path.iter().chain(md.iter()) {
-        if path.exists() {
-            return Err(format!("report already exists: {}", path.display()));
-        }
-    }
+    super::outputs::preflight(
+        std::iter::once(&default_report)
+            .chain(json_path.iter())
+            .chain(md.iter())
+            .map(PathBuf::as_path),
+    )?;
     let results = export::publish_directory(&out, |stage| {
         settings.visual.staged(Some(&out),Some(stage),|crop_root| {
         let next = AtomicUsize::new(0);
@@ -475,9 +463,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     })
     })?;
     let (passed, external) = results;
-    for (path, data) in external {
-        write_report(&path, &data)?;
-    }
+    let reports: Vec<_> = external
+        .iter()
+        .map(|(path, data)| (path.as_path(), data))
+        .collect();
+    super::outputs::write_reports(&reports)?;
     println!(
         "{passed}/{} drawings scanned. {}",
         files.len(),

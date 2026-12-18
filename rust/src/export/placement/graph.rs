@@ -3,6 +3,15 @@ use crate::placement::{WallDecision, WallReason, point_key};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+mod assembly;
+mod measured;
+pub(super) mod perimeter;
+#[cfg(test)]
+pub(super) use measured::measured;
+pub(super) use measured::measured_with_returns;
+#[cfg(test)]
+mod tests;
+
 struct Vertex<'a> {
     id: String,
     position: Point,

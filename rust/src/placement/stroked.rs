@@ -3,7 +3,7 @@
 use super::{WallDecision, WallReason, WallStatus, overlap, roundoff};
 use crate::model::{
     BodyEvidence, LayerKind, Opening, Options, Page, PageScan, Point, Primitive, Wall,
-    WithheldWall, segments,
+    WithheldWall, segment_iter,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -60,15 +60,12 @@ pub(crate) fn recover(
         return Ok(());
     }
     let ids: HashSet<_> = ink.iter().map(|s| s.primitive.id.as_str()).collect();
-    let mut structural = page.clone();
-    structural
-        .primitives
-        .retain(|p| ids.contains(p.id.as_str()));
     let bounded = Options {
         min_wall_length: opts.min_wall_fragment_length,
         ..*opts
     };
-    let candidates = crate::walls::detect(&structural, &bounded)?;
+    let candidates =
+        crate::walls::detect_filtered(page, &bounded, |p| ids.contains(p.id.as_str()))?;
     let mut recovered = vec![];
     for (i, mut w) in candidates.into_iter().enumerate() {
         if w.body == BodyEvidence::ParallelFaces
@@ -81,6 +78,9 @@ pub(crate) fn recover(
             w.id = format!("{RECOVERED}{}:{}", page.number, i + 1);
             recovered.push(w);
         }
+    }
+    if recovered.is_empty() {
+        return Ok(());
     }
     let (anchored, corners) = anchored_pairs(&page.primitives, walls, &recovered, &ink, openings);
     walls.extend(recovered.into_iter().filter(|w| {
@@ -286,7 +286,7 @@ fn connected_ink(
         {
             continue;
         }
-        for (a, b) in segments(&p.shape) {
+        for (a, b) in segment_iter(&p.shape) {
             if near(a) && near(b) {
                 if lines.len() == 12000 {
                     return HashSet::new();
@@ -361,7 +361,7 @@ fn repeated_details(w: &Wall, primitives: &[Primitive]) -> bool {
         ) {
             continue;
         }
-        for (a, b) in segments(&p.shape) {
+        for (a, b) in segment_iter(&p.shape) {
             let a = a - w.start;
             let b = b - w.start;
             let (u, v) = (a.dot(axis), b.dot(axis));
@@ -513,8 +513,8 @@ fn strokes(primitives: &[Primitive]) -> Vec<Stroke<'_>> {
     if widths.is_empty() {
         return vec![];
     }
-    widths.sort_by(f64::total_cmp);
-    let ordinary = widths[widths.len() / 2];
+    let mid = widths.len() / 2;
+    let ordinary = *widths.select_nth_unstable_by(mid, f64::total_cmp).1;
     let mut strokes = Vec::new();
     for p in primitives {
         let Some(width) = p.stroke_width.filter(|&v| v > ordinary * 1.25) else {
@@ -523,7 +523,7 @@ fn strokes(primitives: &[Primitive]) -> Vec<Stroke<'_>> {
         if p.layer_kind() != LayerKind::Unknown {
             continue;
         }
-        for (start, end) in segments(&p.shape) {
+        for (start, end) in segment_iter(&p.shape) {
             if strokes.len() == 4096 {
                 return vec![];
             }
@@ -534,10 +534,6 @@ fn strokes(primitives: &[Primitive]) -> Vec<Stroke<'_>> {
                 width,
             });
         }
-    }
-    // Dense illustrations leave the existing selections intact.
-    if strokes.len() > 4096 {
-        return vec![];
     }
     strokes
 }
@@ -742,7 +738,6 @@ pub(crate) fn connection_corner_joints(
         .walls
         .iter()
         .filter(|w| ready.contains(w.id.as_str()))
-        .cloned()
         .collect();
     // Count source segments once, before using the old detail/frame predicates.
     // This is a bounded QA-evidence replay, not another wall detector.
@@ -766,7 +761,7 @@ pub(crate) fn connection_corner_joints(
     spend(&mut budget, sort_work)?;
     let ink = strokes(&page.primitives);
     let mut frames = Vec::with_capacity(walls.len());
-    for w in &walls {
+    for &w in &walls {
         let frame_cost = ink
             .len()
             .checked_mul(w.source_ids.len().saturating_mul(4).saturating_add(8))
@@ -796,8 +791,8 @@ pub(crate) fn connection_corner_joints(
     for (pos, &(i, a)) in eligible.iter().enumerate() {
         for &(j, b) in &eligible[pos + 1..] {
             spend(&mut budget, 1)?;
-            let wa = &walls[i];
-            let wb = &walls[j];
+            let wa = walls[i];
+            let wb = walls[j];
             let u = (wa.end - wa.start).unit();
             let v = (wb.end - wb.start).unit();
             if u.dot(v).abs() > 1e-5 || (a.ink - b.ink).abs() > a.ink * 1e-5 {
@@ -860,29 +855,38 @@ pub(crate) fn connection_corner_joints(
 }
 
 pub(super) fn select(page: &PageScan, decisions: &mut [WallDecision], allow_bends: bool) {
-    if allow_bends {
-        // Existing capped-wall decisions take precedence over additional bends.
-        select(page, decisions, false);
-    }
     let strokes = strokes(&page.primitives);
+    if strokes.is_empty() {
+        return;
+    }
+    // Preserve precedence, but extract the same immutable pen evidence only once.
+    select_phase(page, decisions, &strokes, false);
+    if allow_bends {
+        select_phase(page, decisions, &strokes, true);
+    }
+}
+
+fn select_phase(
+    page: &PageScan,
+    decisions: &mut [WallDecision],
+    strokes: &[Stroke<'_>],
+    allow_bends: bool,
+) {
     let anchored_sources = if allow_bends {
-        connected_ink(&page.primitives, &page.walls, &strokes)
+        connected_ink(&page.primitives, &page.walls, strokes)
     } else {
         HashSet::new()
     };
-    let frames: Vec<_> = page
-        .walls
-        .iter()
-        .map(|w| {
-            if allow_bends {
-                credible_frame(w, &strokes, &page.primitives)
-            } else {
-                faces(w, &strokes, false)
-            }
-        })
-        .collect();
+    let frames: Vec<_> = if allow_bends {
+        page.walls
+            .iter()
+            .map(|w| credible_frame(w, strokes, &page.primitives))
+            .collect()
+    } else {
+        vec![]
+    };
     let joints = if allow_bends {
-        joints(&page.walls, &strokes, &frames, &page.openings)
+        joints(&page.walls, strokes, &frames, &page.openings)
     } else {
         vec![]
     };
@@ -902,10 +906,6 @@ pub(super) fn select(page: &PageScan, decisions: &mut [WallDecision], allow_bend
             d.status == WallStatus::Review
                 && w.body == BodyEvidence::ParallelFaces
                 && w.curve.is_none()
-                && !page
-                    .openings
-                    .iter()
-                    .any(|o| o.host_wall_ids.contains(&w.id) || overlap::aperture_crosses(w, o))
         })
         .filter_map(|(i, (w, _))| {
             let bent = || {
@@ -942,36 +942,45 @@ pub(super) fn select(page: &PageScan, decisions: &mut [WallDecision], allow_bend
                 ids.dedup();
                 Some(ids)
             };
-            proof(w, &strokes)
+            let capped = proof(w, strokes);
+            let has_caps = capped.is_some();
+            capped
                 .or_else(|| allow_bends.then(bent).flatten())
+                .filter(|_| {
+                    !page
+                        .openings
+                        .iter()
+                        .any(|o| o.host_wall_ids.contains(&w.id) || overlap::aperture_crosses(w, o))
+                })
                 .filter(|_| !repeated_details(w, &page.primitives))
                 .filter(|_| {
                     !allow_bends || !blocked(w, page.withheld_walls.as_deref().unwrap_or_default())
                 })
-                .map(|ids| (i, ids))
+                .map(|ids| (i, ids, has_caps))
         })
         .collect();
     let conflicts: HashSet<_> = proposals
         .iter()
-        .filter(|(i, _)| {
+        .filter(|(i, _, _)| {
             ready
                 .iter()
                 .any(|w| overlap::parallel_bodies_overlap(&page.walls[*i], w))
-                || proposals.iter().any(|(j, _)| {
+                || proposals.iter().any(|(j, _, _)| {
                     i != j && overlap::parallel_bodies_overlap(&page.walls[*i], &page.walls[*j])
                 })
         })
-        .map(|(i, _)| *i)
+        .map(|(i, _, _)| *i)
         .collect();
-    for (i, ids) in proposals {
+    for (i, ids, has_caps) in proposals {
         if conflicts.contains(&i) {
             continue;
         }
         let d = &mut decisions[i];
         d.status = WallStatus::Ready;
-        d.reason = if proof(&page.walls[i], &strokes).is_some()
-            || frames[i]
-                .as_ref()
+        d.reason = if has_caps
+            || frames
+                .get(i)
+                .and_then(Option::as_ref)
                 .is_some_and(|f| f.caps.iter().all(Option::is_some))
         {
             WallReason::ContrastingCappedWallFaces

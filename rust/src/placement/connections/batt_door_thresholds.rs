@@ -13,7 +13,7 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 
 const MAX_WORK: usize = 350_000;
-const EVIDENCE: &str = "authored_recessed_batt_door_threshold_no_material";
+pub(super) const EVIDENCE: &str = "authored_recessed_batt_door_threshold_no_material";
 
 fn segment(p: &Primitive) -> Option<[Point; 2]> {
     let Shape::Line { start, end } = p.shape else {

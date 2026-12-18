@@ -370,7 +370,7 @@ fn wall_owners<'a>(
         .collect()
 }
 
-fn simple_ring(points: &[Point], eps: f64) -> bool {
+pub(crate) fn simple_ring(points: &[Point], eps: f64) -> bool {
     for i in 0..points.len() {
         let (a, b) = (points[i], points[(i + 1) % points.len()]);
         for j in i + 2..points.len() {

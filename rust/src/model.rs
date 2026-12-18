@@ -2,6 +2,36 @@
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, Mul, Sub};
 
+pub const CURRENT_NATIVE_SCAN: &str = "openplantrace.rust.scan.v74";
+
+/// Native scan revisions are consecutive. Accept only exact, published names.
+/// The bounded revision is shared by compact decoding, validation and projections.
+pub fn native_scan_revision(schema: &str) -> Option<u8> {
+    let digits = schema.strip_prefix("openplantrace.rust.scan.v")?;
+    if digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u8>().ok().filter(|v| (1..=74).contains(v))
+}
+
+#[test]
+fn native_scan_revision_checks_the_whole_name() {
+    assert_eq!(native_scan_revision(CURRENT_NATIVE_SCAN), Some(74));
+    for n in 1..=74 {
+        assert_eq!(
+            native_scan_revision(&format!("openplantrace.rust.scan.v{n}")),
+            Some(n)
+        );
+    }
+    for suffix in ["", "0", "05", "75", "+5", "5 ", "6.0", "65537"] {
+        assert_eq!(
+            native_scan_revision(&format!("openplantrace.rust.scan.v{suffix}")),
+            None
+        );
+    }
+    assert_eq!(native_scan_revision("openplantrace.scan.v60"), None);
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
@@ -321,9 +351,17 @@ pub enum OpeningEvidence {
     AuthoredExteriorBattWindow,
     LayerlessOverheadProjection,
     RasterFiniteHingedDoor,
+    RasterWindowFrame,
     LayerlessDashedSwing,
     AuthoredPocketSlidingDoor,
+    SignedGlazedPocketDoor,
     AuthoredShortSwingDoor,
+    CompositeJambSwing,
+    RasterPixelSwing,
+    RasterCasedWindow,
+    CappedLayeredSwing,
+    CappedBypassDoor,
+    PairedWallGap,
 }
 /// The authored radial swing stays in source coordinates even when its aperture is on a wall axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -377,7 +415,8 @@ impl Opening {
         if wall.curve.is_some()
             || matches!(
                 self.evidence,
-                OpeningEvidence::WallGapSwing
+                OpeningEvidence::PairedWallGap
+                    | OpeningEvidence::WallGapSwing
                     | OpeningEvidence::ExteriorFrameGap
                     | OpeningEvidence::AuthoredInteriorGap
                     | OpeningEvidence::CompositeWindowFrame
@@ -388,9 +427,16 @@ impl Opening {
                     | OpeningEvidence::AuthoredExteriorBattWindow
                     | OpeningEvidence::LayerlessOverheadProjection
                     | OpeningEvidence::RasterFiniteHingedDoor
+                    | OpeningEvidence::RasterWindowFrame
                     | OpeningEvidence::LayerlessDashedSwing
                     | OpeningEvidence::AuthoredPocketSlidingDoor
+                    | OpeningEvidence::SignedGlazedPocketDoor
                     | OpeningEvidence::AuthoredShortSwingDoor
+                    | OpeningEvidence::CompositeJambSwing
+                    | OpeningEvidence::RasterPixelSwing
+                    | OpeningEvidence::RasterCasedWindow
+                    | OpeningEvidence::CappedLayeredSwing
+                    | OpeningEvidence::CappedBypassDoor
             )
             || !self.host_wall_ids.contains(&wall.id)
         {
@@ -406,7 +452,7 @@ impl Opening {
         ((a - b).abs() > 1e-9).then_some((a.min(b), a.max(b)))
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Node {
     pub id: String,
@@ -414,7 +460,7 @@ pub struct Node {
     pub wall_ids: Vec<String>,
     pub requires_review: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Edge {
     pub start_node: usize,
@@ -422,7 +468,7 @@ pub struct Edge {
     pub wall_ids: Vec<String>,
     pub opening_ids: Vec<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Room {
     pub id: String,
@@ -519,7 +565,7 @@ pub struct ObjectGroup {
     pub member_ids: Vec<String>,
     pub requires_review: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub opening_id: String,
@@ -601,6 +647,12 @@ pub struct PageScan {
     pub openings: Vec<Opening>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub window_panes: Vec<WindowPane>,
+    /// Original window-shaped leaves prior to signed sliding-pocket recovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pocket_glazing_observations: Vec<Opening>,
+    /// Placement corrections preserve the raw leaves and pane observations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_axis: Vec<crate::placement::frame_axis::Correction>,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub rooms: Vec<Room>,
@@ -671,17 +723,40 @@ impl Default for Options {
 }
 
 pub fn segments(shape: &Shape) -> Vec<(Point, Point)> {
-    match shape {
-        Shape::Line { start, end } => vec![(*start, *end)],
+    segment_iter(shape).collect()
+}
+
+/// Walk the source in drawing order without allocating a vector per primitive.
+pub(crate) fn segment_iter(shape: &Shape) -> impl Iterator<Item = (Point, Point)> + '_ {
+    let (points, tail) = match shape {
+        Shape::Line { start, end } => (&[][..], Some((*start, *end))),
         Shape::Polyline { points, closed, .. } => {
-            let mut v: Vec<_> = points.windows(2).map(|x| (x[0], x[1])).collect();
-            if *closed && points.len() > 2 && points[0] != points[points.len() - 1] {
-                v.push((points[points.len() - 1], points[0]));
-            }
-            v
+            let last = (*closed && points.len() > 2 && points[0] != points[points.len() - 1])
+                .then(|| (points[points.len() - 1], points[0]));
+            (points.as_slice(), last)
         }
-        _ => vec![],
-    }
+        _ => (&[][..], None),
+    };
+    points.windows(2).map(|pair| (pair[0], pair[1])).chain(tail)
+}
+
+#[test]
+fn segment_walk_closes_only_unclosed_rings_once() {
+    let [a, b, c] = [Point::new(1., 2.), Point::new(3., 2.), Point::new(4., 5.)];
+    assert_eq!(segments(&Shape::Line { start: a, end: b }), [(a, b)]);
+    let path = |points, closed| {
+        segments(&Shape::Polyline {
+            points,
+            closed,
+            filled: false,
+        })
+    };
+    assert!(path(vec![], true).is_empty());
+    assert!(path(vec![a], true).is_empty());
+    assert_eq!(path(vec![a, b], true), [(a, b)]);
+    assert_eq!(path(vec![a, b, c], false), [(a, b), (b, c)]);
+    assert_eq!(path(vec![a, b, c], true), [(a, b), (b, c), (c, a)]);
+    assert_eq!(path(vec![a, b, c, a], true), [(a, b), (b, c), (c, a)]);
 }
 pub fn on_segment(p: Point, a: Point, b: Point) -> (Point, f64) {
     let v = b - a;

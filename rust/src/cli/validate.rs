@@ -141,7 +141,27 @@ fn check(
     kind: &str,
     deep: bool,
     source_scan: Option<&Path>,
+    batch_root: Option<&Path>,
 ) -> Result<String, String> {
+    if batch_root.is_some() {
+        if !deep
+            || source_scan.is_some()
+            || !matches!(
+                kind,
+                "auto" | "batch-result" | "batch-summary" | "batch-run"
+            )
+        {
+            return Err("--batch-root requires deep batch validation".into());
+        }
+        let v: Value = read_json(path)?;
+        if v["schemaVersion"] != "openplantrace.rust.batch.v1" {
+            return Err("--batch-root requires a native batch report".into());
+        }
+        // Only follow a bundle location supplied explicitly by the caller.
+        // An external report can declare any outputDirectory in its JSON.
+        batch::verify(&v, batch_root)?;
+        return Ok("openplantrace.rust.batch.v1".into());
+    }
     // The common native path stays streaming and retains all domain validation.
     if source_scan.is_none() && matches!(kind, "auto" | "scan" | "native-scan") {
         if let Ok(scan) = read_json::<Scan>(path) {
@@ -227,7 +247,7 @@ fn check(
         let expanded = openplantrace_rs::compact::decode(&v)?;
         if schema == openplantrace_rs::compact::REFERENCE {
             reference(&v, "scan-compact", false, &mut validators)?;
-            reference(&expanded, "scan", false, &mut validators)?;
+            reference(&expanded, "scan", deep, &mut validators)?;
         } else {
             let scan: Scan = serde_json::from_value(expanded).map_err(|e| e.to_string())?;
             export::validate(&scan)?;
@@ -244,10 +264,11 @@ fn check(
         | "openplantrace.rust.placement.v3" => Some("placement"),
         "openplantrace.rust.local-features.v1" => Some("local-features"),
         "openplantrace.rust.connections.v1" => Some("connections"),
+        "openplantrace.rust.material-view.v1" => Some("material-view"),
         _ => None,
     };
     if let Some(which) = projection {
-        if kind != "auto" && kind != which {
+        if kind != "auto" && kind != which && !(which == "material-view" && kind == "material") {
             return Err(format!("kind {kind} does not match {schema}"));
         }
         let parent = path.parent().unwrap_or(Path::new("."));
@@ -265,6 +286,8 @@ fn check(
             "structure" => export::structure(&scan),
             "placement" => export::placement(&scan),
             "connections" => export::connections(&scan),
+            "material-view" => serde_json::to_value(export::material_view::project(&scan)?)
+                .map_err(|error| error.to_string())?,
             _ => export::spatial(&scan, None)?,
         };
         // The first two releases omitted the optional page extents from their structure export.
@@ -301,10 +324,16 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         (None, "auto", None, false, false);
     let mut args = args.iter();
     let mut source_scan = None;
+    let mut batch_root = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--kind" => kind = args.next().ok_or("missing artifact kind")?,
             "--deep" => deep = true,
+            "--batch-root" if batch_root.is_none() => {
+                batch_root = Some(Path::new(
+                    args.next().ok_or("missing batch root directory")?,
+                ))
+            }
             "--source-scan" => {
                 source_scan = Some(Path::new(args.next().ok_or("missing source scan path")?))
             }
@@ -312,7 +341,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             "--json" => output = Some(Path::new(args.next().ok_or("missing report path")?)),
             "-h" | "--help" => {
                 println!(
-                    "validate ARTIFACT [--kind KIND] [--source-scan SCAN.json] [--deep] [--json REPORT] [--compact-json]"
+                    "validate ARTIFACT [--kind KIND] [--source-scan SCAN.json] [--deep [--batch-root DIRECTORY]] [--json REPORT] [--compact-json]"
                 );
                 return Ok(());
             }
@@ -321,7 +350,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         }
     }
     let input = input.ok_or("supply an artifact to validate")?;
-    let result = check(input, kind, deep, source_scan);
+    let result = check(input, kind, deep, source_scan, batch_root);
     if let Some(output) = output {
         let report = json!({"schemaVersion":"openplantrace.rust.validation.v1","path":input,"valid":result.is_ok(),"artifactVersion":result.as_ref().ok(),"error":result.as_ref().err()});
         let bytes = if compact {

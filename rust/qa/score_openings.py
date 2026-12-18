@@ -172,6 +172,13 @@ def _geometry(row):
     return spans
 
 
+def _hosts(row):
+    ids = set(row.get("hostWallIds") or ()) | set(row.get("placementHostWallIds") or ())
+    if row.get("hostWallId"):
+        ids.add(row["hostWallId"])
+    return {v for v in ids if isinstance(v, str) and v}
+
+
 def _optimal_assignment(weights, n_predictions):
     """Maximum-weight rectangular assignment, with one spare column per mark."""
     count = len(weights)
@@ -315,7 +322,7 @@ def score_openings(marks, openings, solids=None, *, coverage=None):
     assignment = _optimal_assignment(weights, len(predictions))
     assigned_predictions = set(assignment.values())
     duplicates = {i: [] for i in assignment}
-    outside, unresolved = [], []
+    outside, unresolved, conflicts = [], [], {}
     for j, prediction in enumerate(predictions):
         if j in assigned_predictions:
             continue
@@ -327,6 +334,23 @@ def score_openings(marks, openings, solids=None, *, coverage=None):
             duplicates[nearby[0]].append(prediction["id"])
         else:
             unresolved.append(prediction["id"])
+            # A mark can receive its correct door plus a competing window
+            # observation on the same wall. Keep the ambiguity inventory
+            # intact and flag strong conflicts separately. Never count the
+            # spare observation as a second successful detection.
+            competing = []
+            for i in nearby:
+                if i not in assignment:
+                    continue
+                winner = assignment[i]
+                if (marks[i].kind == predictions[winner]["kind"].casefold()
+                        and marks[i].kind != prediction["kind"].casefold()
+                        and matches[i][j].aligned and matches[i][winner].aligned
+                        and min(matches[i][j].coverage, matches[i][winner].coverage) >= .75
+                        and _hosts(predictions[winner]) & _hosts(prediction)):
+                    competing.append(i)
+            if len(competing) == 1:
+                conflicts.setdefault(marks[competing[0]].id, []).append(prediction["id"])
     items = [
         _item(mark, predictions[j] if j is not None else None, matches[i].get(j),
               duplicates.get(i, []), solids, coverage)
@@ -341,4 +365,5 @@ def score_openings(marks, openings, solids=None, *, coverage=None):
         "duplicates": {row["id"]: row["duplicatePredictionIds"] for row in items if row["duplicatePredictionIds"]},
         "outsideReviewedMarkPredictionIds": outside,
         "ambiguousPredictionIds": unresolved,
+        "conflictingKindsByMark": conflicts,
     }

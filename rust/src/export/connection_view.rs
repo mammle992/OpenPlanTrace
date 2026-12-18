@@ -32,6 +32,9 @@ pub(super) fn svg(page: &PageScan) -> String {
             super::esc(&boundary.exterior_status)
         );
     }
+    // A measured seam can be narrower than one node marker. Accumulate
+    // rings while looking up the source endpoints, and paint them last.
+    let mut rings = String::new();
     for edge in &pass.edges {
         let (Some(a), Some(b)) = (
             nodes.get(edge.start_node_id.as_str()),
@@ -43,6 +46,26 @@ pub(super) fn svg(page: &PageScan) -> String {
             ConnectionKind::Wall => ("#257c40", false),
             ConnectionKind::DoorThreshold => ("#245fb8", true),
             ConnectionKind::WindowThreshold => ("#008eab", true),
+            ConnectionKind::PanelJoint => {
+                // The butt end meets a split in the through-panel. With
+                // two ordinary tips, mark the midpoint of the free space.
+                let center = if a.degree == 3 {
+                    a.position
+                } else if b.degree == 3 {
+                    b.position
+                } else {
+                    (a.position + b.position) * 0.5
+                };
+                let _ = write!(
+                    rings,
+                    r#"<circle data-panel-joint="{}" cx="{}" cy="{}" r="{}"><title>Panel joint without added material</title></circle>"#,
+                    super::esc(&edge.id),
+                    center.x,
+                    center.y,
+                    page.width.max(page.height) * 0.005
+                );
+                ("#9333a5", true)
+            }
             ConnectionKind::SectionMarkContact => ("#0f766e", true),
             ConnectionKind::RasterShoulderContact
             | ConnectionKind::RasterCourseContact
@@ -51,6 +74,7 @@ pub(super) fn svg(page: &PageScan) -> String {
             | ConnectionKind::RasterTransverseSeat
             | ConnectionKind::RasterInterruptedCornerSeat
             | ConnectionKind::BearingStockContact
+            | ConnectionKind::WindowCornerContact
             | ConnectionKind::MaskedStockContact => ("#0f766e", true),
             _ => ("#008575", false),
         };
@@ -113,6 +137,13 @@ pub(super) fn svg(page: &PageScan) -> String {
             node_radius * 2.2,
             line,
             reason
+        );
+    }
+    if !rings.is_empty() {
+        let _ = write!(
+            overlay,
+            r##"<g id="panel-joints" fill="none" stroke="#a31676" stroke-width="{}"><desc>Purple rings mark panel assembly connections. The physical gaps remain open.</desc>{rings}</g>"##,
+            line * 1.5
         );
     }
     overlay.push_str("</g>");

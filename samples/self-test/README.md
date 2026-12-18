@@ -1,8 +1,8 @@
 # Synthetic PDF self-tests
 
-These five compact PDFs exercise a narrow part of the experimental Rust alpha: finite insulated wall placement and finish visibility through later PDF paint. They are authored test diagrams, not real building plans or training data from clients.
+These five compact PDFs exercise a narrow part of the Rust scanner. They cover finite insulated wall placement and finish visibility through later PDF paint. They are authored test diagrams, not real building plans or training data from clients.
 
-Each file is one 240 by 200 unit page. An insulation assembly with two rows has thin closed finishes and a separate hinged door symbol for plan context. The alpha must distinguish observed wall geometry from material that is safe to place.
+Each file is one 240 by 200 unit page. An insulation assembly with two rows has thin closed finishes and a separate hinged door symbol for plan context. The scanner must distinguish observed wall geometry from material that is safe to place.
 
 | PDF | Expected result in the verified reference and public alpha |
 | --- | --- |
@@ -12,15 +12,16 @@ Each file is one 240 by 200 unit page. An insulation assembly with two rows has 
 | `04-erased-remote-closure.pdf` | Full assembly stays under review because a required remote contour closure was erased. Later local faces cannot repair it. |
 | `05-compound-paint-erases-closure.pdf` | Full assembly stays under review. A second internal subpath boundary does not make an opaque painted union transparent. |
 
-In the original alpha 20 evaluation, the first two PDFs export one ready barrier of thickness 20 over native drawing bounds `[22,100,178,120]`; the last three export no ready barriers. The separate door symbol is detected in all five. Independently valid core material may remain eligible in later versions even when a full assembly is withheld.
+With Rust 0.74.0-dev.9 the first two files each yield one ready barrier of thickness 20. The three erased examples yield no ready barriers. All five retain a separate door symbol. These results exercise the visibility of material at the time of export.
 
-Run a sample from the Windows runtime package root:
+From the repository root, run
 
-```powershell
-.\openplantrace-rs.exe scan .\samples\self-test\01-insulated-wall.pdf --out .\scan-sample-01
+```sh
+cargo run --release --locked --manifest-path rust/Cargo.toml -- scan samples/self-test/01-insulated-wall.pdf --out scan-sample-01
+cargo run --release --locked --manifest-path rust/Cargo.toml -- validate scan-sample-01/placement.json --deep
 ```
 
-Inspect `scan.json`, `placement.json` and the SVG overlays in the output directory. A ready finite wall is not a claim that the entire page is ready for unattended placement or that a house boundary is complete.
+Inspect the native scan, placement and SVGs in the new directory. Use a fresh output path for each file.
 
 The samples paint vector geometry. They do not benchmark raster or mixed PDFs, window detection, furniture recognition, real-project accuracy, or a doorway cut through the selected assembly. The nearby door is context only. Scan outputs still require review.
 
@@ -37,5 +38,3 @@ From the `samples/self-test` directory, an optional byte-for-byte regeneration c
 ```powershell
 python .\regenerate.py --check
 ```
-
-These fixtures were authored for alpha 20. Alpha 48 uses the same fixture bytes. For the current executable checksum and verification results, see the [alpha 50 release](https://github.com/mammle992/OpenPlanTrace/releases/tag/v0.12.62-alpha.50).

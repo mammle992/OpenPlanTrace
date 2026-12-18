@@ -12,12 +12,17 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, content::Content};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+mod inline;
+mod layered;
 
 const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PAGES: usize = 2048;
 const MAX_DIMENSION: u32 = 8192;
 const MAX_OUTPUT_PIXELS: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
+// A baseline gray JPEG has one decoder plane. Reserve six bytes per
+// sample (gray, one working plane, RGBA) against the same page budget.
+const MAX_GRAY_JPEG_PIXELS: u64 = MAX_PAGE_IMAGE_BYTES / 6;
 // Same allocation ceiling as 64 megapixels of RGBA. Validated gray alpha
 // resources decode to one byte per pixel in Hayro, not four color channels.
 const MAX_PAGE_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
@@ -33,7 +38,12 @@ pub struct RasterImage {
     pub rgba: Vec<u8>,
 }
 
-pub(super) type PageBudgets = Vec<Option<Result<(), String>>>;
+pub(super) enum PageFallback {
+    Layered(Box<layered::Layers>),
+    Inline(Box<Pdf>),
+}
+pub(super) type PageBudgets = Vec<Option<Result<Option<PageFallback>, String>>>;
+const INLINE_METADATA_ERROR: &str = "PDF raster inline image metadata cannot be bounded safely";
 
 /// Parsed PDF state shared by a sequence of page renders. This avoids loading
 /// the entire PDF with both parsers again for every page in a drawing set.
@@ -81,12 +91,13 @@ impl Renderer {
                 "PDF raster page count must be between 1 and {MAX_PAGES}"
             ));
         }
+        let mut retained = 32 * 1024 * 1024;
         Ok(pages
             .iter()
             .map(|(&number, &id)| {
                 selected
                     .is_none_or(|page| page == number)
-                    .then(|| preflight_images(doc, id))
+                    .then(|| preflight_images(doc, id, &mut retained))
             })
             .collect())
     }
@@ -102,20 +113,69 @@ impl Renderer {
         Ok(Self { pdf, page_budgets })
     }
 
-    fn check_page_budget(&self, index: usize) -> Result<(), String> {
-        self.page_budgets
+    fn checked_page(
+        &self,
+        index: usize,
+    ) -> Result<
+        (
+            &hayro::hayro_syntax::page::Page<'_>,
+            Option<&layered::Layers>,
+        ),
+        String,
+    > {
+        let fallback = self
+            .page_budgets
             .get(index)
             .ok_or_else(|| format!("PDF raster page {} does not exist", index + 1))?
             .as_ref()
             .ok_or_else(|| format!("PDF raster page {} was not selected", index + 1))?
             .as_ref()
-            .map(|_| ())
-            .map_err(Clone::clone)
+            .map_err(Clone::clone)?;
+        let original = &self.pdf.pages()[index];
+        match fallback {
+            None => Ok((original, None)),
+            Some(PageFallback::Layered(layers)) => Ok((original, Some(layers))),
+            Some(PageFallback::Inline(pdf)) => {
+                let page = &pdf.pages()[0];
+                if page.initial_transform(true) != original.initial_transform(true)
+                    || page.render_dimensions() != original.render_dimensions()
+                {
+                    return Err("PDF inline mask page geometry mismatch".into());
+                }
+                Ok((page, None))
+            }
+        }
     }
 
     /// Release decoded scans after each page, while reusing both PDF parsers.
     pub fn render(&self, page_index: usize, max_dimension: u32) -> Result<RasterImage, String> {
         self.session().render(page_index, max_dimension)
+    }
+
+    /// A PDF display rotation must not move the sampling grid relative to
+    /// a scanned image. Keep region previews in the displayed frame.
+    pub(super) fn for_extraction(
+        &self,
+        index: usize,
+        max_dimension: u32,
+        source_frame: bool,
+    ) -> Result<(RasterImage, u8), String> {
+        use hayro::hayro_syntax::page::Rotation;
+        let (p, layers) = self.checked_page(index)?;
+        let turns = if source_frame && layers.is_none() {
+            match p.rotation() {
+                Rotation::None => 0,
+                Rotation::Horizontal => 1,
+                Rotation::Flipped => 2,
+                Rotation::FlippedHorizontal => 3,
+            }
+        } else {
+            0
+        };
+        Ok((
+            self.session().full_page(index, max_dimension, turns != 0)?,
+            turns,
+        ))
     }
 
     /// Render an original source region without allocating a high-resolution full page.
@@ -171,8 +231,7 @@ impl RenderSession<'_> {
         {
             return Err("invalid PDF source-region dimensions or bounds".into());
         }
-        self.renderer.check_page_budget(page_index)?;
-        let page = &self.renderer.pdf.pages()[page_index];
+        let (page, layers) = self.renderer.checked_page(page_index)?;
         let (pw, ph) = page.render_dimensions();
         let x = region[0] * f64::from(pw);
         let y = region[1] * f64::from(ph);
@@ -191,6 +250,9 @@ impl RenderSession<'_> {
         let height = (h as f32 * scale) as usize;
         if width == 0 || height == 0 || width.saturating_mul(height) > 2048 * 2048 {
             return Err("PDF source region exceeds output pixel limit or is too narrow".into());
+        }
+        if let Some(layers) = layers {
+            return layers.render([pw, ph], region, scale, width, height);
         }
         let failures = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&failures);
@@ -259,17 +321,26 @@ impl RenderSession<'_> {
     }
 
     pub fn render(&self, page_index: usize, max_dimension: u32) -> Result<RasterImage, String> {
+        self.full_page(page_index, max_dimension, false)
+    }
+
+    fn full_page(
+        &self,
+        page_index: usize,
+        max_dimension: u32,
+        source_frame: bool,
+    ) -> Result<RasterImage, String> {
         if !(1..=MAX_DIMENSION).contains(&max_dimension) {
             return Err(format!(
                 "PDF raster dimension must be between 1 and {MAX_DIMENSION}"
             ));
         }
-        self.renderer.check_page_budget(page_index)?;
-        let pages = self.renderer.pdf.pages();
-        let page = pages
-            .get(page_index)
-            .ok_or_else(|| format!("PDF raster page {} does not exist", page_index + 1))?;
-        let (page_width, page_height) = page.render_dimensions();
+        let (page, layers) = self.renderer.checked_page(page_index)?;
+        let (page_width, page_height) = if source_frame {
+            page.base_dimensions()
+        } else {
+            page.render_dimensions()
+        };
         if !page_width.is_finite()
             || !page_height.is_finite()
             || page_width <= 0.0
@@ -285,6 +356,15 @@ impl RenderSession<'_> {
             .checked_mul(height)
             .filter(|n| *n > 0 && *n <= MAX_OUTPUT_PIXELS)
             .ok_or("PDF raster page exceeds the 32 megapixel output limit or is too narrow")?;
+        if let Some(layers) = layers {
+            return layers.render(
+                [page_width, page_height],
+                [0., 0., 1., 1.],
+                scale,
+                width,
+                height,
+            );
+        }
         let failures = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&failures);
         let interpreter = InterpreterSettings {
@@ -301,6 +381,36 @@ impl RenderSession<'_> {
             ..InterpreterSettings::default()
         };
         let pixmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if source_frame {
+                use hayro::kurbo::Affine;
+                use hayro::vello_cpu::{
+                    Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit,
+                };
+                let crop = page.intersected_crop_box();
+                let mut ctx = RenderContext::new(width as u16, height as u16);
+                let transform = Affine::scale(f64::from(scale))
+                    * Affine::new([1., 0., 0., -1., 0., f64::from(page_height)])
+                    * Affine::translate((-crop.x0, -crop.y0));
+                hayro::render_into(
+                    page,
+                    &self.cache,
+                    &interpreter,
+                    &RenderSettings::default(),
+                    &mut ctx,
+                    transform,
+                );
+                ctx.flush();
+                let mut out = Pixmap::new(ctx.width(), ctx.height());
+                ctx.render_with(
+                    &mut out,
+                    &mut Resources::default(),
+                    RasterizerSettings {
+                        target_init: TargetInit::Clear(WHITE),
+                        ..Default::default()
+                    },
+                );
+                return out;
+            }
             hayro::render(
                 page,
                 &self.cache,
@@ -342,7 +452,11 @@ impl RenderSession<'_> {
 
 /// Count only painted image invocations, not unused shared resource dictionaries.
 /// Forms are interpreted under their own resource scope or their invoking scope.
-fn preflight_images(doc: &Document, id: ObjectId) -> Result<(), String> {
+fn preflight_images(
+    doc: &Document,
+    id: ObjectId,
+    retained: &mut usize,
+) -> Result<Option<PageFallback>, String> {
     let resources = page_resources(doc, id)?;
     let content = doc
         .get_page_content_with_limit(id, MAX_CONTENT_BYTES)
@@ -360,9 +474,21 @@ fn preflight_images(doc: &Document, id: ObjectId) -> Result<(), String> {
             .simple_resource_bound(doc, resources)
             .is_ok()
     {
-        return Ok(());
+        return Ok(None);
     }
-    ImageBudget::default().content(doc, &content, resources, 0)
+    let mut budget = ImageBudget::default();
+    match budget.content(doc, &content, resources, 0) {
+        Ok(()) => Ok(None),
+        Err(e) if e == INLINE_METADATA_ERROR => inline::capture(doc, id, &content, retained)
+            .map(|pdf| Some(PageFallback::Inline(pdf)))
+            .ok_or(e),
+        Err(e) if budget.source_bytes > MAX_PAGE_IMAGE_BYTES => {
+            layered::capture(doc, id, &content, retained)
+                .map(|layers| Some(PageFallback::Layered(layers)))
+                .ok_or(e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn resolved_dictionary<'a>(
@@ -378,7 +504,17 @@ fn resolved_dictionary<'a>(
 
 /// Resources are an inheritable page attribute; the nearest dictionary replaces
 /// the ancestor's complete dictionary rather than merging unused ancestors.
-fn page_resources(doc: &Document, mut id: ObjectId) -> Result<Option<&Dictionary>, String> {
+fn page_resources(doc: &Document, id: ObjectId) -> Result<Option<&Dictionary>, String> {
+    page_attribute(doc, id, b"Resources")?
+        .map(|object| resolved_dictionary(doc, object))
+        .transpose()
+}
+
+fn page_attribute<'a>(
+    doc: &'a Document,
+    mut id: ObjectId,
+    key: &[u8],
+) -> Result<Option<&'a Object>, String> {
     let mut visited = BTreeSet::new();
     for _ in 0..48 {
         if !visited.insert(id) {
@@ -387,13 +523,13 @@ fn page_resources(doc: &Document, mut id: ObjectId) -> Result<Option<&Dictionary
         let page = doc
             .get_dictionary(id)
             .map_err(|e| format!("PDF raster page resources unavailable: {e}"))?;
-        if let Ok(object) = page.get(b"Resources") {
+        if let Ok(object) = page.get(key) {
             let object = doc
                 .dereference(object)
                 .map_err(|e| format!("PDF raster page resource lookup failed: {e}"))?
                 .1;
             if !matches!(object, Object::Null) {
-                return resolved_dictionary(doc, object).map(Some);
+                return Ok(Some(object));
             }
         }
         let Ok(parent) = page.get(b"Parent").and_then(Object::as_reference) else {
@@ -415,6 +551,57 @@ struct ImageBudget {
     operations: usize,
     content_bytes: usize,
     source_bytes: u64,
+}
+
+// A PDF dictionary alone cannot establish the original JPEG dimensions,
+// component count, sampling factors or coding process. Admit only a
+// matching single-component baseline SOF followed by one sequential scan.
+fn baseline_gray(stream: &Stream, w: i64, h: i64) -> bool {
+    let d = &stream.dict;
+    if d.get(b"Filter").and_then(Object::as_name).ok() != Some(b"DCTDecode")
+        || d.get(b"ColorSpace").and_then(Object::as_name).ok() != Some(b"DeviceGray")
+        || d.get(b"BitsPerComponent").and_then(Object::as_i64).ok() != Some(8)
+        || [b"DecodeParms".as_slice(), b"SMask", b"Mask", b"ImageMask"]
+            .iter()
+            .any(|k| d.has(k))
+        || w > 16384
+        || h > 16384
+    {
+        return false;
+    }
+    let mut bytes = stream.content.as_slice();
+    if !bytes.starts_with(&[255, 216]) || !bytes.ends_with(&[255, 217]) {
+        return false;
+    }
+    bytes = &bytes[2..];
+    let mut component = None;
+    for _ in 0..128 {
+        let [255, kind, a, b, ..] = bytes else {
+            return false;
+        };
+        let end = 2 + usize::from(u16::from_be_bytes([*a, *b]));
+        let Some(data) = bytes.get(4..end) else {
+            return false;
+        };
+        match *kind {
+            0xc0 if component.is_none() => {
+                let [8, ha, hb, wa, wb, 1, id, 0x11, _] = data else {
+                    return false;
+                };
+                if i64::from(u16::from_be_bytes([*wa, *wb])) != w
+                    || i64::from(u16::from_be_bytes([*ha, *hb])) != h
+                {
+                    return false;
+                }
+                component = Some(*id);
+            }
+            0xda => return matches!(data,[1,id,_,0,63,0] if Some(*id)==component),
+            0xc4 | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => (),
+            _ => return false,
+        }
+        bytes = &bytes[end..];
+    }
+    false
 }
 
 impl ImageBudget {
@@ -489,7 +676,7 @@ impl ImageBudget {
                 // encodings it cannot expose (including filtered inline data).
                 // Never hand unknown dimensions to the renderer unbudgeted.
                 ("BI", _) => {
-                    return Err("PDF raster inline image metadata cannot be bounded safely".into());
+                    return Err(INLINE_METADATA_ERROR.into());
                 }
                 _ => {}
             }
@@ -602,15 +789,29 @@ impl ImageBudget {
                         dictionary.get(long)
                     }
                 })
-                .and_then(Object::as_i64)
+                .and_then(|o| doc.dereference(o))
+                .and_then(|(_, o)| o.as_i64())
                 .unwrap_or(0)
         };
-        let pixels = u64::try_from(number(b"Width", b"W"))
+        let w = number(b"Width", b"W");
+        let h = number(b"Height", b"H");
+        let pixels = u64::try_from(w)
             .ok()
-            .zip(u64::try_from(number(b"Height", b"H")).ok())
+            .zip(u64::try_from(h).ok())
             .and_then(|(w, h)| w.checked_mul(h))
-            .filter(|n| *n > 0 && *n <= MAX_IMAGE_PIXELS)
+            .filter(|n| *n > 0 && *n <= MAX_GRAY_JPEG_PIXELS)
             .ok_or("PDF raster source image exceeds the 32 megapixel image limit or is invalid")?;
+        let channels = if pixels > MAX_IMAGE_PIXELS {
+            if inline || mask_role || !baseline_gray(stream, w, h) {
+                return Err(
+                    "PDF raster source image exceeds the 32 megapixel image limit or is invalid"
+                        .into(),
+                );
+            }
+            6
+        } else {
+            channels
+        };
         let bytes = pixels
             .checked_mul(u64::from(channels - previous))
             .ok_or("PDF raster image byte budget overflow")?;
@@ -650,7 +851,7 @@ mod tests {
     use super::*;
     use lopdf::{Stream, dictionary};
 
-    fn fixture(content: &[u8], rotation: i64, crop: Option<Vec<Object>>) -> Vec<u8> {
+    pub(super) fn fixture(content: &[u8], rotation: i64, crop: Option<Vec<Object>>) -> Vec<u8> {
         let mut doc = Document::with_version("1.7");
         let pages = doc.new_object_id();
         let image = doc.add_object(Stream::new(
@@ -686,6 +887,38 @@ mod tests {
 
     fn pixel(image: &RasterImage, x: usize, y: usize) -> &[u8] {
         &image.rgba[(y * image.width + x) * 4..][..4]
+    }
+
+    #[test]
+    fn extraction_keeps_source_samples_at_fractional_scale_for_all_pdf_turns() {
+        let mut saved = None;
+        for turns in 0..4 {
+            let bytes = fixture(
+                b"q 19 0 0 36 11 5 cm /Im Do Q 50 22 2.3 32 re f",
+                turns * 90,
+                Some(vec![3.into(), 4.into(), 93.into(), 76.into()]),
+            );
+            let renderer = Renderer::new(&bytes).unwrap();
+            let (img, t) = renderer.for_extraction(0, 317, true).unwrap();
+            assert_eq!(i64::from(t), turns);
+            assert_eq!((img.width, img.height), (317, 253));
+            assert!(img.rgba.iter().any(|&x| x == 0));
+            if let Some(expected) = &saved {
+                assert_eq!(expected, &img.rgba);
+            } else {
+                saved = Some(img.rgba);
+            }
+            let (display, t) = renderer.for_extraction(0, 317, false).unwrap();
+            assert_eq!(t, 0);
+            assert_eq!(
+                (display.width, display.height),
+                if turns % 2 == 1 {
+                    (253, 317)
+                } else {
+                    (317, 253)
+                }
+            );
+        }
     }
 
     #[test]
@@ -799,6 +1032,40 @@ mod tests {
         assert!(render(&bytes, 0, 0).is_err());
         assert!(render(&bytes, 0, MAX_DIMENSION + 1).is_err());
         assert!(render(b"not a PDF", 0, 100).is_err());
+    }
+
+    #[test]
+    fn indirect_image_dimensions_are_resolved_before_enforcing_the_pixel_budget() {
+        let bytes = fixture(b"q 100 0 0 80 0 0 cm /Im Do Q", 0, None);
+        let direct = render(&bytes, 0, 100).unwrap();
+        for (w, h) in [
+            (1_i64, 1_i64),
+            (MAX_IMAGE_PIXELS as i64 + 1, 1),
+            (1, -1),
+            (1, 0),
+        ] {
+            let mut doc = Document::load_mem(&bytes).unwrap();
+            let width = doc.add_object(w);
+            let height = doc.add_object(h);
+            let image = doc
+                .objects
+                .values_mut()
+                .find_map(|o| {
+                    let stream = o.as_stream_mut().ok()?;
+                    stream.dict.has(b"ColorSpace").then_some(stream)
+                })
+                .unwrap();
+            image.dict.set("Width", width);
+            image.dict.set("Height", height);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            let result = render(&bytes, 0, 100);
+            if (w, h) == (1, 1) {
+                assert_eq!(result.unwrap().rgba, direct.rgba);
+            } else {
+                assert!(result.unwrap_err().contains("32 megapixel image limit"));
+            }
+        }
     }
 
     #[test]
@@ -974,6 +1241,50 @@ mod tests {
                 .unwrap_err()
                 .contains("Cyclic PDF raster Form")
         );
+    }
+
+    #[test]
+    fn large_baseline_grayscale_must_match_dimensions_and_fit_the_page() {
+        // 6144 x 6144. Only a metadata test. The decoder is never invoked.
+        let doc = Document::with_version("1.7");
+        let base = Stream::new(
+            dictionary! {"Subtype"=>"Image","Width"=>6144,"Height"=>6144,
+            "BitsPerComponent"=>8,"ColorSpace"=>"DeviceGray","Filter"=>"DCTDecode"},
+            vec![
+                255, 216, 255, 192, 0, 11, 8, 24, 0, 24, 0, 1, 1, 17, 0, 255, 218, 0, 8, 1, 1, 0,
+                0, 63, 0, 255, 217,
+            ],
+        );
+        let mut budget = ImageBudget::default();
+        for _ in 0..2 {
+            budget
+                .image(&doc, Some((1, 0)), &base, 0, false, false)
+                .unwrap();
+            assert_eq!(budget.source_bytes, 6144 * 6144 * 6);
+        }
+        assert!(
+            budget
+                .image(&doc, Some((2, 0)), &base, 0, false, false)
+                .is_err()
+        );
+        for mode in 0..7 {
+            let mut bad = base.clone();
+            match mode {
+                0 => bad.dict.set("Width", 6145),
+                1 => bad.dict.set("ColorSpace", "DeviceRGB"),
+                2 => bad.content[3] = 194,
+                3 => bad.content[11] = 3,
+                4 => bad.content[13] = 34,
+                5 => bad.content.truncate(15),
+                _ => bad.dict.set("SMask", (3, 0)),
+            }
+            assert!(
+                ImageBudget::default()
+                    .image(&doc, Some((1, 0)), &bad, 0, false, false)
+                    .is_err(),
+                "mode {mode}"
+            );
+        }
     }
 
     #[test]

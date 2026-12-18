@@ -1,10 +1,7 @@
 use super::{Args, COMPARE, GROUPS, Inventory, MANIFEST, RESULT, read};
 use openplantrace_rs::{export, model::Scan};
 use serde_json::{Map, Value, json};
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
 
 fn reference_records(scan: &Value) -> Result<BTreeMap<&'static str, Vec<Value>>, String> {
     let mut groups = BTreeMap::new();
@@ -72,64 +69,7 @@ pub(super) fn draft(path: &Path, args: &Args) -> Result<Value, String> {
     let schema = scan["schemaVersion"]
         .as_str()
         .ok_or("missing scan schemaVersion")?;
-    let groups = if matches!(
-        schema,
-        "openplantrace.rust.scan.v1"
-            | "openplantrace.rust.scan.v2"
-            | "openplantrace.rust.scan.v3"
-            | "openplantrace.rust.scan.v4"
-            | "openplantrace.rust.scan.v5"
-            | "openplantrace.rust.scan.v6"
-            | "openplantrace.rust.scan.v7"
-            | "openplantrace.rust.scan.v8"
-            | "openplantrace.rust.scan.v9"
-            | "openplantrace.rust.scan.v10"
-            | "openplantrace.rust.scan.v11"
-            | "openplantrace.rust.scan.v12"
-            | "openplantrace.rust.scan.v13"
-            | "openplantrace.rust.scan.v14"
-            | "openplantrace.rust.scan.v15"
-            | "openplantrace.rust.scan.v16"
-            | "openplantrace.rust.scan.v17"
-            | "openplantrace.rust.scan.v18"
-            | "openplantrace.rust.scan.v19"
-            | "openplantrace.rust.scan.v20"
-            | "openplantrace.rust.scan.v21"
-            | "openplantrace.rust.scan.v22"
-            | "openplantrace.rust.scan.v23"
-            | "openplantrace.rust.scan.v24"
-            | "openplantrace.rust.scan.v25"
-            | "openplantrace.rust.scan.v26"
-            | "openplantrace.rust.scan.v27"
-            | "openplantrace.rust.scan.v28"
-            | "openplantrace.rust.scan.v29"
-            | "openplantrace.rust.scan.v30"
-            | "openplantrace.rust.scan.v31"
-            | "openplantrace.rust.scan.v32"
-            | "openplantrace.rust.scan.v33"
-            | "openplantrace.rust.scan.v34"
-            | "openplantrace.rust.scan.v35"
-            | "openplantrace.rust.scan.v36"
-            | "openplantrace.rust.scan.v37"
-            | "openplantrace.rust.scan.v38"
-            | "openplantrace.rust.scan.v39"
-            | "openplantrace.rust.scan.v40"
-            | "openplantrace.rust.scan.v41"
-            | "openplantrace.rust.scan.v42"
-            | "openplantrace.rust.scan.v43"
-            | "openplantrace.rust.scan.v44"
-            | "openplantrace.rust.scan.v45"
-            | "openplantrace.rust.scan.v46"
-            | "openplantrace.rust.scan.v47"
-            | "openplantrace.rust.scan.v48"
-            | "openplantrace.rust.scan.v49"
-            | "openplantrace.rust.scan.v50"
-            | "openplantrace.rust.scan.v51"
-            | "openplantrace.rust.scan.v52"
-            | "openplantrace.rust.scan.v53"
-            | "openplantrace.rust.scan.v54"
-            | "openplantrace.rust.scan.v55"
-    ) {
+    let groups = if openplantrace_rs::model::native_scan_revision(schema).is_some() {
         let typed: Scan = serde_json::from_value(scan).map_err(|e| e.to_string())?;
         export::validate(&typed)?;
         Inventory::new(&typed).groups
@@ -238,20 +178,45 @@ fn cases(report: &Value) -> Result<BTreeMap<&str, &Value>, String> {
     }
     Ok(out)
 }
-fn failures(c: &Value) -> HashSet<String> {
-    c["assertions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| a["passed"] == false)
-        .map(|a| format!("{} {}", a["name"], a["expected"]))
-        .collect()
+#[derive(Default)]
+struct Checks {
+    count: usize,
+    failed: usize,
+}
+fn assertions(c: &Value) -> Result<BTreeMap<String, Checks>, String> {
+    let mut checks: BTreeMap<String, Checks> = BTreeMap::new();
+    for a in c["assertions"].as_array().unwrap() {
+        let name = a["name"]
+            .as_str()
+            .ok_or("missing benchmark assertion name")?;
+        let passed = a["passed"]
+            .as_bool()
+            .ok_or("missing benchmark assertion status")?;
+        let key = format!("{} {}", json!(name), a["expected"]);
+        let tally = checks.entry(key).or_default();
+        tally.count += 1;
+        tally.failed += usize::from(!passed);
+    }
+    Ok(checks)
+}
+fn metrics(c: &Value) -> Result<BTreeMap<&str, &Value>, String> {
+    let mut metrics = BTreeMap::new();
+    for metric in c["metrics"].as_array().into_iter().flatten() {
+        let detector = metric["detector"]
+            .as_str()
+            .ok_or("missing benchmark detector")?;
+        if metrics.insert(detector, metric).is_some() {
+            return Err(format!("duplicate benchmark detector {detector}"));
+        }
+    }
+    Ok(metrics)
 }
 pub(super) fn compare(old: &Value, new: &Value, args: &Args) -> Result<Value, String> {
     // Cross-engine comparisons use different definitions of many checks. Compare report pairs within a single schema.
     if old["schemaVersion"] != new["schemaVersion"] {
         return Err("benchmark comparison requires two results with the same schemaVersion".into());
     }
+    let settings_changed = old["scanSettings"] != new["scanSettings"];
     let old = cases(old)?;
     let new = cases(new)?;
     let mut rows = Vec::new();
@@ -266,22 +231,37 @@ pub(super) fn compare(old: &Value, new: &Value, args: &Args) -> Result<Value, St
         };
         let mut worse = Vec::new();
         let mut better = Vec::new();
-        let a = failures(base);
-        let b = failures(c);
-        for k in b.difference(&a) {
-            worse.push(format!("new failed assertion {k}"));
+        let mut unassessed = Vec::new();
+        if settings_changed {
+            unassessed.push("scan settings changed or missing".to_owned());
         }
-        for k in a.difference(&b) {
-            better.push(format!("resolved failed assertion {k}"));
+        if base["sourcePath"] != c["sourcePath"] {
+            unassessed.push("fixture source changed or missing".to_owned());
+        }
+        let a = assertions(base)?;
+        let b = assertions(c)?;
+        for (key, before) in &a {
+            let Some(after) = b.get(key).filter(|after| after.count >= before.count) else {
+                unassessed.push(format!("removed or changed assertion {key}"));
+                continue;
+            };
+            if before.failed > after.failed {
+                better.push(format!("resolved failed assertion {key}"));
+            }
+        }
+        for (key, after) in &b {
+            if after.failed > a.get(key).map_or(0, |before| before.failed) {
+                worse.push(format!("new failed assertion {key}"));
+            }
         }
         if base["passed"] == true && c["passed"] == false {
             worse.push("fixture failed".into());
         }
-        if base["passed"] == false && c["passed"] == true {
+        if base["passed"] == false && c["passed"] == true && !better.is_empty() {
             better.push("fixture passed".into());
         }
         if base["skipped"] != true && c["skipped"] == true {
-            worse.push("fixture newly skipped".into());
+            unassessed.push("fixture newly skipped".into());
         }
         let prev = base["durationMilliseconds"].as_f64().unwrap();
         let now = c["durationMilliseconds"].as_f64().unwrap();
@@ -290,15 +270,21 @@ pub(super) fn compare(old: &Value, new: &Value, args: &Args) -> Result<Value, St
         {
             worse.push("scan duration increased".into());
         }
-        for x in c["metrics"].as_array().into_iter().flatten() {
-            let Some(y) = base["metrics"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|o| o["detector"] == x["detector"])
-            else {
+        let candidate = metrics(c)?;
+        for (detector, y) in metrics(base)? {
+            let Some(x) = candidate.get(detector) else {
+                unassessed.push(format!("removed detector {detector}"));
                 continue;
             };
+            if x["targetCriteria"] != y["targetCriteria"]
+                || x["expectedCount"] != y["expectedCount"]
+            {
+                unassessed.push(format!("changed target set for {detector}"));
+                continue;
+            }
+            if y["precisionScoringEnabled"] == true && x["precisionScoringEnabled"] != true {
+                unassessed.push(format!("disabled precision for {detector}"));
+            }
             for (key, opt) in [
                 ("recall", "--detector-recall-drop"),
                 ("precision", "--detector-precision-drop"),
@@ -310,18 +296,26 @@ pub(super) fn compare(old: &Value, new: &Value, args: &Args) -> Result<Value, St
                 {
                     continue;
                 }
-                if let (Some(a), Some(b)) = (y[key].as_f64(), x[key].as_f64())
-                    && a - b > args.num(opt, 0.05)?
-                {
-                    worse.push(format!("{} {key} dropped", x["detector"]));
+                if let Some(a) = y[key].as_f64() {
+                    if let Some(b) = x[key].as_f64() {
+                        if a - b > args.num(opt, 0.05)? {
+                            worse.push(format!("{detector} {key} dropped"));
+                        }
+                    } else {
+                        unassessed.push(format!("removed {detector} {key}"));
+                    }
                 }
             }
+        }
+        if !unassessed.is_empty() {
+            better.clear();
+            worse.extend(unassessed.iter().map(|why| format!("unassessed: {why}")));
         }
         worse.sort();
         better.sort();
         regressions += worse.len();
         improvements += better.len();
-        rows.push(json!({"fixtureId":id,"regressions":worse,"improvements":better,"baselineDurationMilliseconds":prev,"candidateDurationMilliseconds":now}));
+        rows.push(json!({"fixtureId":id,"regressions":worse,"improvements":better,"unassessed":unassessed,"baselineDurationMilliseconds":prev,"candidateDurationMilliseconds":now}));
     }
     for &id in old.keys() {
         if !new.contains_key(id) {

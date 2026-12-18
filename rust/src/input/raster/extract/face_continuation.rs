@@ -1,7 +1,7 @@
 //! Local raster face continuations are review observations separate from placement bands.
 use super::{RasterBand, THRESHOLD, hatch, residual_hatch::Pixels};
 use crate::{
-    input::raster::{PdfInput, PdfRoute, RasterCoursePatch, RasterFaceContinuationReceipt},
+    input::raster::{PdfInput, RasterCoursePatch, RasterFaceContinuationReceipt},
     model::{Point, Primitive, Shape},
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -570,9 +570,11 @@ fn capture(p: &Pixels<'_>, frame: Span) -> Option<RasterCoursePatch> {
     for row in y..v {
         for column in x..u {
             let at = row * p.width + column;
-            let covered = p.mask.is_none_or(|m| m[at]);
-            luma.push(if covered { p.luma[at] } else { 255 });
-            neutral_ink.push(covered && p.ink[at]);
+            if p.mask.is_some_and(|m| !m[at]) {
+                return None;
+            }
+            luma.push(p.luma[at]);
+            neutral_ink.push(p.ink[at]);
         }
     }
     Some(RasterCoursePatch {
@@ -670,10 +672,7 @@ pub(crate) fn verified_face_continuations(
     if records.is_empty() {
         return Ok(vec![]);
     }
-    if info.route != PdfRoute::Raster
-        || info.analysis_revision != 1
-        || info.threshold != THRESHOLD
-        || records.len() > MAX_RECEIPTS
+    if !info.allows_raster_recovery() || info.threshold != THRESHOLD || records.len() > MAX_RECEIPTS
     {
         return Err("invalid measured raster face continuation inventory".into());
     }

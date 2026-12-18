@@ -1,6 +1,5 @@
 //! A verified pocket face can certify the short distal seat at a real T joint.
 use super::*;
-use crate::input::pocket_stock;
 
 pub(super) fn has_inputs(page: &PageScan) -> bool {
     page.pocket_stock.iter().any(|r| {
@@ -54,37 +53,27 @@ fn source_center_tolerance(frame: Frame, cap: Paint<'_>) -> f64 {
     frame.eps.max(native.min(frame.width * 3e-5))
 }
 
-pub(super) fn derive(page: &PageScan, main: &[Candidate]) -> Option<Vec<Candidate>> {
+pub(super) fn derive(evidence: &Evidence<'_>, main: &[Candidate]) -> Option<Vec<Candidate>> {
+    let page = evidence.page;
     if !has_inputs(page) {
         return Some(vec![]);
     }
-    let bodies = pocket_stock::verified(page)?;
-    let allowed: HashSet<_> = page
-        .placement_paint_ids
-        .iter()
-        .flatten()
-        .map(String::as_str)
-        .collect();
-    let native = page
-        .primitives
-        .iter()
-        .filter(|p| allowed.contains(p.id.as_str()))
-        .filter_map(Paint::native)
-        .collect::<Vec<_>>();
+    let bodies = evidence.pockets.bodies()?;
+    let native = evidence.native();
     let by_id: HashMap<_, _> = native.iter().map(|&p| (p.id, p)).collect();
     let ready = page
         .walls
         .iter()
         .zip(page.placement_decisions.iter().flatten())
-        .filter(|(w, d)| d.status == WallStatus::Ready && !is_seat(w))
+        .filter(|(w, d)| bearing_input(w, d) && !is_seat(w))
         .map(|(w, d)| (effective_wall(w, Some(d)), d))
         .collect::<Vec<_>>();
     let mut guarded = guard(page, &ready);
     guarded.extend(main.iter().flat_map(|c| c.bridge_material.iter().copied()));
-    guarded.extend(crate::openings::pocket_sliding::protected_cuts(page).ok()?);
+    guarded.extend_from_slice(evidence.cuts()?);
     let mut work = MAX_WORK;
     let mut found = Vec::new();
-    for (receipt, footprint) in page.pocket_stock.iter().zip(bodies) {
+    for (receipt, &footprint) in page.pocket_stock.iter().zip(bodies) {
         let Some(proof) = receipt
             .authored_faces
             .as_ref()
@@ -140,10 +129,10 @@ pub(super) fn derive(page: &PageScan, main: &[Candidate]) -> Option<Vec<Candidat
             .iter()
             .filter(|p| p.layer == cap.layer)
             .filter_map(|&paint| {
-                let position = frame.extent(paint.footprint)?;
-                let [[a, b], [l, h]] = position;
-                (a <= gap[1] + margin && b >= gap[0] - margin && l <= margin && h >= -margin)
-                    .then_some(Local { paint, position })
+                let position = frame.extent_where(paint.footprint, |[[a, b], [l, h]]| {
+                    a <= gap[1] + margin && b >= gap[0] - margin && l <= margin && h >= -margin
+                })?;
+                Some(Local { paint, position })
             })
             .collect::<Vec<_>>();
         let others = ready

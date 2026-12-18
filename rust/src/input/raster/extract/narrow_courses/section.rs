@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     input::raster::{
-        PdfInput, PdfRoute, RasterCoursePatch, RasterHingedDoorReceipt, RasterJambStockReceipt,
+        PdfInput, RasterCoursePatch, RasterHingedDoorReceipt, RasterJambStockReceipt,
         RasterNarrowCourseReceipt, RasterSectionCourseReceipt,
     },
     model::{Point, Primitive},
@@ -533,8 +533,7 @@ pub(crate) fn verified_section_courses(
     if receipts.is_empty() {
         return Ok(vec![]);
     }
-    if info.route != PdfRoute::Raster
-        || info.analysis_revision != 1
+    if !info.allows_raster_recovery()
         || info.threshold != THRESHOLD
         || info.render_width == 0
         || info.render_height == 0

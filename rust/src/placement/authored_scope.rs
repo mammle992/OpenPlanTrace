@@ -376,6 +376,7 @@ mod tests {
             strokes: vec![],
         });
         page.pdf_input = Some(PdfInput {
+            mask_quarter_turns: 0,
             analysis_revision: 1,
             route: PdfRoute::Mixed,
             vector_primitive_count: 1,
@@ -388,6 +389,14 @@ mod tests {
             raster_course_receipts: vec![],
             raster_face_continuations: vec![],
             raster_hinged_doors: vec![],
+            raster_framed_doors: vec![],
+            raster_window_frames: vec![],
+            raster_parallel_strips: vec![],
+            raster_solid_strips: vec![],
+            raster_faint_strips: vec![],
+            raster_glazing: vec![],
+            pixel_swings: vec![],
+            raster_cased_windows: vec![],
             raster_jamb_stocks: vec![],
             raster_narrow_courses: vec![],
             raster_section_courses: vec![],

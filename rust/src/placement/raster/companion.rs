@@ -1,7 +1,7 @@
 //! Place a finite raster partition when a previously qualified assembly and
 //! independent terminal ink corroborate its measured material.
 use super::{BandIndex, hatch_material, is_raster, material};
-use crate::input::raster::{PdfRoute, RasterBand};
+use crate::input::raster::RasterBand;
 use crate::model::{PageScan, Point, Shape, Wall, on_segment};
 use crate::placement::{WallDecision, WallReason, WallStatus, effective_wall, overlap};
 use std::collections::{BTreeMap, HashMap};
@@ -63,7 +63,7 @@ pub(in crate::placement) fn select(page: &PageScan, decisions: &mut [WallDecisio
         return;
     }
     let Some(info) = page.pdf_input.as_ref().filter(|info| {
-        info.route == PdfRoute::Raster && info.render_width > 0 && info.render_height > 0
+        info.allows_raster_recovery() && info.render_width > 0 && info.render_height > 0
     }) else {
         return;
     };

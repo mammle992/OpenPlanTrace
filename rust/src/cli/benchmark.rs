@@ -6,12 +6,12 @@ mod targets;
 mod tests;
 use inventory::{GROUPS, Inventory};
 use openplantrace_rs::{
-    layers::LayerCategoryOverride, model::Options, object_labels::Profile, pipeline,
+    input::raster::PdfRoute, layers::LayerCategoryOverride, model::Options, object_labels::Profile,
+    pipeline,
 };
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::OnceLock,
@@ -38,12 +38,6 @@ benchmark-draft NATIVE_SCAN.json --source-path DRAWING [--json MANIFEST.json] [-
 benchmark-compare BASELINE.json CANDIDATE.json [--json RESULT.json] [--markdown REPORT.md] [--no-fail-on-regression]";
 fn read(path: &Path) -> Result<Value, String> {
     super::validate::read_json(path).map_err(|e| format!("{}: {e}", path.display()))
-}
-fn write(path: &Path, data: &[u8]) -> Result<(), String> {
-    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(p).map_err(|e| e.to_string())?;
-    }
-    fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))
 }
 fn check(name: &str, expected: Value, actual: Value, pass: bool) -> Value {
     json!({"name":name,"passed":pass,"expected":expected,"actual":actual})
@@ -92,34 +86,56 @@ fn evaluate(
     } else {
         "OpenPlanTrace Rust ASCII DXF"
     };
-    let needs_ocr = pdf && inventory.image_only_pages > 0;
-    let geometry = if needs_ocr {
-        "mixed-pdf-vector-and-raster"
-    } else if pdf {
-        "pdf-vector-geometry"
-    } else {
-        "dxf-vector-geometry"
-    };
-    let status = if needs_ocr {
-        "PdfRasterOcrRecommended"
-    } else if inventory.has_vector_geometry {
+    let vector_status = if inventory.has_vector_geometry {
         "VectorGeometryReady"
     } else {
         "NoObservedVectorGeometry"
     };
-    let ingestion = if pdf { "pdf-vector" } else { "dxf-vector" };
+    let (ingestion, geometry, status) = if !pdf {
+        ("dxf-vector", "dxf-vector-geometry", vector_status)
+    } else {
+        match inventory.pdf_route {
+            Some(PdfRoute::Vector) => ("pdf-vector", "pdf-vector-geometry", vector_status),
+            Some(PdfRoute::Mixed) => (
+                "pdf-mixed",
+                "mixed-pdf-vector-and-raster",
+                "MixedGeometryObserved",
+            ),
+            Some(PdfRoute::Raster) if inventory.has_raster_geometry => (
+                "pdf-raster",
+                "pdf-raster-derived-geometry",
+                "RasterGeometryObserved",
+            ),
+            Some(PdfRoute::Raster) => ("pdf-raster", "pdf-raster-images", "RasterImageOnly"),
+            // Older archives do not carry complete route/provenance metadata.
+            // Primitive shapes cannot establish whether their lines were authored.
+            None => ("pdf-unknown", "unknown-pdf-geometry", "Unknown"),
+        }
+    };
+    let native_geometry =
+        (!pdf || inventory.pdf_route.is_some()).then_some(inventory.has_vector_geometry);
+    let raster_derived = if pdf {
+        inventory.pdf_route.map(|route| route != PdfRoute::Vector)
+    } else {
+        Some(false)
+    };
+    // The raster route establishes pixel interpretation, not whether this
+    // drawing needs OCR. Do not turn an image footprint into a text claim.
+    let needs_ocr = (!pdf || inventory.pdf_route == Some(PdfRoute::Vector)).then_some(false);
     let source = json!({
         "requiredSourceFormat":format,"requiredSourceKind":source_kind,"requiredEffectiveSourceKind":source_kind,"requiredSourceLoader":loader,
         "requiredSourceIngestionPath":ingestion,"requiredSourceReadinessStatus":status,"requiredSourceGeometryBasis":geometry,
-        "requireSourceVectorGeometryReady":inventory.has_vector_geometry,"requireSourceOcr":needs_ocr,
+        "requireSourceVectorGeometryReady":native_geometry,"requireSourceOcr":needs_ocr,
         "requireSourceExternalAdapter":false,"requireSourceLegalAdapterBacked":true,
-        "requireDwgDerivedSource":false,"requireRasterDerivedSource":false
+        "requireDwgDerivedSource":false,"requireRasterDerivedSource":raster_derived
     });
     let evidence = [
         format!("format={format}"),
         format!("loader={loader}"),
         format!("sourceKind={source_kind}"),
         format!("ingestionPath={ingestion}"),
+        format!("geometryBasis={geometry}"),
+        format!("readinessStatus={status}"),
     ];
     for (key, value) in expect
         .as_object()
@@ -229,6 +245,10 @@ fn evaluate(
             }
             _ if source.get(key).is_some() => {
                 let actual = &source[key];
+                if actual.is_null() {
+                    checks.push(missing(key, value));
+                    continue;
+                }
                 let equal = match (value.as_str(), actual.as_str()) {
                     (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b),
                     _ => value == actual,
@@ -345,8 +365,17 @@ fn benchmark(path: &Path, settings: &ScanSettings) -> Result<Value, String> {
         .flat_map(|c| c["assertions"].as_array().unwrap())
         .collect();
     let num_pass = checks.iter().filter(|c| c["passed"] == true).count();
+    let opts = &settings.thresholds;
+    let scan_settings = json!({
+        "minWallLength":opts.min_wall_length, "minWallFragmentLength":opts.min_wall_fragment_length,
+        "minWallPairSeparation":opts.min_wall_pair_separation, "maxWallPairSeparation":opts.max_wall_pair_separation,
+        "minWallPairOverlapRatio":opts.min_wall_pair_overlap_ratio, "snapTolerance":opts.snap_tolerance,
+        "minOpeningGap":opts.min_opening_gap, "maxOpeningGap":opts.max_opening_gap,
+        "minRoomArea":opts.min_room_area, "maxWallSeeds":opts.max_wall_seeds,
+        "layerRules":settings.layer_rules,"objectProfiles":settings.object_profiles
+    });
     Ok(
-        json!({"schemaVersion":RESULT,"name":m["name"],"passed":failed==0,"caseCount":cases.len(),"passedCaseCount":cases.len()-failed-skipped,
+        json!({"schemaVersion":RESULT,"name":m["name"],"scanSettings":scan_settings,"passed":failed==0,"caseCount":cases.len(),"passedCaseCount":cases.len()-failed-skipped,
         "failedCaseCount":failed,"skippedCaseCount":skipped,"passedAssertionCount":num_pass,"failedAssertionCount":checks.len()-num_pass,"cases":cases}),
     )
 }
@@ -417,7 +446,9 @@ impl Args {
                     "--layer-category" => layers.inline(&v)?,
                     "--object-label-profile" => object_paths.push(v.into()),
                     _ => {
-                        result.values.insert(arg, v);
+                        if result.values.insert(arg.clone(), v).is_some() {
+                            return Err(format!("repeated option {arg}"));
+                        }
                     }
                 }
             } else if command == "benchmark"
@@ -470,13 +501,14 @@ pub fn run(command: &str, args: Vec<String>) -> Result<ExitCode, String> {
         ("benchmark-compare", [a, b]) => reports::compare(&read(a)?, &read(b)?, &args)?,
         _ => return Err(HELP.into()),
     };
-    if let Some(path) = args.value("--markdown").or(args.value("--review-markdown")) {
-        write(
-            Path::new(path),
-            reports::markdown(command, &data).as_bytes(),
-        )?;
-    }
     let compact = args.flags.contains("--compact-json");
+    let mut reports = Vec::new();
+    if let Some(path) = args.value("--markdown").or(args.value("--review-markdown")) {
+        reports.push((
+            Path::new(path),
+            reports::markdown(command, &data).into_bytes(),
+        ));
+    }
     if let Some(path) = args.value("--json") {
         let bytes = if compact {
             serde_json::to_vec(&data)
@@ -484,7 +516,10 @@ pub fn run(command: &str, args: Vec<String>) -> Result<ExitCode, String> {
             serde_json::to_vec_pretty(&data)
         }
         .map_err(|e| e.to_string())?;
-        write(Path::new(path), &bytes)?;
+        reports.push((Path::new(path), bytes));
+    }
+    super::outputs::write_reports(&reports)?;
+    if let Some(path) = args.value("--json") {
         println!("Wrote {command} output to {path}");
     } else {
         super::print_json(&data, compact)?;

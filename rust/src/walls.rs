@@ -5,6 +5,7 @@ use crate::model::{ArcGeometry, BodyEvidence, LayerKind, Options, Page, Point, S
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
+pub(crate) mod raster_faces;
 mod selection;
 pub use selection::select;
 
@@ -679,6 +680,53 @@ fn claim_interval(face: Segment, axis: Segment) -> (f64, f64) {
 /// Detect bounded physical candidates. Explicit CAD centerlines are kept in a
 /// distinct unmeasured category. Unknown single strokes alone are insufficient.
 pub fn detect(page: &Page, options: &Options) -> Result<Vec<Wall>, String> {
+    // Discard explicit drafting guides before pairing. Rejecting them at
+    // placement alone lets a dimension form a room and support nearby walls.
+    // Keep the original primitives and respect user layer assignments.
+    detect_filtered(page, options, |p| {
+        p.layer_category_override.is_some() || !drafting_guide(p.layer.as_deref())
+    })
+}
+
+fn drafting_guide(layer: Option<&str>) -> bool {
+    let Some(name) = layer else { return false };
+    let mut words = name
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty());
+    let Some(last) = words.next() else {
+        return false;
+    };
+    last.eq_ignore_ascii_case("dimensions")
+        || ((last.eq_ignore_ascii_case("cut") || last.eq_ignore_ascii_case("cuts"))
+            && words
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("section")))
+}
+
+#[test]
+fn drafting_guides_use_complete_roles_and_do_not_mask_structural_sublayers() {
+    for name in ["xref|A-dimensions", "SECTION Cuts", "Sheet-Section-Cut"] {
+        assert!(drafting_guide(Some(name)));
+    }
+    for name in [
+        "dimensions-wall",
+        "A-section-Wall",
+        "undercuts",
+        "stud-cut",
+        "grid",
+    ] {
+        assert!(!drafting_guide(Some(name)));
+    }
+    assert!(!drafting_guide(None));
+}
+
+/// Retain source order and identity without copying PDF history or primitive
+/// geometry. Source indices are used for ordering, equality and lookup only.
+pub(crate) fn detect_filtered(
+    page: &Page,
+    options: &Options,
+    include: impl Fn(&crate::model::Primitive) -> bool,
+) -> Result<Vec<Wall>, String> {
     let o = options;
     if ![
         o.min_wall_length,
@@ -700,6 +748,9 @@ pub fn detect(page: &Page, options: &Options) -> Result<Vec<Wall>, String> {
     let mut arcs = Vec::new();
     let mut bodies = Vec::new();
     for (id, primitive) in page.primitives.iter().enumerate() {
+        if !include(primitive) {
+            continue;
+        }
         let role = primitive.layer_kind();
         if !matches!(role, LayerKind::Wall | LayerKind::Unknown) {
             continue;

@@ -2,7 +2,7 @@
 //! Keep unbounded annotations separate from finite room polygons.
 use crate::model::*;
 use serde::{Deserialize, Serialize};
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomAnnotation {
     /// Measured painted surface. This observation can also belong to an outdoor space.
@@ -15,7 +15,7 @@ pub struct RoomAnnotation {
     pub anchor: Point,
     pub room_id: Option<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FloorFootprint {
     pub source_id: String,
@@ -35,7 +35,7 @@ fn area(s: &str) -> Option<f64> {
         .iter()
         .find_map(|unit| text.strip_suffix(unit).and_then(number))
 }
-fn plausible(s: &str) -> bool {
+pub(crate) fn plausible(s: &str) -> bool {
     let s = s.trim();
     s.len() >= 2
         && s.len() <= 64

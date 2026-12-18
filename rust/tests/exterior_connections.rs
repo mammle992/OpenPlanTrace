@@ -64,7 +64,7 @@ fn scan() -> Scan {
 #[test]
 fn connection_report_round_trips_without_changing_physical_placement() {
     let current = scan();
-    assert_eq!(current.schema_version, "openplantrace.rust.scan.v55");
+    assert_eq!(current.schema_version, "openplantrace.rust.scan.v74");
     export::validate(&current).unwrap();
     let report = current.pages[0].exterior_connections.as_ref().unwrap();
     assert!(!report.nodes.is_empty());
@@ -95,10 +95,58 @@ fn connection_report_round_trips_without_changing_physical_placement() {
     });
     export::validate(&old).unwrap();
     let mut placement = export::placement(&current);
-    for page in placement["pages"].as_array_mut().unwrap() {
-        page.as_object_mut().unwrap().remove("exteriorConnections");
+    assert_eq!(placement, export::placement(&decoded));
+    let mut legacy = export::placement(&old);
+    for (page, prior) in placement["pages"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(legacy["pages"].as_array_mut().unwrap())
+    {
+        // The lone measured span cannot enclose a room. The two projections
+        // use different node identities. Require the final axis to match its
+        // physical barrier exactly and compare all other placement fields.
+        assert_eq!(
+            page["placementRoomReconstruction"]["status"],
+            "NoResolvedRooms"
+        );
+        let graph = &page["wallGraph"];
+        assert_eq!(graph["edges"].as_array().unwrap().len(), 1);
+        let edge = &graph["edges"][0];
+        assert_eq!(edge["wallIds"], page["wallSets"]["readyWallIds"]);
+        let span = &page["barriers"][0]["spans"][0];
+        let endpoints: Vec<_> = graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| &n["position"])
+            .collect();
+        assert_eq!(endpoints.len(), 2);
+        assert!(endpoints.contains(&&span["start"]) && endpoints.contains(&&span["end"]));
+        let map = page.as_object_mut().unwrap();
+        map.remove("exteriorConnections");
+        map.remove("placementRoomReconstruction");
+        // Only the namespace and explicit material flag differ here.
+        let graph = &mut page["wallGraph"];
+        let edge = graph["edges"][0].as_object_mut().unwrap();
+        assert_eq!(edge.remove("contributesWallMaterial"), Some(true.into()));
+        for key in ["startNodeId", "endNodeId"] {
+            edge[key] = edge[key]
+                .as_str()
+                .unwrap()
+                .replace(":placement-node:", ":node:")
+                .into();
+        }
+        for node in graph["nodes"].as_array_mut().unwrap() {
+            node["id"] = node["id"]
+                .as_str()
+                .unwrap()
+                .replace(":placement-node:", ":node:")
+                .into();
+        }
+        assert_eq!(graph, &prior["wallGraph"]);
     }
-    assert_eq!(placement, export::placement(&old));
+    assert_eq!(placement, legacy);
     let overlay = export::connections_svg(&current.pages[0]);
     assert!(overlay.contains("boundary-connections"));
     assert!(overlay.contains("data-adds-wall-material=\"false\""));

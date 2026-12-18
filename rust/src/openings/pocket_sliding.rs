@@ -7,6 +7,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{BTreeSet, HashMap, HashSet},
 };
 
@@ -16,9 +17,15 @@ const MAX_CUTS: usize = 128;
 const MAX_LOCAL_LINES: usize = 128;
 const MAX_WORK: usize = 4_000_000;
 const PREFIX: &str = "pocket-sliding:";
+const MASKED_PREFIX: &str = "pocket-sliding:masked:";
+
+pub(crate) fn review_only(o: &Opening) -> bool {
+    is_sliding(o) && o.id.starts_with(MASKED_PREFIX)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Witness {
+    masked: bool,
     cut_index: usize,
     stop: Point,
     mouth: Point,
@@ -254,12 +261,13 @@ fn hardware<'a>(
     (unique.len() == required.len()).then_some(unique.into_iter().collect())
 }
 
-fn candidate(
-    page: &PageScan,
+fn candidate<'a>(
+    page: &'a PageScan,
     cut_index: usize,
     cut: &RoughCut,
     pocket: &pocket_stock::Receipt,
     by_id: &HashMap<&str, &Primitive>,
+    signs: &OnceCell<super::short_swing::Signs<'a>>,
     work: &mut usize,
 ) -> Option<Witness> {
     let page_no = page.page_number;
@@ -315,18 +323,21 @@ fn candidate(
         return None;
     }
     *work = work.checked_sub(page.primitives.len())?;
-    let ink = page
+    let lines = page
         .primitives
         .iter()
         .filter(|p| p.layer.as_deref() == Some(layer))
         .filter_map(|p| {
-            let w = p.stroke_width?;
+            // Zero is an internal sentinel for a masked path. Such a path
+            // never participates in the ordinary visible hardware proof.
+            let w = p.stroke_width.unwrap_or(0.);
             let order = draw_order(&p.id, page_no)?;
             let bounds = f.line(p)?;
             let [[a, b], [c, d]] = bounds;
             (order > cassette_order
                 && w.is_finite()
-                && (0.005 * width..=0.25 * width).contains(&w)
+                && ((0.005 * width..=0.25 * width).contains(&w)
+                    || (p.stroke_width.is_none() && pocket.visible_rails))
                 && a >= mouth - f.eps
                 && b <= stop + f.eps
                 && c >= outside[0] - f.eps
@@ -340,22 +351,35 @@ fn candidate(
         })
         .take(MAX_LOCAL_LINES + 1)
         .collect::<Vec<_>>();
-    if ink.len() > MAX_LOCAL_LINES {
+    if lines.len() > MAX_LOCAL_LINES {
         return None;
     }
+    let ink: Vec<_> = lines.iter().copied().filter(|i| i.width > 0.).collect();
     *work = work.checked_sub(25 * ink.len())?;
-    let hardware = hardware(
-        f,
-        &ink,
-        Planes {
-            rough,
-            outside,
-            cassette,
-            lip,
-        },
-        work,
-    )?;
+    let planes = Planes {
+        rough,
+        outside,
+        cassette,
+        lip,
+    };
     let mid = (cassette[0] + cassette[1]) * 0.5;
+    let (hardware, masked) = if let Some(ids) = hardware(f, &ink, planes, work) {
+        (ids, false)
+    } else {
+        // A label can cover the stop and part of the leaf. The complete
+        // authored hardware, paired visible receivers, two native rails and
+        // a unique door tag plus dimensions can support review only.
+        if !pocket.visible_rails || lines.len() == ink.len() {
+            return None;
+        }
+        *work = work.checked_sub(25 * lines.len())?;
+        let mut ids = masked_hardware(f, &lines, planes, work)?;
+        let sign = signs
+            .get_or_init(|| super::short_swing::Signs::new(page.primitives.iter()))
+            .at(stock, f.world(stop, mid), f.world(mouth, mid))?;
+        ids.extend(sign);
+        (ids, true)
+    };
     let source_ids = std::iter::once(pocket.paint_source_id.as_str())
         .chain(pocket.face_source_ids.iter().map(String::as_str))
         .chain(hardware)
@@ -364,6 +388,7 @@ fn candidate(
         .map(str::to_owned)
         .collect();
     Some(Witness {
+        masked,
         cut_index,
         stop: f.world(stop, mid),
         mouth: f.world(mouth, mid),
@@ -371,13 +396,67 @@ fn candidate(
     })
 }
 
+fn masked_hardware<'a>(
+    f: Frame,
+    lines: &[Ink<'a>],
+    planes: Planes,
+    work: &mut usize,
+) -> Option<Vec<&'a str>> {
+    let ids = hardware(f, lines, planes, work)?;
+    let [mouth, stop] = planes.rough;
+    let mut hidden_stop = false;
+    for id in &ids {
+        let line = lines.iter().find(|p| p.id == *id)?;
+        if line.width == 0. {
+            // Reject any masked cassette-side lead or receiver. Only the
+            // linework reaching the far end may be obscured.
+            if line.bounds[0][1] < stop - (stop - mouth) * 0.15 {
+                return None;
+            }
+            hidden_stop |= f.pair(line.bounds[0], [stop, stop]);
+        }
+    }
+    hidden_stop.then_some(ids)
+}
+
 /// Only evidence. A later placement stage must resolve competing aperture rows and host readiness.
-fn prove(page: &PageScan) -> Result<Vec<Witness>, String> {
+/// The continuation and aperture proofs both need the same verified stock.
+/// Bind it to the exact borrowed page so it cannot survive edits or replay.
+pub(crate) struct PageProof<'a> {
+    page: &'a PageScan,
+    stock: OnceCell<Option<Vec<[Point; 4]>>>,
+}
+
+impl<'a> PageProof<'a> {
+    pub(crate) fn new(page: &'a PageScan) -> Self {
+        Self {
+            page,
+            stock: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn bodies(&self) -> Option<&[[Point; 4]]> {
+        self.stock
+            .get_or_init(|| pocket_stock::verified(self.page))
+            .as_deref()
+    }
+
+    pub(crate) fn protected_cuts(&self) -> Result<Vec<[Point; 4]>, String> {
+        Ok(recover(self)?
+            .cuts
+            .into_iter()
+            .map(|cut| cut.outline)
+            .collect())
+    }
+}
+
+fn prove(proof: &PageProof<'_>) -> Result<Vec<Witness>, String> {
+    let page = proof.page;
     let cuts = &page.pocket_door_cuts;
     if cuts.is_empty() {
         return Ok(vec![]);
     }
-    if cuts.len() > MAX_CUTS || pocket_stock::verified(page).is_none() {
+    if cuts.len() > MAX_CUTS || proof.bodies().is_none() {
         return Err("invalid pocket sliding door source evidence".into());
     }
     let mut seen_stocks = HashSet::new();
@@ -390,6 +469,7 @@ fn prove(page: &PageScan) -> Result<Vec<Witness>, String> {
         .collect();
     let mut work = MAX_WORK;
     let mut found = Vec::new();
+    let signs = OnceCell::new();
     let mut previous = 0;
     for (i, cut) in cuts.iter().enumerate() {
         let order = draw_order(&cut.pocket_paint_source_id, page.page_number)
@@ -404,7 +484,7 @@ fn prove(page: &PageScan) -> Result<Vec<Witness>, String> {
         let Some(&pocket) = pockets.get(cut.pocket_paint_source_id.as_str()) else {
             continue;
         };
-        if let Some(w) = candidate(page, i, cut, pocket, &by_id, &mut work) {
+        if let Some(w) = candidate(page, i, cut, pocket, &by_id, &signs, &mut work) {
             found.push(w);
         }
     }
@@ -487,13 +567,15 @@ struct Recovered {
     openings: Vec<Opening>,
 }
 
-fn recover(page: &PageScan) -> Result<Recovered, String> {
-    let witnesses = prove(page)?;
+fn recover(proof: &PageProof<'_>) -> Result<Recovered, String> {
+    let page = proof.page;
+    let witnesses = prove(proof)?;
     let exclusions = (!witnesses.is_empty())
         .then(|| excluded(page))
         .unwrap_or_default();
     let mut cuts = Vec::new();
     let mut openings = Vec::new();
+    let mut counts = [0usize; 2];
     for w in &witnesses {
         let cut = &page.pocket_door_cuts[w.cut_index];
         if exclusions.iter().any(|&x| overlaps(cut.outline, x))
@@ -505,8 +587,11 @@ fn recover(page: &PageScan) -> Result<Recovered, String> {
             continue;
         }
         cuts.push(cut.clone());
+        let prefix = if w.masked { MASKED_PREFIX } else { PREFIX };
+        let n = &mut counts[usize::from(w.masked)];
+        *n += 1;
         openings.push(Opening {
-            id: format!("{PREFIX}{}:{}", page.page_number, cuts.len()),
+            id: format!("{prefix}{}:{n}", page.page_number),
             page: page.page_number,
             kind: OpeningKind::Door,
             operation: "Sliding".into(),
@@ -542,18 +627,14 @@ fn route(o: &Opening) -> RoutingItem {
 }
 
 pub(crate) fn protected_cuts(page: &PageScan) -> Result<Vec<[Point; 4]>, String> {
-    Ok(recover(page)?
-        .cuts
-        .into_iter()
-        .map(|cut| cut.outline)
-        .collect())
+    PageProof::new(page).protected_cuts()
 }
 
 pub(crate) fn append(page: &mut PageScan) -> Result<(), String> {
     if page.pocket_door_cuts.is_empty() {
         return Ok(());
     }
-    let recovered = recover(page)?;
+    let recovered = recover(&PageProof::new(page))?;
     page.pocket_door_cuts = recovered.cuts;
     page.semantics
         .routing
@@ -588,7 +669,7 @@ pub(crate) fn rewind_recovery(page: &mut Cow<'_, PageScan>) -> Result<bool, Stri
         return Ok(false);
     }
     let fail = "pocket sliding door output failed source replay";
-    let expected = recover(page)?;
+    let expected = recover(&PageProof::new(page))?;
     let count = expected.openings.len();
     let opening_start = openings.len().checked_sub(count).ok_or(fail)?;
     let route_start = routing.len().checked_sub(count).ok_or(fail)?;
@@ -684,6 +765,12 @@ mod tests {
                 hardware(f, &drawn, p, &mut MAX_WORK.clone()).unwrap().len(),
                 25
             );
+            let mut masked = drawn.clone();
+            assert!(masked_hardware(f, &masked, p, &mut MAX_WORK.clone()).is_none());
+            masked[0].width = 0.;
+            assert!(masked_hardware(f, &masked, p, &mut MAX_WORK.clone()).is_some());
+            masked[2].width = 0.;
+            assert!(masked_hardware(f, &masked, p, &mut MAX_WORK.clone()).is_none());
             assert!(
                 hardware(f, &drawn, Planes { lip: 0.75, ..p }, &mut MAX_WORK.clone()).is_none()
             );

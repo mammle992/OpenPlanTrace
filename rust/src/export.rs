@@ -10,7 +10,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 mod connection_view;
-mod placement;
+#[cfg(test)]
+mod effective_tests;
+#[cfg(test)]
+mod panel_graph_tests;
+pub mod material_view;
+pub(crate) mod placement;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,12 +92,34 @@ fn wall_coverage<'a>(
 pub fn structure(scan: &Scan) -> Value {
     let pages:Vec<_>=scan.pages.iter().map(|p|{
         let extents:HashMap<_,_>=p.placement_decisions.iter().flatten().filter_map(|d|d.placement_extent.as_ref().map(|e|(d.wall_id.as_str(),e))).collect();
-        let runs:Vec<_>=p.walls.iter().map(|w|{let (iv,s)=wall_coverage(w,p.opening_evidence());
-            let mut row=json!({"id":w.id,"sourceIds":w.source_ids,"centerLine":{"start":w.start,"end":w.end},"thickness":w.thickness,"thicknessKnown":w.thickness>0.,"curve":w.curve,"body":w.body,"requiresReview":w.requires_review,"openingIds":p.opening_evidence().filter(|o|o.host_wall_ids.contains(&w.id)).map(|o|&o.id).collect::<Vec<_>>(),"openingIntervals":iv,"solidSegments":s});
+        // Each host is visited in observation order, including archived panes.
+        // Unassociated openings never cut the wall. Preserve membership
+        // semantics even for a caller supplying repeated host identifiers.
+        let mut hosted: HashMap<&str, Vec<&Opening>> = HashMap::new();
+        for opening in p.opening_evidence() {
+            for id in &opening.host_wall_ids {
+                let row=hosted.entry(id).or_default();
+                if !row.last().is_some_and(|prev| std::ptr::eq(*prev,opening)) {
+                    row.push(opening);
+                }
+            }
+        }
+        let runs=p.walls.iter().map(|w|{
+            let relevant=hosted.get(w.id.as_str()).map_or(&[][..],Vec::as_slice);
+            let (iv,spans)=wall_coverage(w,relevant.iter().copied());
+            let mut row=json!({
+                "id":w.id,"sourceIds":w.source_ids,"centerLine":{"start":w.start,"end":w.end},
+                "thickness":w.thickness,"thicknessKnown":w.thickness>0.,"curve":w.curve,
+                "body":w.body,"requiresReview":w.requires_review,
+                "openingIds":relevant.iter().map(|o|&o.id).collect::<Vec<_>>(),
+                "openingIntervals":iv,"solidSegments":spans
+            });
             if let Some(extent)=extents.get(w.id.as_str()){row["placementExtent"]=json!(extent);}
             row
         }).collect();
-        let mut page=json!({"pageNumber":p.page_number,"width":p.width,"height":p.height,"wallRuns":runs,"nodes":p.nodes,"edges":p.edges,"rooms":p.rooms,"unitsToMillimeters":p.units_to_millimeters});
+        let mut page=json!({"pageNumber":p.page_number,"width":p.width,"height":p.height,
+            "nodes":p.nodes,"edges":p.edges,"rooms":p.rooms,"unitsToMillimeters":p.units_to_millimeters});
+        page["wallRuns"]=Value::Array(runs);
         let painted:Vec<_>=p.room_annotations.iter().filter(|a|a.floor_footprint.is_some()).collect();
         if !painted.is_empty() {page["paintedFloorAreas"]=json!(painted);}
         if !p.window_panes.is_empty() {page["windowPanes"]=json!(p.window_panes);}
@@ -104,127 +131,22 @@ pub fn structure(scan: &Scan) -> Value {
     } else {
         ("openplantrace.rust.structure.v2", "SelectedPhysicalWalls")
     };
-    json!({"schemaVersion":schema,"selection":selection,"pages":pages})
+    let mut result = json!({"schemaVersion":schema,"selection":selection});
+    result["pages"] = Value::Array(pages);
+    result
 }
 pub fn placement(scan: &Scan) -> Value {
-    let with_bearing_junction_material = matches!(
-        scan.schema_version.as_str(),
-        "openplantrace.rust.scan.v48"
-            | "openplantrace.rust.scan.v49"
-            | "openplantrace.rust.scan.v50"
-            | "openplantrace.rust.scan.v51"
-            | "openplantrace.rust.scan.v52"
-            | "openplantrace.rust.scan.v53"
-            | "openplantrace.rust.scan.v54"
-            | "openplantrace.rust.scan.v55"
-    );
-    let with_enclosures = matches!(
-        scan.schema_version.as_str(),
-        "openplantrace.rust.scan.v8"
-            | "openplantrace.rust.scan.v9"
-            | "openplantrace.rust.scan.v10"
-            | "openplantrace.rust.scan.v11"
-            | "openplantrace.rust.scan.v12"
-            | "openplantrace.rust.scan.v13"
-            | "openplantrace.rust.scan.v14"
-            | "openplantrace.rust.scan.v15"
-            | "openplantrace.rust.scan.v16"
-            | "openplantrace.rust.scan.v17"
-            | "openplantrace.rust.scan.v18"
-            | "openplantrace.rust.scan.v19"
-            | "openplantrace.rust.scan.v20"
-            | "openplantrace.rust.scan.v21"
-            | "openplantrace.rust.scan.v22"
-            | "openplantrace.rust.scan.v23"
-            | "openplantrace.rust.scan.v24"
-            | "openplantrace.rust.scan.v25"
-            | "openplantrace.rust.scan.v26"
-            | "openplantrace.rust.scan.v27"
-            | "openplantrace.rust.scan.v28"
-            | "openplantrace.rust.scan.v29"
-            | "openplantrace.rust.scan.v30"
-            | "openplantrace.rust.scan.v31"
-            | "openplantrace.rust.scan.v32"
-            | "openplantrace.rust.scan.v33"
-            | "openplantrace.rust.scan.v34"
-            | "openplantrace.rust.scan.v35"
-            | "openplantrace.rust.scan.v36"
-            | "openplantrace.rust.scan.v37"
-            | "openplantrace.rust.scan.v38"
-            | "openplantrace.rust.scan.v39"
-            | "openplantrace.rust.scan.v40"
-            | "openplantrace.rust.scan.v41"
-            | "openplantrace.rust.scan.v42"
-            | "openplantrace.rust.scan.v43"
-            | "openplantrace.rust.scan.v44"
-            | "openplantrace.rust.scan.v45"
-            | "openplantrace.rust.scan.v46"
-            | "openplantrace.rust.scan.v47"
-            | "openplantrace.rust.scan.v48"
-            | "openplantrace.rust.scan.v49"
-            | "openplantrace.rust.scan.v50"
-            | "openplantrace.rust.scan.v51"
-            | "openplantrace.rust.scan.v52"
-            | "openplantrace.rust.scan.v53"
-            | "openplantrace.rust.scan.v54"
-            | "openplantrace.rust.scan.v55"
-    );
-    let (version, pages): (_, Vec<_>) = if matches!(
-        scan.schema_version.as_str(),
-        "openplantrace.rust.scan.v3"
-            | "openplantrace.rust.scan.v4"
-            | "openplantrace.rust.scan.v5"
-            | "openplantrace.rust.scan.v6"
-            | "openplantrace.rust.scan.v7"
-            | "openplantrace.rust.scan.v8"
-            | "openplantrace.rust.scan.v9"
-            | "openplantrace.rust.scan.v10"
-            | "openplantrace.rust.scan.v11"
-            | "openplantrace.rust.scan.v12"
-            | "openplantrace.rust.scan.v13"
-            | "openplantrace.rust.scan.v14"
-            | "openplantrace.rust.scan.v15"
-            | "openplantrace.rust.scan.v16"
-            | "openplantrace.rust.scan.v17"
-            | "openplantrace.rust.scan.v18"
-            | "openplantrace.rust.scan.v19"
-            | "openplantrace.rust.scan.v20"
-            | "openplantrace.rust.scan.v21"
-            | "openplantrace.rust.scan.v22"
-            | "openplantrace.rust.scan.v23"
-            | "openplantrace.rust.scan.v24"
-            | "openplantrace.rust.scan.v25"
-            | "openplantrace.rust.scan.v26"
-            | "openplantrace.rust.scan.v27"
-            | "openplantrace.rust.scan.v28"
-            | "openplantrace.rust.scan.v29"
-            | "openplantrace.rust.scan.v30"
-            | "openplantrace.rust.scan.v31"
-            | "openplantrace.rust.scan.v32"
-            | "openplantrace.rust.scan.v33"
-            | "openplantrace.rust.scan.v34"
-            | "openplantrace.rust.scan.v35"
-            | "openplantrace.rust.scan.v36"
-            | "openplantrace.rust.scan.v37"
-            | "openplantrace.rust.scan.v38"
-            | "openplantrace.rust.scan.v39"
-            | "openplantrace.rust.scan.v40"
-            | "openplantrace.rust.scan.v41"
-            | "openplantrace.rust.scan.v42"
-            | "openplantrace.rust.scan.v43"
-            | "openplantrace.rust.scan.v44"
-            | "openplantrace.rust.scan.v45"
-            | "openplantrace.rust.scan.v46"
-            | "openplantrace.rust.scan.v47"
-            | "openplantrace.rust.scan.v48"
-            | "openplantrace.rust.scan.v49"
-            | "openplantrace.rust.scan.v50"
-            | "openplantrace.rust.scan.v51"
-            | "openplantrace.rust.scan.v52"
-            | "openplantrace.rust.scan.v53"
-            | "openplantrace.rust.scan.v54"
-            | "openplantrace.rust.scan.v55"
-    ) {
+    placement_projection(scan, placement::Projection::Complete)
+}
+
+// Material-only projection is an internal presentation path. It never supplies
+// a native scan, placement readiness decision, or validation result.
+fn placement_projection(scan: &Scan, projection: placement::Projection) -> Value {
+    let _layer_cache = crate::layers::cache_wall_names();
+    let revision = native_scan_revision(&scan.schema_version).unwrap_or_default();
+    let with_bearing_junction_material = revision >= 48;
+    let with_enclosures = revision >= 8;
+    let (version, pages): (_, Vec<_>) = if revision >= 3 {
         (
             if with_enclosures {
                 "openplantrace.rust.placement.v3"
@@ -236,65 +158,24 @@ pub fn placement(scan: &Scan) -> Value {
                 .map(|p| {
                     placement::page(
                         p,
+                        projection,
                         with_enclosures,
-                        matches!(
-                            scan.schema_version.as_str(),
-                            "openplantrace.rust.scan.v32"
-                                | "openplantrace.rust.scan.v33"
-                                | "openplantrace.rust.scan.v34"
-                                | "openplantrace.rust.scan.v35"
-                                | "openplantrace.rust.scan.v36"
-                                | "openplantrace.rust.scan.v37"
-                                | "openplantrace.rust.scan.v38"
-                                | "openplantrace.rust.scan.v39"
-                                | "openplantrace.rust.scan.v40"
-                                | "openplantrace.rust.scan.v41"
-                                | "openplantrace.rust.scan.v42"
-                                | "openplantrace.rust.scan.v43"
-                                | "openplantrace.rust.scan.v44"
-                                | "openplantrace.rust.scan.v45"
-                                | "openplantrace.rust.scan.v46"
-                                | "openplantrace.rust.scan.v47"
-                                | "openplantrace.rust.scan.v48"
-                                | "openplantrace.rust.scan.v49"
-                                | "openplantrace.rust.scan.v50"
-                                | "openplantrace.rust.scan.v51"
-                                | "openplantrace.rust.scan.v52"
-                                | "openplantrace.rust.scan.v53"
-                                | "openplantrace.rust.scan.v54"
-                                | "openplantrace.rust.scan.v55"
-                        ),
-                        matches!(
-                            scan.schema_version.as_str(),
-                            "openplantrace.rust.scan.v36"
-                                | "openplantrace.rust.scan.v37"
-                                | "openplantrace.rust.scan.v38"
-                                | "openplantrace.rust.scan.v39"
-                                | "openplantrace.rust.scan.v40"
-                                | "openplantrace.rust.scan.v41"
-                                | "openplantrace.rust.scan.v42"
-                                | "openplantrace.rust.scan.v43"
-                                | "openplantrace.rust.scan.v44"
-                                | "openplantrace.rust.scan.v45"
-                                | "openplantrace.rust.scan.v46"
-                                | "openplantrace.rust.scan.v47"
-                                | "openplantrace.rust.scan.v48"
-                                | "openplantrace.rust.scan.v49"
-                                | "openplantrace.rust.scan.v50"
-                                | "openplantrace.rust.scan.v51"
-                                | "openplantrace.rust.scan.v52"
-                                | "openplantrace.rust.scan.v53"
-                                | "openplantrace.rust.scan.v54"
-                                | "openplantrace.rust.scan.v55"
-                        ),
+                        revision >= 32,
+                        revision >= 36,
                         with_bearing_junction_material,
-                        matches!(
-                            scan.schema_version.as_str(),
-                            "openplantrace.rust.scan.v52"
-                                | "openplantrace.rust.scan.v53"
-                                | "openplantrace.rust.scan.v54"
-                                | "openplantrace.rust.scan.v55"
-                        ),
+                        revision >= 52,
+                        revision >= 57,
+                        revision >= 58,
+                        revision >= 60,
+                        revision >= 61,
+                        revision >= 62,
+                        revision >= 63,
+                        revision >= 64,
+                        revision >= 65,
+                        revision >= 68,
+                        revision >= 69,
+                        revision >= 70,
+                        revision >= 72,
                     )
                 })
                 .collect(),
@@ -305,8 +186,11 @@ pub fn placement(scan: &Scan) -> Value {
             scan.pages.iter().map(placement::legacy_page).collect(),
         )
     };
-    let mut result = json!({"schemaVersion":version,"pages":pages});
-    if let Some(labels) = &scan.object_label_profile {
+    let mut result = json!({"schemaVersion":version});
+    result["pages"] = Value::Array(pages);
+    if projection == placement::Projection::Complete
+        && let Some(labels) = &scan.object_label_profile
+    {
         result["objectLabelProfile"] = json!(labels);
     }
     result
@@ -371,13 +255,21 @@ pub fn spatial(scan: &Scan, t: Option<[f64; 6]>) -> Result<Value, String> {
     }
     let mut fs = Vec::new();
     for p in &scan.pages {
-        let view = crate::placement::effective_page(p);
-        let p = &*view;
+        // Keep last-decision semantics, including a duplicate without an extent.
+        // Only measured walls need a copy; all other page evidence stays borrowed.
+        let decisions: HashMap<_, _> = p
+            .placement_decisions
+            .iter()
+            .filter(|decisions| decisions.iter().any(|d| d.placement_extent.is_some()))
+            .flatten()
+            .map(|d| (d.wall_id.as_str(), d))
+            .collect();
         let mut feature = |id: &str, kind: &str, geom: Value| {
             fs.push(json!({"type":"Feature","id":id,"properties":{"kind":kind,"pageNumber":p.page_number},"geometry":geom}))
         };
         for w in &p.walls {
-            for (i, s) in wall_coverage(w, p.opening_evidence()).1.iter().enumerate() {
+            let w = crate::placement::effective_wall(w, decisions.get(w.id.as_str()).copied());
+            for (i, s) in wall_coverage(&w, p.opening_evidence()).1.iter().enumerate() {
                 let v: Vec<_> = if let Some(c) = s.curve {
                     let n = (c.sweep.abs() / 0.05).ceil().clamp(2., 1024.) as usize;
                     (0..=n)
@@ -436,8 +328,13 @@ fn esc(s: &str) -> String {
 }
 pub fn svg(page: &PageScan, with_openings: bool) -> String {
     use std::fmt::Write as _;
-    let view = crate::placement::effective_page(page);
-    let page = &*view;
+    let decisions: HashMap<_, _> = page
+        .placement_decisions
+        .iter()
+        .filter(|decisions| decisions.iter().any(|d| d.placement_extent.is_some()))
+        .flatten()
+        .map(|d| (d.wall_id.as_str(), d))
+        .collect();
     let mut s = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\"><title>OpenPlanTrace Rust — {}</title><g fill=\"none\" stroke=\"#235b84\" stroke-linecap=\"butt\">\n",
         page.width,
@@ -449,7 +346,8 @@ pub fn svg(page: &PageScan, with_openings: bool) -> String {
         }
     );
     for w in &page.walls {
-        for span in wall_coverage(w, page.opening_evidence()).1 {
+        let w = crate::placement::effective_wall(w, decisions.get(w.id.as_str()).copied());
+        for span in wall_coverage(&w, page.opening_evidence()).1 {
             if let Some(c) = span.curve {
                 // Two finite SVG arc commands also represent a complete circle (equal endpoints).
                 let m = c.at(0.5);
@@ -512,216 +410,78 @@ pub fn validate(s: &Scan) -> Result<(), String> {
     }
     crate::pipeline::validate_layer_profile(s)?;
     crate::object_labels::validate(s)?;
-    let selected = match s.schema_version.as_str() {
-        "openplantrace.rust.scan.v1" => false,
-        "openplantrace.rust.scan.v2"
-        | "openplantrace.rust.scan.v3"
-        | "openplantrace.rust.scan.v4"
-        | "openplantrace.rust.scan.v5"
-        | "openplantrace.rust.scan.v6"
-        | "openplantrace.rust.scan.v7"
-        | "openplantrace.rust.scan.v8"
-        | "openplantrace.rust.scan.v9"
-        | "openplantrace.rust.scan.v10"
-        | "openplantrace.rust.scan.v11"
-        | "openplantrace.rust.scan.v12"
-        | "openplantrace.rust.scan.v13"
-        | "openplantrace.rust.scan.v14"
-        | "openplantrace.rust.scan.v15"
-        | "openplantrace.rust.scan.v16"
-        | "openplantrace.rust.scan.v17"
-        | "openplantrace.rust.scan.v18"
-        | "openplantrace.rust.scan.v19"
-        | "openplantrace.rust.scan.v20"
-        | "openplantrace.rust.scan.v21"
-        | "openplantrace.rust.scan.v22"
-        | "openplantrace.rust.scan.v23"
-        | "openplantrace.rust.scan.v24"
-        | "openplantrace.rust.scan.v25"
-        | "openplantrace.rust.scan.v26"
-        | "openplantrace.rust.scan.v27"
-        | "openplantrace.rust.scan.v28"
-        | "openplantrace.rust.scan.v29"
-        | "openplantrace.rust.scan.v30"
-        | "openplantrace.rust.scan.v31"
-        | "openplantrace.rust.scan.v32"
-        | "openplantrace.rust.scan.v33"
-        | "openplantrace.rust.scan.v34"
-        | "openplantrace.rust.scan.v35"
-        | "openplantrace.rust.scan.v36"
-        | "openplantrace.rust.scan.v37"
-        | "openplantrace.rust.scan.v38"
-        | "openplantrace.rust.scan.v39"
-        | "openplantrace.rust.scan.v40"
-        | "openplantrace.rust.scan.v41"
-        | "openplantrace.rust.scan.v42"
-        | "openplantrace.rust.scan.v43"
-        | "openplantrace.rust.scan.v44"
-        | "openplantrace.rust.scan.v45"
-        | "openplantrace.rust.scan.v46"
-        | "openplantrace.rust.scan.v47"
-        | "openplantrace.rust.scan.v48"
-        | "openplantrace.rust.scan.v49"
-        | "openplantrace.rust.scan.v50"
-        | "openplantrace.rust.scan.v51"
-        | "openplantrace.rust.scan.v52"
-        | "openplantrace.rust.scan.v53"
-        | "openplantrace.rust.scan.v54"
-        | "openplantrace.rust.scan.v55" => true,
-        _ => return Err("unsupported native scan schema".into()),
-    };
+    let revision =
+        native_scan_revision(&s.schema_version).ok_or("unsupported native scan schema")?;
+    let selected = revision >= 2;
     if s.pages.is_empty() {
         return Err("unsupported or empty native scan".into());
     }
     let mut pages = HashSet::new();
-    let pane_schema = matches!(
-        s.schema_version.as_str(),
-        "openplantrace.rust.scan.v25"
-            | "openplantrace.rust.scan.v26"
-            | "openplantrace.rust.scan.v27"
-            | "openplantrace.rust.scan.v28"
-            | "openplantrace.rust.scan.v29"
-            | "openplantrace.rust.scan.v30"
-            | "openplantrace.rust.scan.v31"
-            | "openplantrace.rust.scan.v32"
-            | "openplantrace.rust.scan.v33"
-            | "openplantrace.rust.scan.v34"
-            | "openplantrace.rust.scan.v35"
-            | "openplantrace.rust.scan.v36"
-            | "openplantrace.rust.scan.v37"
-            | "openplantrace.rust.scan.v38"
-            | "openplantrace.rust.scan.v39"
-            | "openplantrace.rust.scan.v40"
-            | "openplantrace.rust.scan.v41"
-            | "openplantrace.rust.scan.v42"
-            | "openplantrace.rust.scan.v43"
-            | "openplantrace.rust.scan.v44"
-            | "openplantrace.rust.scan.v45"
-            | "openplantrace.rust.scan.v46"
-            | "openplantrace.rust.scan.v47"
-            | "openplantrace.rust.scan.v48"
-            | "openplantrace.rust.scan.v49"
-            | "openplantrace.rust.scan.v50"
-            | "openplantrace.rust.scan.v51"
-            | "openplantrace.rust.scan.v52"
-            | "openplantrace.rust.scan.v53"
-            | "openplantrace.rust.scan.v54"
-            | "openplantrace.rust.scan.v55"
-    );
-    let composite_schema = matches!(
-        s.schema_version.as_str(),
-        "openplantrace.rust.scan.v26"
-            | "openplantrace.rust.scan.v27"
-            | "openplantrace.rust.scan.v28"
-            | "openplantrace.rust.scan.v29"
-            | "openplantrace.rust.scan.v30"
-            | "openplantrace.rust.scan.v31"
-            | "openplantrace.rust.scan.v32"
-            | "openplantrace.rust.scan.v33"
-            | "openplantrace.rust.scan.v34"
-            | "openplantrace.rust.scan.v35"
-            | "openplantrace.rust.scan.v36"
-            | "openplantrace.rust.scan.v37"
-            | "openplantrace.rust.scan.v38"
-            | "openplantrace.rust.scan.v39"
-            | "openplantrace.rust.scan.v40"
-            | "openplantrace.rust.scan.v41"
-            | "openplantrace.rust.scan.v42"
-            | "openplantrace.rust.scan.v43"
-            | "openplantrace.rust.scan.v44"
-            | "openplantrace.rust.scan.v45"
-            | "openplantrace.rust.scan.v46"
-            | "openplantrace.rust.scan.v47"
-            | "openplantrace.rust.scan.v48"
-            | "openplantrace.rust.scan.v49"
-            | "openplantrace.rust.scan.v50"
-            | "openplantrace.rust.scan.v51"
-            | "openplantrace.rust.scan.v52"
-            | "openplantrace.rust.scan.v53"
-            | "openplantrace.rust.scan.v54"
-            | "openplantrace.rust.scan.v55"
-    );
-    let frame_schema = matches!(
-        s.schema_version.as_str(),
-        "openplantrace.rust.scan.v27"
-            | "openplantrace.rust.scan.v28"
-            | "openplantrace.rust.scan.v29"
-            | "openplantrace.rust.scan.v30"
-            | "openplantrace.rust.scan.v31"
-            | "openplantrace.rust.scan.v32"
-            | "openplantrace.rust.scan.v33"
-            | "openplantrace.rust.scan.v34"
-            | "openplantrace.rust.scan.v35"
-            | "openplantrace.rust.scan.v36"
-            | "openplantrace.rust.scan.v37"
-            | "openplantrace.rust.scan.v38"
-            | "openplantrace.rust.scan.v39"
-            | "openplantrace.rust.scan.v40"
-            | "openplantrace.rust.scan.v41"
-            | "openplantrace.rust.scan.v42"
-            | "openplantrace.rust.scan.v43"
-            | "openplantrace.rust.scan.v44"
-            | "openplantrace.rust.scan.v45"
-            | "openplantrace.rust.scan.v46"
-            | "openplantrace.rust.scan.v47"
-            | "openplantrace.rust.scan.v48"
-            | "openplantrace.rust.scan.v49"
-            | "openplantrace.rust.scan.v50"
-            | "openplantrace.rust.scan.v51"
-            | "openplantrace.rust.scan.v52"
-            | "openplantrace.rust.scan.v53"
-            | "openplantrace.rust.scan.v54"
-            | "openplantrace.rust.scan.v55"
-    );
-    let short_partition_batt_piers = s.schema_version == "openplantrace.rust.scan.v55";
-    let junction_batt_schema =
-        short_partition_batt_piers || s.schema_version == "openplantrace.rust.scan.v54";
-    let outlined_batt_schema =
-        junction_batt_schema || s.schema_version == "openplantrace.rust.scan.v53";
-    let native_portal_schema =
-        outlined_batt_schema || s.schema_version == "openplantrace.rust.scan.v52";
-    let native_stock_schema =
-        native_portal_schema || s.schema_version == "openplantrace.rust.scan.v51";
-    let local_authored_scope =
-        native_stock_schema || s.schema_version == "openplantrace.rust.scan.v50";
-    let signed_source_schema =
-        local_authored_scope || s.schema_version == "openplantrace.rust.scan.v49";
-    let current_graph_schema =
-        signed_source_schema || s.schema_version == "openplantrace.rust.scan.v48";
-    let connected_wall_stock_schema =
-        current_graph_schema || s.schema_version == "openplantrace.rust.scan.v47";
-    let source_review_schema =
-        connected_wall_stock_schema || s.schema_version == "openplantrace.rust.scan.v46";
-    let joined_stock_schema =
-        source_review_schema || s.schema_version == "openplantrace.rust.scan.v45";
-    let detailed_stock_schema =
-        joined_stock_schema || s.schema_version == "openplantrace.rust.scan.v44";
-    let north_facade_schema =
-        detailed_stock_schema || s.schema_version == "openplantrace.rust.scan.v43";
-    let facade_stock_schema =
-        north_facade_schema || s.schema_version == "openplantrace.rust.scan.v42";
-    let connected_stock_schema =
-        facade_stock_schema || s.schema_version == "openplantrace.rust.scan.v41";
-    let terminal_stock_schema =
-        connected_stock_schema || s.schema_version == "openplantrace.rust.scan.v40";
-    let late_opening_schema =
-        terminal_stock_schema || s.schema_version == "openplantrace.rust.scan.v39";
-    let raster_continuation_schema =
-        late_opening_schema || s.schema_version == "openplantrace.rust.scan.v38";
-    let bounded_raster_schema =
-        raster_continuation_schema || s.schema_version == "openplantrace.rust.scan.v37";
-    let double_inset_schema =
-        bounded_raster_schema || s.schema_version == "openplantrace.rust.scan.v36";
-    let rough_glazing_schema =
-        double_inset_schema || s.schema_version == "openplantrace.rust.scan.v35";
-    let contacts_schema = rough_glazing_schema || s.schema_version == "openplantrace.rust.scan.v34";
-    let contextual_schema = contacts_schema || s.schema_version == "openplantrace.rust.scan.v33";
-    let paint_remainders = contextual_schema || s.schema_version == "openplantrace.rust.scan.v32";
-    let mitre_stock = paint_remainders || s.schema_version == "openplantrace.rust.scan.v31";
-    let painted_runs = mitre_stock || s.schema_version == "openplantrace.rust.scan.v30";
-    let exterior_piers = painted_runs || s.schema_version == "openplantrace.rust.scan.v29";
-    let bounded_cores = exterior_piers || s.schema_version == "openplantrace.rust.scan.v28";
+    let pane_schema = revision >= 25;
+    let composite_schema = revision >= 26;
+    let frame_schema = revision >= 27;
+    let panel_layout_schema = revision >= 56;
+    let short_partition_batt_piers = revision >= 55;
+    let junction_batt_schema = revision >= 54;
+    let outlined_batt_schema = revision >= 53;
+    let native_portal_schema = revision >= 52;
+    let native_stock_schema = revision >= 51;
+    let local_authored_scope = revision >= 50;
+    let signed_source_schema = revision >= 49;
+    let current_graph_schema = revision >= 48;
+    let connected_wall_stock_schema = revision >= 47;
+    let source_review_schema = revision >= 46;
+    let joined_stock_schema = revision >= 45;
+    let detailed_stock_schema = revision >= 44;
+    let north_facade_schema = revision >= 43;
+    let facade_stock_schema = revision >= 42;
+    let connected_stock_schema = revision >= 41;
+    let terminal_stock_schema = revision >= 40;
+    let late_opening_schema = revision >= 39;
+    let raster_continuation_schema = revision >= 38;
+    let bounded_raster_schema = revision >= 37;
+    let double_inset_schema = revision >= 36;
+    let rough_glazing_schema = revision >= 35;
+    let contacts_schema = revision >= 34;
+    let contextual_schema = revision >= 33;
+    let paint_remainders = revision >= 32;
+    let mitre_stock = revision >= 31;
+    let painted_runs = revision >= 30;
+    let exterior_piers = revision >= 29;
+    let bounded_cores = revision >= 28;
+    let mut remaining = crate::input::raster::DOCUMENT_SAMPLE_LIMIT;
+    let _layer_cache = crate::layers::cache_wall_names();
     for page in &s.pages {
+        let panel_layout = if panel_layout_schema {
+            crate::placement::panel_layout::Layout::derive_for_revision(
+                page.page_number,
+                &page.primitives,
+                page.width,
+                page.height,
+                page.pdf_input.as_ref(),
+                revision,
+            )
+        } else {
+            None
+        };
+        if let Some(layout) = &panel_layout {
+            layout.validate(page)?;
+        } else if crate::placement::panel_layout::claims_panel_placement(page) {
+            return Err("precast panels lack source evidence or require scan v56".into());
+        }
+        // Reconstruct the entire network from the retained source, even if
+        // all of its placement decisions have been removed from the packet.
+        let paired = if revision >= 74 && panel_layout.is_none() {
+            crate::placement::courses::Network::derive(
+                page.page_number, &page.primitives, page.width, page.height, page.pdf_input.as_ref()
+            )
+        } else { None };
+        if let Some(network) = &paired {
+            network.validate(page)?;
+        } else if crate::placement::courses::claims(page) {
+            return Err("unproven paired wall layout or older scan revision".into());
+        }
+        let specialized = panel_layout.is_some() || paired.is_some();
         if junction_batt_schema {
             crate::input::partition_batt_fragments::validate(page, short_partition_batt_piers)?;
         } else if !page.partition_batt_fragments.is_empty()
@@ -751,6 +511,71 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             return Err("authored pocket sliding doors require scan v46 or newer".into());
         }
         let mut pre_continuations = std::borrow::Cow::Borrowed(page);
+        // Late frame adjustments run after the exterior pass. Restore their
+        // inputs in reverse order before checking the archived wall decisions.
+        if revision < 69
+            && page
+                .pdf_input
+                .as_ref()
+                .is_some_and(|i| !i.pixel_swings.is_empty() || !i.raster_cased_windows.is_empty())
+        {
+            return Err("local raster opening evidence requires native scan v69".into());
+        }
+        if revision < 69
+            && page
+                .finish_visibility
+                .as_ref()
+                .is_some_and(|p| !p.neutral_strip_ids.is_empty())
+        {
+            return Err("visible gray strips require native scan v69".into());
+        }
+        if revision < 71 && page.finish_visibility.as_ref().is_some_and(|v| !v.visible_panels.is_empty()) {
+            return Err("visible wall sections require native scan v71".into());
+        }
+        crate::placement::recovery::rewind_version(&mut pre_continuations, revision >= 71 && !specialized, revision >= 72)?;
+        crate::openings::pixel_windows::rewind(&mut pre_continuations, revision >= 69)?;
+        crate::openings::pixel_swings::rewind(&mut pre_continuations, revision >= 69)?;
+        crate::placement::axis_resolution::rewind(&mut pre_continuations, revision >= 69)?;
+        crate::placement::composite_stock::closure::rewind(&mut pre_continuations, revision >= 69)?;
+        crate::placement::frame_turns::rewind(&mut pre_continuations, revision >= 70)?;
+        crate::placement::frame_piers::rewind(
+            &mut pre_continuations,
+            revision >= 69,
+            revision >= 70,
+        )?;
+        crate::openings::bypass::rewind(&mut pre_continuations, revision >= 70)?;
+        crate::openings::capped_layered::rewind(&mut pre_continuations, revision >= 70)?;
+        crate::openings::composite_swing::rewind(&mut pre_continuations, revision >= 68)?;
+        crate::placement::frame_axis::rewind(&mut pre_continuations, revision >= 64)?;
+        crate::placement::pixel_glazing::rewind(&mut pre_continuations, revision >= 65)?;
+        crate::placement::raster_adaptive::rewind(&mut pre_continuations, revision >= 64)?;
+        crate::placement::outline_stock::rewind(
+            &mut pre_continuations,
+            revision >= 64,
+            revision >= 65,
+        )?;
+        crate::placement::adaptive_faces::rewind(&mut pre_continuations, revision)?;
+        crate::placement::composite_stock::rewind(&mut pre_continuations, revision)?;
+        crate::placement::rail_stock::rewind(&mut pre_continuations, revision >= 67)?;
+        crate::placement::stud_returns::rewind(&mut pre_continuations, revision >= 67)?;
+        crate::placement::framed_stock::rewind(&mut pre_continuations, revision >= 66)?;
+        crate::placement::visible_stock::rewind(&mut pre_continuations, revision >= 66)?;
+        crate::placement::dark_stock::rewind(
+            &mut pre_continuations,
+            revision >= 64,
+            revision >= 66,
+        )?;
+        crate::placement::raster_parallel::rewind(&mut pre_continuations, revision >= 63)?;
+        crate::placement::native_sections::rewind(&mut pre_continuations, revision >= 63)?;
+        crate::placement::interior_returns::rewind(&mut pre_continuations, revision >= 63)?;
+        crate::placement::painted_continuations::rewind(&mut pre_continuations, revision >= 62)?;
+        crate::placement::grouped_hosts::sliding::rewind(&mut pre_continuations, revision >= 62)?;
+        crate::placement::grouped_hosts::short::rewind(&mut pre_continuations, revision >= 61)?;
+        crate::placement::slider::rewind(&mut pre_continuations, revision >= 62)?;
+        crate::openings::batt_window_frames::pocket::rewind(
+            &mut pre_continuations,
+            revision >= 61,
+        )?;
         crate::openings::pocket_sliding::short_chase::rewind_recovery(
             &mut pre_continuations,
             native_portal_schema,
@@ -803,6 +628,8 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         let pre_raster_doors = crate::placement::raster_hinged_doors::before_replay(
             &pre_raster_stocks,
             late_opening_schema,
+            revision >= 62,
+            revision >= 63,
         )?;
         let physical_page = pre_raster_doors.as_ref();
         let _page_profile = crate::stage_profile::page("validate_page", physical_page.page_number);
@@ -824,6 +651,23 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         // The saved physical page remains live for comparison. Within the
         // reverse exterior passes, reuse the first owned working page.
         let mut before_piers = std::borrow::Cow::Borrowed(physical_page);
+        let grouped_frames = crate::placement::grouped_hosts::rewind(&mut before_piers)?;
+        if crate::placement::structural_faces::split::rewind(&mut before_piers)? && revision < 61 {
+            return Err("split insulated partitions require scan v61 or newer".into());
+        }
+        let measured_flanks = crate::placement::measured_flanks::rewind(&mut before_piers)?;
+        let structural_decisions = physical_page.placement_decisions.iter().flatten().any(|d| {
+            use crate::placement::WallReason::*;
+            matches!(
+                d.reason,
+                SourceBoundedInsulatedPartition
+                    | SourceBoundedMeasuredFlank
+                    | SourceBoundedGroupedFrame
+            )
+        });
+        if revision < 60 && (structural_decisions || measured_flanks || grouped_frames) {
+            return Err("measured structural placement requires scan v60 or newer".into());
+        }
         let batt_windows = crate::openings::batt_window_frames::rewind(&mut before_piers)?;
         if !outlined_batt_schema && batt_windows {
             return Err("batt window frames require scan v53 or newer".into());
@@ -943,9 +787,10 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                             | crate::placement::WallReason::SourceBoundedExteriorLining
                     )
                 }));
-        let replay_late_selection = replay_vector_selection
-            || (contextual_schema && crate::placement::has_bounded_wall_context(physical_page));
-        let evidence = if pane_schema {
+        let replay_late_selection = !specialized && (structural_decisions
+            || replay_vector_selection
+            || (contextual_schema && crate::placement::has_bounded_wall_context(physical_page)));
+        let mut evidence = if pane_schema {
             let observed = crate::windows::retained_window_observations(&before_piers)?;
             if !replay_late_selection {
                 crate::windows::validate_window_units(
@@ -953,6 +798,7 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                     &observed,
                     composite_schema,
                     frame_schema,
+                    revision >= 66,
                 )?;
             }
             observed
@@ -974,117 +820,10 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         {
             return Err("invalid page identity, dimensions or calibration".into());
         }
-        if !p.material_tiles.is_empty()
-            && !matches!(
-                s.schema_version.as_str(),
-                "openplantrace.rust.scan.v5"
-                    | "openplantrace.rust.scan.v6"
-                    | "openplantrace.rust.scan.v7"
-                    | "openplantrace.rust.scan.v8"
-                    | "openplantrace.rust.scan.v9"
-                    | "openplantrace.rust.scan.v10"
-                    | "openplantrace.rust.scan.v11"
-                    | "openplantrace.rust.scan.v12"
-                    | "openplantrace.rust.scan.v13"
-                    | "openplantrace.rust.scan.v14"
-                    | "openplantrace.rust.scan.v15"
-                    | "openplantrace.rust.scan.v16"
-                    | "openplantrace.rust.scan.v17"
-                    | "openplantrace.rust.scan.v18"
-                    | "openplantrace.rust.scan.v19"
-                    | "openplantrace.rust.scan.v20"
-                    | "openplantrace.rust.scan.v21"
-                    | "openplantrace.rust.scan.v22"
-                    | "openplantrace.rust.scan.v23"
-                    | "openplantrace.rust.scan.v24"
-                    | "openplantrace.rust.scan.v25"
-                    | "openplantrace.rust.scan.v26"
-                    | "openplantrace.rust.scan.v27"
-                    | "openplantrace.rust.scan.v28"
-                    | "openplantrace.rust.scan.v29"
-                    | "openplantrace.rust.scan.v30"
-                    | "openplantrace.rust.scan.v31"
-                    | "openplantrace.rust.scan.v32"
-                    | "openplantrace.rust.scan.v33"
-                    | "openplantrace.rust.scan.v34"
-                    | "openplantrace.rust.scan.v35"
-                    | "openplantrace.rust.scan.v36"
-                    | "openplantrace.rust.scan.v37"
-                    | "openplantrace.rust.scan.v38"
-                    | "openplantrace.rust.scan.v39"
-                    | "openplantrace.rust.scan.v40"
-                    | "openplantrace.rust.scan.v41"
-                    | "openplantrace.rust.scan.v42"
-                    | "openplantrace.rust.scan.v43"
-                    | "openplantrace.rust.scan.v44"
-                    | "openplantrace.rust.scan.v45"
-                    | "openplantrace.rust.scan.v46"
-                    | "openplantrace.rust.scan.v47"
-                    | "openplantrace.rust.scan.v48"
-                    | "openplantrace.rust.scan.v49"
-                    | "openplantrace.rust.scan.v50"
-                    | "openplantrace.rust.scan.v51"
-                    | "openplantrace.rust.scan.v52"
-                    | "openplantrace.rust.scan.v53"
-                    | "openplantrace.rust.scan.v54"
-                    | "openplantrace.rust.scan.v55"
-            )
-        {
+        if !p.material_tiles.is_empty() && revision < 5 {
             return Err("material tile evidence requires scan v5 or newer".into());
         }
-        let uses_paint = matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v6"
-                | "openplantrace.rust.scan.v7"
-                | "openplantrace.rust.scan.v8"
-                | "openplantrace.rust.scan.v9"
-                | "openplantrace.rust.scan.v10"
-                | "openplantrace.rust.scan.v11"
-                | "openplantrace.rust.scan.v12"
-                | "openplantrace.rust.scan.v13"
-                | "openplantrace.rust.scan.v14"
-                | "openplantrace.rust.scan.v15"
-                | "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        );
+        let uses_paint = revision >= 6;
         if uses_paint && p.placement_paint_ids.is_none() {
             return Err("missing placement paint inventory".into());
         }
@@ -1096,175 +835,31 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 "placement paint and recovered jamb evidence require scan v6 or newer".into(),
             );
         }
-        if !matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v8"
-                | "openplantrace.rust.scan.v9"
-                | "openplantrace.rust.scan.v10"
-                | "openplantrace.rust.scan.v11"
-                | "openplantrace.rust.scan.v12"
-                | "openplantrace.rust.scan.v13"
-                | "openplantrace.rust.scan.v14"
-                | "openplantrace.rust.scan.v15"
-                | "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) && p.walls.iter().any(crate::placement::stroked::is_recovered)
-        {
+        if revision < 8 && p.walls.iter().any(crate::placement::stroked::is_recovered) {
             return Err("recovered stroke-pair walls require scan v8 or newer".into());
         }
-        if !matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v7"
-                | "openplantrace.rust.scan.v8"
-                | "openplantrace.rust.scan.v9"
-                | "openplantrace.rust.scan.v10"
-                | "openplantrace.rust.scan.v11"
-                | "openplantrace.rust.scan.v12"
-                | "openplantrace.rust.scan.v13"
-                | "openplantrace.rust.scan.v14"
-                | "openplantrace.rust.scan.v15"
-                | "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) && p
-            .primitives
-            .iter()
-            .any(|primitive| primitive.stroke_width.is_some())
+        if revision < 7
+            && p.primitives
+                .iter()
+                .any(|primitive| primitive.stroke_width.is_some())
         {
             return Err("source stroke widths require scan v7 or newer".into());
         }
         if let Some(info) = &p.pdf_input {
-            let revision = match s.schema_version.as_str() {
-                "openplantrace.rust.scan.v9" => 0,
-                "openplantrace.rust.scan.v10"
-                | "openplantrace.rust.scan.v11"
-                | "openplantrace.rust.scan.v12"
-                | "openplantrace.rust.scan.v13"
-                | "openplantrace.rust.scan.v14"
-                | "openplantrace.rust.scan.v15"
-                | "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55" => 1,
-                _ => return Err("automatic PDF metadata requires scan v9 or newer".into()),
+            let expected_analysis = match revision {
+                1..=8 => return Err("automatic PDF metadata requires scan v9 or newer".into()),
+                9 => 0,
+                57.. if info.route == crate::input::raster::PdfRoute::Mixed => 2,
+                _ => 1,
             };
-            if info.analysis_revision != revision {
+            if info.analysis_revision != expected_analysis
+                || (revision < 72 && info.mask_quarter_turns != 0) {
                 return Err("raster evidence revision disagrees with scan schema".into());
             }
             if !bounded_raster_schema && !info.raster_course_receipts.is_empty() {
                 return Err("bounded raster courses require scan v37 or newer".into());
             }
+            crate::input::raster::charge_evidence(&mut remaining, p.page_number, info)?;
             crate::input::raster::validate(info, &p.primitives, p.width, p.height)?;
         } else if p.primitives.iter().any(|p| p.id.starts_with("raster:"))
             || p.walls.iter().any(crate::placement::raster::is_raster)
@@ -1279,145 +874,61 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         )?;
         let primitives_by_id: HashMap<_, _> =
             p.primitives.iter().map(|p| (p.id.as_str(), p)).collect();
-        let physical = matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v14"
-                | "openplantrace.rust.scan.v15"
-                | "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        );
-        if !matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v15"
-                | "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) && p.placement_decisions.iter().flatten().any(|d| {
-            matches!(
-                d.reason,
-                crate::placement::WallReason::SourceBoundedPaintedJunctionSpan
-            )
-        }) {
+        let physical = revision >= 14;
+        if revision < 15
+            && p.placement_decisions.iter().flatten().any(|d| {
+                matches!(
+                    d.reason,
+                    crate::placement::WallReason::SourceBoundedPaintedJunctionSpan
+                )
+            })
+        {
             return Err("source-bounded painted junction spans require scan v15 or newer".into());
         }
-        if matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) {
+        if revision >= 16 {
+            if revision < 67
+                && p.finish_visibility
+                    .as_ref()
+                    .is_some_and(|v| !v.composite_paint_ids.is_empty())
+            {
+                return Err("composite paint requires scan v67 or newer".into());
+            }
+            if revision < 66
+                && p.finish_visibility.as_ref().is_some_and(|v| {
+                    !v.dark_stock_remainders.is_empty()
+                        || v.dark_stock_ids.iter().any(|id| {
+                            primitives_by_id
+                                .get(id.as_str())
+                                .is_some_and(|s| s.layer.is_none())
+                        })
+                })
+            {
+                return Err("trimmed and layerless stock require scan v66 or newer".into());
+            }
+            if revision < 64
+                && p.finish_visibility
+                    .as_ref()
+                    .is_some_and(|v| !v.dark_stock_ids.is_empty() || !v.broad_strokes.is_empty())
+            {
+                return Err(
+                    "visible structural fills and stroke intervals require scan v64 or newer"
+                        .into(),
+                );
+            }
+            if revision < 65
+                && p.finish_visibility
+                    .as_ref()
+                    .is_some_and(|f| f.receipts.iter().any(|r| r.is_batt_triangle()))
+            {
+                return Err("triangular insulation turns require scan v65 or newer".into());
+            }
+            if revision < 70
+                && p.finish_visibility
+                    .as_ref()
+                    .is_some_and(|v| !v.local_pens.is_empty())
+            {
+                return Err("local stroke visibility requires native scan v70".into());
+            }
             crate::finish_visibility::validate(p)?;
         } else if p.finish_visibility.is_some()
             || p.placement_decisions.iter().flatten().any(|d| {
@@ -1498,6 +1009,7 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         } else if !p.placement_contact_paint.is_empty() {
             return Err("contact paint evidence requires scan v34 or newer".into());
         }
+        let observed = crate::placement::observation_page(p);
         if physical {
             crate::pipeline::validate_polygon_sources(
                 &p.primitives,
@@ -1505,7 +1017,7 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                     .as_deref()
                     .ok_or("missing polygon paint inventory")?,
             )?;
-            crate::openings::validate_physical_jambs(p)?;
+            crate::openings::validate_physical_jambs(p, &observed, revision)?;
         } else if p.placement_polygon_paint_ids.is_some()
             || p.openings.iter().any(|o| o.physical_jambs.is_some())
             || p.placement_decisions.iter().flatten().any(|d| {
@@ -1517,139 +1029,28 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 "physical jamb and bounded placement evidence require scan v14 or newer".into(),
             );
         }
-        if matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) {
+        if revision >= 20 {
             crate::openings::validate_paired_gap_openings(p)?;
         }
-        if s.schema_version == "openplantrace.rust.scan.v21" {
+        if revision == 21 {
             crate::openings::validate_exterior_window_frames(
                 p,
                 crate::placement::authored_scope::legacy(p),
             )?;
-        } else if !matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) && p
-            .openings
-            .iter()
-            .any(|o| o.evidence == crate::model::OpeningEvidence::ExteriorFrameGap)
+        } else if revision < 22
+            && p.openings
+                .iter()
+                .any(|o| o.evidence == crate::model::OpeningEvidence::ExteriorFrameGap)
         {
             return Err("exterior frame gaps require scan v21 or newer".into());
         }
-        if !matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) && p
-            .openings
-            .iter()
-            .any(|o| o.evidence == OpeningEvidence::AuthoredInteriorGap)
+        if revision < 22
+            && p.openings
+                .iter()
+                .any(|o| o.evidence == OpeningEvidence::AuthoredInteriorGap)
         {
             return Err("authored interior door gaps require scan v22 or newer".into());
         }
-        let observed = crate::placement::observation_page(p);
         let w: HashMap<_, _> = p.walls.iter().map(|w| (&w.id, w)).collect();
         let o: HashMap<_, _> = p.openings.iter().map(|o| (&o.id, o)).collect();
         let rm: HashSet<_> = p.rooms.iter().map(|r| &r.id).collect();
@@ -1798,10 +1199,31 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             {
                 return Err(format!("invalid opening {}", v.id));
             }
+            // Full cased frames carry four rail strokes, two closed
+            // contours and two independent stud caps. Replay their actual
+            // positions even when neither flank was placed.
+            if revision >= 68
+                && v.evidence == OpeningEvidence::ExplicitWindowFrame
+                && (v.source_ids.len() == 8 || v.id.contains(":stud-window:"))
+                && !crate::openings::cased_studs::measured(v, &primitives_by_id, w[&v.host_wall_id])
+            {
+                return Err(format!("inconsistent measured casing for {}", v.id));
+            }
             if selected && v.evidence == OpeningEvidence::FiniteJambSwing {
                 let host = w[&v.host_wall_id];
+                // The physical cut can follow a different measured frame
+                // axis. Its archived observation must still fit the host.
+                let cut = match &v.physical_jambs {
+                    Some(proof)
+                        if (revision >= 59 && proof.revision == 2)
+                            || (revision >= 60 && proof.revision == 3) =>
+                    {
+                        [proof.original_start, proof.original_end]
+                    }
+                    _ => [v.start, v.end],
+                };
                 if host.curve.is_some()
-                    || [v.start, v.end]
+                    || cut
                         .iter()
                         .any(|&p| on_segment(p, host.start, host.end).0.distance(p) > 1e-5)
                 {
@@ -1827,7 +1249,7 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 || !e.opening_ids.iter().all(|id| {
                     o.get(id).is_some_and(|opening| {
                         !selected
-                            || opening.evidence == OpeningEvidence::WallGapSwing
+                            || matches!(opening.evidence, OpeningEvidence::WallGapSwing | OpeningEvidence::PairedWallGap)
                             || opening.host_wall_ids.iter().any(|h| e.wall_ids.contains(h))
                     })
                 })
@@ -1937,54 +1359,8 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         }
         crate::objects::validate_geometry(
             &observed,
-            matches!(
-                s.schema_version.as_str(),
-                "openplantrace.rust.scan.v11"
-                    | "openplantrace.rust.scan.v12"
-                    | "openplantrace.rust.scan.v13"
-                    | "openplantrace.rust.scan.v14"
-                    | "openplantrace.rust.scan.v15"
-                    | "openplantrace.rust.scan.v16"
-                    | "openplantrace.rust.scan.v17"
-                    | "openplantrace.rust.scan.v18"
-                    | "openplantrace.rust.scan.v19"
-                    | "openplantrace.rust.scan.v20"
-                    | "openplantrace.rust.scan.v21"
-                    | "openplantrace.rust.scan.v22"
-                    | "openplantrace.rust.scan.v23"
-                    | "openplantrace.rust.scan.v24"
-                    | "openplantrace.rust.scan.v25"
-                    | "openplantrace.rust.scan.v26"
-                    | "openplantrace.rust.scan.v27"
-                    | "openplantrace.rust.scan.v28"
-                    | "openplantrace.rust.scan.v29"
-                    | "openplantrace.rust.scan.v30"
-                    | "openplantrace.rust.scan.v31"
-                    | "openplantrace.rust.scan.v32"
-                    | "openplantrace.rust.scan.v33"
-                    | "openplantrace.rust.scan.v34"
-                    | "openplantrace.rust.scan.v35"
-                    | "openplantrace.rust.scan.v36"
-                    | "openplantrace.rust.scan.v37"
-                    | "openplantrace.rust.scan.v38"
-                    | "openplantrace.rust.scan.v39"
-                    | "openplantrace.rust.scan.v40"
-                    | "openplantrace.rust.scan.v41"
-                    | "openplantrace.rust.scan.v42"
-                    | "openplantrace.rust.scan.v43"
-                    | "openplantrace.rust.scan.v44"
-                    | "openplantrace.rust.scan.v45"
-                    | "openplantrace.rust.scan.v46"
-                    | "openplantrace.rust.scan.v47"
-                    | "openplantrace.rust.scan.v48"
-                    | "openplantrace.rust.scan.v49"
-                    | "openplantrace.rust.scan.v50"
-                    | "openplantrace.rust.scan.v51"
-                    | "openplantrace.rust.scan.v52"
-                    | "openplantrace.rust.scan.v53"
-                    | "openplantrace.rust.scan.v54"
-                    | "openplantrace.rust.scan.v55"
-            ),
+            revision >= 11,
+            s.object_label_profile.is_none(),
         )?;
         for v in &p.objects {
             if let Some(foot) = &v.footprint {
@@ -2027,6 +1403,7 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         for g in &p.object_groups {
             if g.member_ids.is_empty()
                 || (g.member_ids.len() < 2 && g.profile_signature.is_none())
+                || g.member_ids.iter().collect::<HashSet<_>>().len() != g.member_ids.len()
                 || !g.member_ids.iter().all(|id| objects.contains(id))
             {
                 return Err("invalid object group".into());
@@ -2064,83 +1441,46 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         {
             return Err("invalid calibration evidence".into());
         }
-        crate::integrity::check(physical_page)?;
+        if revision >= 58 {
+            crate::openings::exterior_swing::validate_observations(physical_page)?;
+        }
+        // The reverse passes restore walls and openings, retaining the same
+        // primitive inventory. Reuse the checked source index for integrity.
+        crate::integrity::check_with_sources(physical_page, &primitives_by_id)?;
+        drop(primitives_by_id);
+        drop(observed);
         validation_stage.next("validate_placement_and_enclosures_replay");
-        let base_selection = if replay_late_selection {
-            let mut early = p.clone();
-            early.placement_decisions = Some(if local_authored_scope {
-                crate::placement::select_scan_v50(p)?
+        if replay_late_selection {
+            let early_decisions = if local_authored_scope {
+                crate::placement::select_local(p, revision)?
             } else {
                 crate::placement::select(p)?
-            });
+            };
+            // The restored pane inventory is often already owned. Reuse it
+            // for the early pass while keeping the saved decisions immutable.
+            evidence.to_mut().placement_decisions = Some(early_decisions);
             crate::windows::validate_window_units(
                 &before_piers,
-                &early,
+                &evidence,
                 composite_schema,
                 frame_schema,
+                revision >= 66,
             )?;
-            Some(early)
-        } else {
-            None
-        };
-        match s.schema_version.as_str() {
-            "openplantrace.rust.scan.v3" => crate::placement::validate_preview4(p)?,
-            "openplantrace.rust.scan.v4" => crate::placement::validate_preview5(p)?,
-            "openplantrace.rust.scan.v5" => crate::placement::validate_preview6(p)?,
-            "openplantrace.rust.scan.v6" => crate::placement::validate_preview7(p)?,
-            "openplantrace.rust.scan.v7" => crate::placement::validate_preview8(p)?,
-            "openplantrace.rust.scan.v8"
-            | "openplantrace.rust.scan.v9"
-            | "openplantrace.rust.scan.v10"
-            | "openplantrace.rust.scan.v11"
-            | "openplantrace.rust.scan.v12"
-            | "openplantrace.rust.scan.v13"
-            | "openplantrace.rust.scan.v14"
-            | "openplantrace.rust.scan.v15"
-            | "openplantrace.rust.scan.v16"
-            | "openplantrace.rust.scan.v17"
-            | "openplantrace.rust.scan.v18"
-            | "openplantrace.rust.scan.v19"
-            | "openplantrace.rust.scan.v20"
-            | "openplantrace.rust.scan.v21"
-            | "openplantrace.rust.scan.v22"
-            | "openplantrace.rust.scan.v23"
-            | "openplantrace.rust.scan.v24"
-            | "openplantrace.rust.scan.v25"
-            | "openplantrace.rust.scan.v26"
-            | "openplantrace.rust.scan.v27"
-            | "openplantrace.rust.scan.v28"
-            | "openplantrace.rust.scan.v29"
-            | "openplantrace.rust.scan.v30"
-            | "openplantrace.rust.scan.v31"
-            | "openplantrace.rust.scan.v32"
-            | "openplantrace.rust.scan.v33"
-            | "openplantrace.rust.scan.v34"
-            | "openplantrace.rust.scan.v35"
-            | "openplantrace.rust.scan.v36"
-            | "openplantrace.rust.scan.v37"
-            | "openplantrace.rust.scan.v38"
-            | "openplantrace.rust.scan.v39"
-            | "openplantrace.rust.scan.v40"
-            | "openplantrace.rust.scan.v41"
-            | "openplantrace.rust.scan.v42"
-            | "openplantrace.rust.scan.v43"
-            | "openplantrace.rust.scan.v44"
-            | "openplantrace.rust.scan.v45"
-            | "openplantrace.rust.scan.v46"
-            | "openplantrace.rust.scan.v47"
-            | "openplantrace.rust.scan.v48"
-            | "openplantrace.rust.scan.v49"
-            | "openplantrace.rust.scan.v50"
-            | "openplantrace.rust.scan.v51"
-            | "openplantrace.rust.scan.v52"
-            | "openplantrace.rust.scan.v53"
-            | "openplantrace.rust.scan.v54"
-            | "openplantrace.rust.scan.v55" => {
-                if paint_remainders {
+        }
+        let p = evidence.as_ref();
+        match revision {
+            3 => crate::placement::validate_preview4(p)?,
+            4 => crate::placement::validate_preview5(p)?,
+            5 => crate::placement::validate_preview6(p)?,
+            6 => crate::placement::validate_preview7(p)?,
+            7 => crate::placement::validate_preview8(p)?,
+            8.. => {
+                if specialized {
+                    // Already replayed against every source stroke above.
+                } else if paint_remainders {
                     if !replay_late_selection {
                         if local_authored_scope {
-                            crate::placement::validate_scan_v50(p)?;
+                            crate::placement::validate_local(p, revision)?;
                         } else {
                             crate::placement::validate(p, true)?;
                         }
@@ -2151,29 +1491,29 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                     crate::placement::validate_preview35(p)?;
                 } else if bounded_cores {
                     crate::placement::validate_preview34(p)?;
-                } else if pane_schema || s.schema_version == "openplantrace.rust.scan.v24" {
+                } else if pane_schema || revision == 24 {
                     crate::placement::validate_preview32(p)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v23" {
+                } else if revision == 23 {
                     crate::placement::validate_preview28(p, true)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v22" {
+                } else if revision == 22 {
                     crate::placement::validate_preview27(p)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v21" {
+                } else if revision == 21 {
                     crate::placement::validate_preview26(p)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v20" {
+                } else if revision == 20 {
                     crate::placement::validate_preview25(p)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v19" {
+                } else if revision == 19 {
                     crate::placement::validate_preview24(p)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v18" {
+                } else if revision == 18 {
                     crate::placement::validate_preview23(p)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v17" {
+                } else if revision == 17 {
                     crate::placement::validate_preview22(p)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v16" {
+                } else if revision == 16 {
                     crate::placement::validate_preview20(p)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v15" {
+                } else if revision == 15 {
                     crate::placement::validate_preview19(p, true)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v14" {
+                } else if revision == 14 {
                     crate::placement::validate_preview18(p, true)?;
-                } else if s.schema_version == "openplantrace.rust.scan.v13" {
+                } else if revision == 13 {
                     crate::placement::validate_preview17(p, true)?;
                 } else {
                     crate::placement::validate_preview16(p, true)?;
@@ -2182,9 +1522,7 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                     .exterior_enclosures
                     .as_ref()
                     .ok_or("missing exterior enclosure inventory")?;
-                if *saved
-                    != crate::placement::enclosures::build(base_selection.as_ref().unwrap_or(p))
-                {
+                if *saved != crate::placement::enclosures::build(p) {
                     return Err(format!(
                         "exterior enclosure inventory disagrees with source evidence on page {}",
                         p.page_number
@@ -2193,69 +1531,25 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             }
             _ => crate::placement::validate(p, false)?,
         }
-        if !matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v8"
-                | "openplantrace.rust.scan.v9"
-                | "openplantrace.rust.scan.v10"
-                | "openplantrace.rust.scan.v11"
-                | "openplantrace.rust.scan.v12"
-                | "openplantrace.rust.scan.v13"
-                | "openplantrace.rust.scan.v14"
-                | "openplantrace.rust.scan.v15"
-                | "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) && p.exterior_enclosures.is_some()
-        {
+        if revision < 8 && p.exterior_enclosures.is_some() {
             return Err("exterior enclosure inventory requires scan v8 or newer".into());
         }
         validation_stage.next("validate_exterior_connections_replay");
-        if exterior_piers {
+        if exterior_piers && !specialized {
+            // The late replay consumes this scratch page. Transfer the
+            // validated early inventory and release the pane view first.
+            let early = if replay_late_selection {
+                evidence.to_mut().placement_decisions.take()
+            } else {
+                None
+            };
+            drop(evidence);
             crate::placement::validate_exterior_recovery(
-                &before_piers,
+                before_piers.into_owned(),
                 physical_page,
-                base_selection
-                    .as_ref()
-                    .and_then(|p| p.placement_decisions.as_deref()),
+                early,
                 crate::placement::ExteriorReplayPolicy {
+                    intact_piers: revision >= 58,
                     signed_terminal_proof: mitre_stock,
                     overhead_frames: contacts_schema,
                     rough_glazing: rough_glazing_schema,
@@ -2279,98 +1573,36 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                     short_partition_batt_piers,
                     exterior_white_stock: native_stock_schema,
                     white_stock_overhead: native_portal_schema,
+                    structural_recovery: revision >= 60,
+                    split_partitions: revision >= 61,
+                    repeated_casing: revision >= 62,
+                    tinted_raster_partitions: revision >= 61,
                 },
             )?;
         }
-        if matches!(
-            s.schema_version.as_str(),
-            "openplantrace.rust.scan.v12"
-                | "openplantrace.rust.scan.v13"
-                | "openplantrace.rust.scan.v14"
-                | "openplantrace.rust.scan.v15"
-                | "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) {
+        // Late recovery does not change calibration or the recorded connection pass.
+        let p = physical_page;
+        if revision >= 12 {
             let saved = p
                 .exterior_connections
                 .as_ref()
                 .ok_or("missing exterior connection pass")?;
-            let measured = match s.schema_version.as_str() {
-                "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33" => {
-                    crate::placement::connections::build_scan_v33(physical_page)?
-                }
-                "openplantrace.rust.scan.v34" => {
-                    crate::placement::connections::build_scan_v34(physical_page)?
-                }
-                "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55" => {
+            let measured = match revision {
+                29..=33 => crate::placement::connections::build_scan_v33(physical_page)?,
+                34 => crate::placement::connections::build_scan_v34(physical_page)?,
+                35.. => {
                     let graph_page = if raster_stock_graph {
                         &pre_continuations
                     } else {
                         physical_page
                     };
-                    if short_partition_batt_piers {
+                    if paired.is_some() {
+                        crate::placement::connections::build_paired_runs(graph_page)?
+                    } else if panel_layout.is_some() {
+                        crate::placement::panel_layout::connections(graph_page, revision)?
+                    } else if revision >= 61 {
+                        crate::placement::connections::build_scan_v61(graph_page)?
+                    } else if short_partition_batt_piers {
                         crate::placement::connections::build_scan_v55(graph_page)?
                     } else if outlined_batt_schema {
                         crate::placement::connections::build_scan_v53(graph_page)?
@@ -2386,16 +1618,10 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                         crate::placement::connections::build_scan_v42(graph_page)?
                     }
                 }
-                "openplantrace.rust.scan.v27" | "openplantrace.rust.scan.v28" => {
-                    crate::placement::connections::build_preview33(physical_page)?
-                }
-                "openplantrace.rust.scan.v25" | "openplantrace.rust.scan.v26" => {
-                    crate::placement::connections::build_preview31(physical_page)?
-                }
-                "openplantrace.rust.scan.v24" => crate::placement::connections::build_preview31(p)?,
-                "openplantrace.rust.scan.v22" | "openplantrace.rust.scan.v23" => {
-                    crate::placement::connections::build_preview28(p)?
-                }
+                27 | 28 => crate::placement::connections::build_preview33(physical_page)?,
+                25 | 26 => crate::placement::connections::build_preview31(physical_page)?,
+                24 => crate::placement::connections::build_preview31(p)?,
+                22 | 23 => crate::placement::connections::build_preview28(p)?,
                 _ => crate::placement::connections::build_preview26(p)?,
             };
             if *saved != measured {
@@ -2531,53 +1757,7 @@ pub fn write_bundle_with_extra(
         stage.next("project_and_write_placement");
         json_file(temp.join("placement.json"), &placement(scan), false)?;
         stage.next("project_and_write_connections");
-        if matches!(
-            scan.schema_version.as_str(),
-            "openplantrace.rust.scan.v12"
-                | "openplantrace.rust.scan.v13"
-                | "openplantrace.rust.scan.v14"
-                | "openplantrace.rust.scan.v15"
-                | "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) {
+        if native_scan_revision(&scan.schema_version).unwrap_or_default() >= 12 {
             json_file(temp.join("connections.json"), &connections(scan), false)?;
         }
         stage.next("project_and_write_plan");

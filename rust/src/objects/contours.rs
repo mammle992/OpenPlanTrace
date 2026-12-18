@@ -1,4 +1,5 @@
 //! Compact disconnected nested outlines are symbol proposals, never semantic fixture labels.
+use super::VectorPage;
 use crate::model::*;
 use std::collections::{HashMap, HashSet};
 
@@ -84,7 +85,7 @@ fn material_overlap(polygon: &[Point], w: &Wall) -> bool {
 }
 
 fn basin_witness(
-    page: &Page,
+    page: &VectorPage<'_>,
     outer: &Contour<'_>,
     inner: &Contour<'_>,
     work: &mut usize,
@@ -228,7 +229,7 @@ fn outline(p: &Primitive) -> Option<Contour<'_>> {
 
 /// CAD often paints each edge/arc of one bowl as a different source path.
 /// Reassemble only degree-two finite chains with coincident source endpoints.
-fn chains(page: &Page) -> Result<Vec<Contour<'_>>, String> {
+fn chains<'a>(page: &'a VectorPage<'_>) -> Result<Vec<Contour<'a>>, String> {
     let mut pens: Vec<_> = page
         .primitives
         .iter()
@@ -399,7 +400,7 @@ fn chains(page: &Page) -> Result<Vec<Contour<'_>>, String> {
 }
 
 pub(super) fn detect(
-    page: &Page,
+    page: &VectorPage<'_>,
     walls: &[Wall],
     openings: &[Opening],
 ) -> Result<Vec<Candidate>, String> {
@@ -641,7 +642,7 @@ mod tests {
     #[test]
     fn disconnected_bowl_and_rim_have_one_measured_generic_proposal() {
         let p = page();
-        let c = detect(&p, &[], &[]).unwrap();
+        let c = detect(&VectorPage::from_page(&p), &[], &[]).unwrap();
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].source_ids, ["bowl", "rim"]);
         assert_eq!(c[0].polygon.len(), 4);
@@ -650,7 +651,11 @@ mod tests {
     fn plain_footprints_and_labelled_or_claimed_frames_are_not_symbol_anatomy() {
         let mut p = page();
         p.primitives.pop();
-        assert!(detect(&p, &[], &[]).unwrap().is_empty());
+        assert!(
+            detect(&VectorPage::from_page(&p), &[], &[])
+                .unwrap()
+                .is_empty()
+        );
         let mut p = page();
         p.primitives.push(Primitive {
             id: "label".into(),
@@ -663,7 +668,11 @@ mod tests {
                 value: "A".into(),
             },
         });
-        assert!(detect(&p, &[], &[]).unwrap().is_empty());
+        assert!(
+            detect(&VectorPage::from_page(&p), &[], &[])
+                .unwrap()
+                .is_empty()
+        );
         let p = page();
         let wall = Wall {
             id: "w".into(),
@@ -676,7 +685,11 @@ mod tests {
             source_ids: vec!["rim".into()],
             requires_review: true,
         };
-        assert!(detect(&p, &[wall], &[]).unwrap().is_empty());
+        assert!(
+            detect(&VectorPage::from_page(&p), &[wall], &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -710,7 +723,11 @@ mod tests {
                 filled: true,
             },
         });
-        assert!(detect(&p, &[], &[]).unwrap()[0].basin_witness.is_none());
+        assert!(
+            detect(&VectorPage::from_page(&p), &[], &[]).unwrap()[0]
+                .basin_witness
+                .is_none()
+        );
         p.primitives.push(Primitive {
             id: "tap".into(),
             layer: None,
@@ -722,7 +739,7 @@ mod tests {
             },
         });
         assert_eq!(
-            detect(&p, &[], &[]).unwrap()[0].basin_witness,
+            detect(&VectorPage::from_page(&p), &[], &[]).unwrap()[0].basin_witness,
             Some(("drain".into(), "tap".into()))
         );
         p.primitives[0].shape = Shape::Arc {
@@ -732,7 +749,9 @@ mod tests {
             sweep: std::f64::consts::TAU,
         };
         assert!(
-            detect(&p, &[], &[]).unwrap()[0].basin_witness.is_none(),
+            detect(&VectorPage::from_page(&p), &[], &[]).unwrap()[0]
+                .basin_witness
+                .is_none(),
             "a circular gauge is not basin anatomy"
         );
     }

@@ -3,7 +3,7 @@ use openplantrace_rs::{pipeline, stage_profile};
 use std::{env, path::PathBuf, process::ExitCode};
 const HELP: &str = "OpenPlanTrace Rust
   scan INPUT [--out NEW_DIRECTORY] [--json FILE] [--structure FILE] [--placement FILE]
-       [--connections FILE] [--connections-svg FILE]
+       [--connections FILE] [--connections-svg FILE] [--material-json FILE] [--material-svg FILE]
        [--geojson FILE --geo-transform a,b,c,d,e,f] [--local-features FILE] [--svg FILE] [--svg-dir DIRECTORY] [--page N]
        [--scan-page N]
        [--units-to-mm N] [--layer-profile FILE] [--layer-category PATTERN=CATEGORY] [--object-label-profile FILE] [--compact-json] [--no-svg]
@@ -27,11 +27,13 @@ const HELP: &str = "OpenPlanTrace Rust
   kvemo-report CROPS.jsonl [--json REPORT.json]
   kvemo-profile-template CROPS.jsonl [--json PROFILE.json]
   corrections-to-profile CORRECTIONS.json [--json PROFILE.json]
-  validate BUNDLE/scan.json[.gz]
+  validate ARTIFACT [--deep] [--source-scan SCAN.json] [--batch-root DIRECTORY] [--json NEW_FILE]
   expand-compact SCAN.json[.gz] [--json NEW_FILE]
+  material-view SCAN.json[.gz] [--material-json NEW.json] [--material-svg NEW.svg] [--page N]
   --version
 
 PDF pages automatically select vector, raster or mixed scanning. ASCII DXF is also supported.\nA geo transform maps drawing coordinates to WGS84.
+Use a new, distinct path for each output. Existing files are protected.
 Use 'batch --help' for manifest and output options. 'schema' retrieves published reference contracts.";
 fn run(cmd: String, mut args: impl Iterator<Item = String>) -> Result<(), String> {
     match cmd.as_str() {
@@ -52,6 +54,7 @@ fn run(cmd: String, mut args: impl Iterator<Item = String>) -> Result<(), String
         "schema" => cli::schema::run(args.collect()),
         "validate" => cli::validate::run(args.collect()),
         "expand-compact" => cli::validate::expand(args.collect()),
+        "material-view" => cli::outputs::material_view(args.collect()),
         "scan" => {
             let input = PathBuf::from(args.next().ok_or("supply a PDF or DXF path")?);
             if input == std::path::Path::new("--help") || input == std::path::Path::new("-h") {
@@ -116,6 +119,11 @@ fn run(cmd: String, mut args: impl Iterator<Item = String>) -> Result<(), String
             if out.as_deref().is_some_and(std::path::Path::exists) {
                 return Err("output already exists; use a fresh directory".into());
             }
+            let staged_profile = profile_path
+                .as_deref()
+                .map(|path| outputs.staged_profile(out.as_deref(), path))
+                .transpose()?
+                .flatten();
             let scan_and_export = || {
                 let mut stage = stage_profile::scope("prepare_scan_options");
                 let visual = visual.prepare()?;
@@ -140,10 +148,13 @@ fn run(cmd: String, mut args: impl Iterator<Item = String>) -> Result<(), String
                 stage.next("write_scan_outputs");
                 outputs.write_with_extra(&scan, out.as_deref(), geo, overlays, |stage| {
                     if let Some(review) = &object_review {
-                        review.write(
-                            &scan,
-                            stage.ok_or("object review requires an output directory")?,
-                        )?;
+                        let root = stage.ok_or("object review requires an output directory")?;
+                        if root.join("object-proposals.json").exists()
+                            || root.join("object-review.json").exists()
+                        {
+                            return Err("object review conflicts with requested artifacts".into());
+                        }
+                        review.write(&scan, root)?;
                     }
                     visual.staged(out.as_deref(), stage, |where_to| {
                         if let Some((stage, dest)) = where_to {
@@ -156,19 +167,32 @@ fn run(cmd: String, mut args: impl Iterator<Item = String>) -> Result<(), String
                             )?;
                         }
                         Ok(())
-                    })
+                    })?;
+                    if let Some(relative) = &staged_profile {
+                        let path = stage.ok_or("missing stage profile bundle")?.join(relative);
+                        cli::outputs::write_profile(&path)?;
+                    }
+                    Ok(())
                 })?;
                 stage.next("print_scan_summary");
                 println!(
-                    "Scanned {} page(s): {} selected walls, {} openings, {} reviewable rooms.",
+                    "Scanned {} page(s): {} observed walls, {} ready for placement, {} openings, {} reviewable rooms.",
                     scan.pages.len(),
                     scan.pages.iter().map(|p| p.walls.len()).sum::<usize>(),
+                    scan.pages
+                        .iter()
+                        .flat_map(|p| p.placement_decisions.iter().flatten())
+                        .filter(|d| d.status == openplantrace_rs::placement::WallStatus::Ready)
+                        .count(),
                     scan.pages.iter().map(|p| p.openings.len()).sum::<usize>(),
                     scan.pages.iter().map(|p| p.rooms.len()).sum::<usize>()
                 );
                 Ok(())
             };
             match profile_path {
+                Some(_) if staged_profile.is_some() => {
+                    stage_profile::capture_staged(scan_and_export)
+                }
                 Some(path) => stage_profile::capture(&path, scan_and_export),
                 None => scan_and_export(),
             }

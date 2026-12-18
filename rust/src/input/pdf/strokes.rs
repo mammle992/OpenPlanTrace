@@ -3,6 +3,7 @@ use super::{
     Dictionary, Graphics, Object, Pdf, Point, Primitive, Rect, Shape, Subpath, numbers, resource,
     visibility::VisibleFills,
 };
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Device {
@@ -40,16 +41,107 @@ impl Device {
 }
 
 pub(super) struct StrokeWidths {
-    pub(super) footprints: VisibleFills<(usize, Option<Device>)>,
+    pub(super) local: super::local_pen::Tracker,
+    pub(super) footprints: VisibleFills<(usize, Option<Device>, bool)>,
     pending: Vec<(usize, f64, usize)>,
+    ticked: BTreeSet<usize>,
+}
+
+// A CAD dimension tick can be drawn as two triangular halves with an
+// explicit hairline along their shared diagonal. The pen must match the
+// underlying native black, and the other device must also be exact native
+// black. This is not a general Gray/RGB, fill-only or CMYK equivalence.
+fn dimension_tick(paths: &[Subpath], g: &Graphics) -> Option<[Point; 4]> {
+    let [first, second] = paths else { return None };
+    if !matches!(
+        (g.stroke_device, g.fill_device),
+        (Some(Device::Gray), Some(Device::Rgb)) | (Some(Device::Rgb), Some(Device::Gray))
+    ) || !g.black_pen
+        || !g.black_fill
+        || !g.stroke
+        || g.stroke_alpha != 1.
+        || g.opaque_native_ink().is_none()
+        || !g.undashed_pen
+        || g.pen_width != 0.
+        || g.finish_clip_unsafe
+        || g.uncertain_clip.is_some()
+        || paths
+            .iter()
+            .any(|s| !s.closed || s.curves != 0 || s.ps.len() != 3)
+    {
+        return None;
+    }
+    let mut common = first.ps.iter().copied().filter(|p| second.ps.contains(p));
+    let (b, c) = (common.next()?, common.next()?);
+    let a = *first.ps.iter().find(|p| !second.ps.contains(p))?;
+    let d = *second.ps.iter().find(|p| !first.ps.contains(p))?;
+    let points = [a, b, d, c];
+    let (mut u, mut v) = (a - b, a - c);
+    if v.norm() > u.norm() {
+        std::mem::swap(&mut u, &mut v)
+    }
+    if !(0.0..=5.).contains(&b.distance(c))
+        || !(4.0..=20.).contains(&(u.norm() / v.norm()))
+        || u.unit().dot(v.unit()).abs() > 0.22
+        || (a + d - b - c).norm() > 0.4 * v.norm()
+        || !g.contains_footprint(&points)
+    {
+        return None;
+    }
+    Some(points)
+}
+
+fn crosses_rail(tick: [Point; 4], rail: &[Point; 4]) -> bool {
+    let axis = rail[1] - rail[0];
+    let origin = (rail[0] + rail[3]) * 0.5;
+    let length = axis.norm();
+    let u = axis.unit();
+    let diagonal = tick[1] - tick[3];
+    // Leave at least one tick length plus the stroke cap at both ends.
+    // No parallel redraws or accumulated exclusions.
+    let margin = diagonal.norm() + rail[0].distance(rail[3]) * 0.5 * 2_f64.sqrt();
+    diagonal.norm() <= 0.06 * length
+        && (0.35..=0.94).contains(&u.dot(diagonal.unit()).abs())
+        && tick
+            .iter()
+            .all(|&p| (margin..=length - margin).contains(&(p - origin).dot(u)))
+        && tick.iter().any(|&p| (p - origin).cross(u) < 0.)
+        && tick.iter().any(|&p| (p - origin).cross(u) > 0.)
 }
 
 impl StrokeWidths {
     pub(super) fn new(page: Rect) -> Self {
         Self {
+            local: Default::default(),
             footprints: VisibleFills::new(page),
             pending: vec![],
+            ticked: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn paint(&mut self, paths: &[Subpath], g: &Graphics, even_odd: bool, stroke: bool) {
+        let black = g
+            .fill_device
+            .filter(|_| g.black_fill && g.fill_alpha == 1. && g.pen_state_safe && !g.masked);
+        let tick = if stroke && black.is_some() {
+            dimension_tick(paths, g)
+        } else {
+            None
+        };
+        self.footprints.paint_clipped_where(
+            paths,
+            g,
+            even_odd,
+            |&(idx, source, straight), corners, _| {
+                if black.is_some() && black == source {
+                    return false;
+                }
+                !(straight
+                    && source == g.stroke_device
+                    && tick.is_some_and(|t| crosses_rail(t, corners))
+                    && self.ticked.insert(idx))
+            },
+        );
     }
 
     pub(super) fn observe(&mut self, idx: usize, shape: &Shape, sub: &Subpath, g: &Graphics) {
@@ -63,7 +155,14 @@ impl StrokeWidths {
         {
             return;
         }
-        let id = (idx, g.stroke_device.filter(|_| g.black_pen));
+        let straight = matches!(shape, Shape::Line { .. })
+            && sub.curves == 0
+            && g.default_rendering_intent
+            && g.material_state_safe
+            && !g.finish_clip_unsafe
+            && !g.masked
+            && g.uncertain_clip.is_none();
+        let id = (idx, g.stroke_device.filter(|_| g.black_pen), straight);
         let uniform = g.ctm.similarity().map(|scale| scale * g.pen_width);
         let [a, b, c, d, _, _] = g.ctm.0;
         let scale = |v: Point| (a * v.x + b * v.y).hypot(c * v.x + d * v.y);
@@ -140,7 +239,10 @@ impl StrokeWidths {
         }
     }
 
-    pub(super) fn finish(self, primitives: &mut [Primitive]) {
+    pub(super) fn finish(
+        self,
+        primitives: &mut [Primitive],
+    ) -> Vec<crate::finish_visibility::VisibleStroke> {
         let ids = self.footprints.ids();
         let mut cursor = 0;
         for (idx, width, count) in self.pending {
@@ -155,5 +257,6 @@ impl StrokeWidths {
                 primitives[idx].stroke_width = Some(width);
             }
         }
+        self.local.finish(primitives)
     }
 }

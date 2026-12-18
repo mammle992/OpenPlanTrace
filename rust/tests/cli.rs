@@ -176,6 +176,30 @@ fn parallel_batch_preserves_each_input_and_reports_failed_retries() {
             .unwrap()
             .success()
     );
+    let copied = root.join("copied-report.json");
+    fs::copy(bundle.join("batch.json"), &copied).unwrap();
+    assert!(
+        cli()
+            .arg("validate")
+            .arg(&copied)
+            .args(["--deep", "--batch-root"])
+            .arg(&bundle)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !cli()
+            .arg("validate")
+            .arg(&copied)
+            .args(["--deep", "--batch-root"])
+            .arg(&root)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     let items = summary["items"].as_array().unwrap();
     let names: std::collections::HashSet<_> =
         items.iter().filter_map(|i| i["bundle"].as_str()).collect();

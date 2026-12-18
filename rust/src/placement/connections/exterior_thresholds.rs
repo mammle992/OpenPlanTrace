@@ -3,7 +3,7 @@ use super::*;
 use crate::layers::named_exterior_wall;
 use crate::model::{Primitive, Shape};
 
-const EVIDENCE: &str = "authored_exterior_stock_terminal_threshold_no_material";
+pub(super) const EVIDENCE: &str = "authored_exterior_stock_terminal_threshold_no_material";
 const SHARED_JAMB: &str = "authored_exterior_shared_jamb_threshold_no_material";
 
 struct Source<'a> {

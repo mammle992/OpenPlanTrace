@@ -6,8 +6,7 @@ use super::{
 };
 use crate::{
     input::raster::{
-        PdfInput, PdfRoute, RasterCoursePatch, RasterHingedDoorReceipt,
-        RasterInterruptedCourseReceipt,
+        PdfInput, RasterCoursePatch, RasterHingedDoorReceipt, RasterInterruptedCourseReceipt,
     },
     model::{Point, Primitive, Shape},
 };
@@ -342,12 +341,17 @@ fn collect(
                         * 12,
                 )?;
                 let [a, b, c, d] = bounds;
+                let [Some(first), Some(middle), Some(last), Some(stop_patch)] =
+                    [a, b, c, d].map(|rect| s.capture(rect))
+                else {
+                    continue;
+                };
                 let receipt = RasterInterruptedCourseReceipt {
                     turn_band_index,
                     near_band_index,
                     far_band_index,
-                    core_patches: vec![s.capture(a)?, s.capture(b)?, s.capture(c)?],
-                    stop_patch: s.capture(d)?,
+                    core_patches: vec![first, middle, last],
+                    stop_patch,
                 };
                 if let Some(m) = f.measure(&receipt, dims, doors) {
                     result.push((m, receipt));
@@ -402,8 +406,7 @@ pub(crate) fn verified_interrupted_courses(
     let key = |r: &RasterInterruptedCourseReceipt| {
         [r.turn_band_index, r.near_band_index, r.far_band_index]
     };
-    if info.route != PdfRoute::Raster
-        || info.analysis_revision != 1
+    if !info.allows_raster_recovery()
         || info.threshold != THRESHOLD
         || dims.contains(&0)
         || rows.len() > MAX_RECEIPTS

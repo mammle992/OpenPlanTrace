@@ -3,7 +3,7 @@ use super::*;
 
 const PREFIX: &str = "interior-core:";
 
-pub(super) fn interior_layer(name: &str) -> bool {
+pub(in crate::placement) fn interior_layer(name: &str) -> bool {
     material::wall_name(name).1
         && name
             .to_lowercase()

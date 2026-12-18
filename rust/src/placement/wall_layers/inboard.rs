@@ -25,7 +25,7 @@ fn on_layer(p: &Primitive, layer: &str) -> bool {
 }
 
 /// Accept only the two exact finite sides and the full receiving face.
-fn outline_rails<'a>(
+pub(super) fn outline_rails<'a>(
     page: &'a PageScan,
     layer: &str,
     [a, b, c, d]: [Point; 4],
@@ -54,10 +54,19 @@ fn outline_rails<'a>(
     (a != b && a != c && b != c).then_some([a, b, c])
 }
 
-fn continuing_batt<'a>(
+pub(super) fn continuing_batt<'a>(
     page: &'a PageScan,
     tile: &MaterialTile,
     frame: &Frame,
+) -> Option<Vec<&'a str>> {
+    matched_batt(page, tile, frame, 1.7)
+}
+
+pub(super) fn matched_batt<'a>(
+    page: &'a PageScan,
+    tile: &MaterialTile,
+    frame: &Frame,
+    minimum_spread: f64,
 ) -> Option<Vec<&'a str>> {
     let layer = tile
         .layer
@@ -111,7 +120,7 @@ fn continuing_batt<'a>(
         && slope_signs.iter().all(|&found| found)
         && along[0] <= eps
         && along[1] >= frame.length - eps
-        && across[1] - across[0] >= 1.7 * frame.half)
+        && across[1] - across[0] >= minimum_spread * frame.half)
         .then_some(proof)
 }
 

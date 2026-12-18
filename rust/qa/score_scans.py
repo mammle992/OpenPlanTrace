@@ -9,8 +9,8 @@ import re
 from statistics import mean
 
 from score_connectivity import score_connectivity
-from score_material import (compare_regions, coverage, duplicate_regions,
-                            placed_material, region, score_walls, union_area)
+from score_material import (box_polygon, compare_regions, coverage, duplicate_regions,
+                            placed_material, point, region, score_walls, union_area)
 from score_openings import clearance_polygon, score_openings
 
 
@@ -18,6 +18,7 @@ FROZEN_RESERVED = {"LC03", "LC04", "LC13"}
 SAFE_LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 FILES = ("scan.json", "placement.json", "connections.json")
 WALL_ROLES = ("exterior", "interior", "unclassified")
+SOURCE_COLLECTIONS = ("walls", "clearAreas", "openings", "joins", "perimeters")
 
 
 def read_json(path):
@@ -135,6 +136,33 @@ def wall_totals(walls):
     }
 
 
+def check_page_frame(marks, width, height):
+    """Do not award a clear area or an empty guard outside the captured page."""
+    if not all(isfinite(v) and v > 0. for v in (width, height)):
+        raise ValueError("invalid page dimensions")
+
+    def check(mark, points):
+        for x, y in map(point, points):
+            if not (-1e-6 <= x <= width+1e-6 and -1e-6 <= y <= height+1e-6):
+                raise ValueError(f"source mark {mark['id']} outside the captured page")
+
+    for family in SOURCE_COLLECTIONS:
+        for mark in marks.get(family, ()):
+            if "box" in mark:
+                check(mark, box_polygon(mark["box"]))
+            if "polygon" in mark:
+                check(mark, mark["polygon"])
+            if family == "openings":
+                if "start" in mark:
+                    check(mark, (mark["start"], mark["end"]))
+                check(mark, clearance_polygon(mark) or ())
+            if family == "walls" and isinstance(mark.get("axis"), (tuple, list)):
+                check(mark, mark["axis"])
+            if family == "joins":
+                for arm in mark.get("arms", ()):
+                    check(mark, (arm["start"], arm["end"]))
+
+
 def score_page(raw, placement, graph, marks, area_epsilon):
     wall_marks = marks.get("walls", ())
     clear_marks = marks.get("clearAreas", ())
@@ -145,6 +173,8 @@ def score_page(raw, placement, graph, marks, area_epsilon):
         raise ValueError("unknown wall mark role")
     if "pageSize" in marks and list(marks["pageSize"]) != [placement["width"], placement["height"]]:
         raise ValueError("annotation page size differs from placement export")
+    if "width" in placement or "height" in placement:
+        check_page_frame(marks, placement["width"], placement["height"])
     solids, strips = placed_material(placement)
     duplicates = duplicate_regions(strips)
     walls = score_walls(wall_marks, solids)
@@ -207,13 +237,23 @@ def releases(marks, old, new, area_epsilon, page_size):
                                        for item in (before, after))
     lost_openings = [name for name, old_item in before_openings.items()
                      if old_item["status"] == "correct" and after_openings[name]["status"] != "correct"]
+    # Jamb geometry is measured even if the guard is absent or was already
+    # blocked. Keep the original clearance-aware gate and its null semantics.
+    lost_jambs = [name for name, item in before_openings.items()
+                  if item["typeCorrect"] and item["bothJambsMatched"]
+                  and not (after_openings[name]["typeCorrect"] and after_openings[name]["bothJambsMatched"])]
     opening_duplicates = {name: increase
                           for name, item in after_openings.items()
                           if (increase := len(item.get("duplicatePredictionIds", ()))
                               - len(before_openings[name].get("duplicatePredictionIds", ()))) > 0}
+    old_conflicts = before["openings"].get("conflictingKindsByMark", {})
+    new_conflicts = {name: delta for name, ids in after["openings"].get("conflictingKindsByMark", {}).items()
+                     if (delta := len(ids) - len(old_conflicts.get(name, ()))) > 0}
     return dict(newBlockedOpeningArea=blocked, newClearAreaIntrusion=false_wall,
                 lostPlacedWallArea=lost_wall, newDuplicateArea=duplicate,
                 newDuplicateOpenings=opening_duplicates, lostCorrectOpenings=lost_openings,
+                newConflictingOpeningKinds=new_conflicts,
+                lostTypedJambMatches=lost_jambs,
                 lostConnections=loss, newFalseConnections=false_graph)
 
 
@@ -290,19 +330,37 @@ def compare(capture, suite):
     for name, case in cases.items():
         try:
             pages = keyed(case["pages"], "pageNumber")
+            if not pages:
+                raise ValueError("case has no annotated pages")
+            for number, marks in pages.items():
+                if type(number) is not int or number < 1:
+                    raise ValueError("annotation pageNumber must be a positive integer")
+                if not any(marks.get(key) for key in SOURCE_COLLECTIONS):
+                    raise ValueError(f"page {number} has no source annotations")
             variant = case.get("variantOf")
             if variant and (variant == name or cases[variant].get("variantOf")
                             or cases[variant]["project"] != case["project"]):
                 raise ValueError("variant must point to a canonical case in the same project")
             rows = [list(page_exports(capture, replay, name, role, pages)) for role in roles]
+            for role, exports in zip(roles, rows, strict=True):
+                if [row[0] for row in exports] != list(pages):
+                    raise ValueError(f"{role} exports do not cover the declared annotated pages")
             result = dict(project=case["project"], variantOf=variant,
                           scope=case.get("scope", "marked_source_regions"), pages={})
             for baseline, candidate in zip(*rows, strict=True):
                 page, raw, placement, graph = baseline
                 if candidate[0] != page:
                     raise ValueError("paired page order differs")
+                if any(placement[k] != candidate[2][k] for k in ("width", "height")):
+                    raise ValueError("baseline and candidate coordinate frames disagree")
                 scored_old = score_page(raw, placement, graph, pages[page], area_epsilon)
                 scored_new = score_page(*candidate[1:], pages[page], area_epsilon)
+                for role, scored in zip(roles, (scored_old, scored_new), strict=True):
+                    # A box-only join probe or unavailable graph is not a measured
+                    # source control. Partial suites remain valid, but each page
+                    # needs at least one assessed metric in both compared results.
+                    if not any(value is not None for value in measures(scored[0]).values()):
+                        raise ValueError(f"page {page} has no assessed source measurements for {role}")
                 gates = releases(pages[page], scored_old, scored_new, area_epsilon,
                                  (placement["width"], placement["height"]))
                 triggered = sorted(key for key, value in gates.items() if value)

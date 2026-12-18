@@ -2,19 +2,24 @@
 //!
 //! No OCR result, file name or drawing coordinate grants structural authority.
 //! The measurements below remain observations: placement must corroborate them.
-use super::{RasterBand, RasterHatch};
+use super::{RasterBand, RasterHatch, support};
 use crate::model::{Point, Primitive, Shape};
 mod course_receipts;
 mod face_continuation;
+mod glazing_cut;
 mod hatch;
 mod hinged_doors;
 mod jamb_stocks;
 mod narrow_courses;
 mod residual_hatch;
 mod rule_matrix;
+mod thin_continuation;
+mod tinted_course;
 pub(crate) use course_receipts::{MAX_COURSE_RECEIPTS, VerifiedRasterCourse, verified_course};
 pub(crate) use face_continuation::verified_face_continuations;
-pub(crate) use hinged_doors::verified_hinged_doors;
+pub(crate) use hinged_doors::{
+    verified_framed_doors, verified_hinged_doors, verified_window_frames,
+};
 pub(crate) use jamb_stocks::verified_jamb_stocks;
 pub(crate) use narrow_courses::verified_interrupted_courses;
 pub(crate) use narrow_courses::{
@@ -26,14 +31,15 @@ pub(crate) use narrow_courses::{
 pub(crate) use narrow_courses::{VerifiedRasterTransverseCourse, verified_transverse_courses};
 
 pub struct Extracted {
+    pub(super) pixel_swings: Vec<crate::openings::pixel_swings::Receipt>,
     pub primitives: Vec<Primitive>,
     pub bands: Vec<RasterBand>,
     pub threshold: u8,
-    /// The exact band prefix to retain if the document budget drops recovery.
-    pub(super) bands_before_residuals: usize,
     pub(super) raster_course_receipts: Vec<super::RasterCourseReceipt>,
     pub(super) raster_face_continuations: Vec<super::RasterFaceContinuationReceipt>,
     pub(super) raster_hinged_doors: Vec<super::RasterHingedDoorReceipt>,
+    pub(super) raster_framed_doors: Vec<super::RasterFramedDoorReceipt>,
+    pub(super) raster_window_frames: Vec<super::RasterWindowFrameReceipt>,
     pub(super) raster_jamb_stocks: Vec<super::RasterJambStockReceipt>,
     pub(super) raster_narrow_courses: Vec<super::RasterNarrowCourseReceipt>,
     pub(super) raster_section_courses: Vec<super::RasterSectionCourseReceipt>,
@@ -44,7 +50,7 @@ pub struct Extracted {
     pub(super) raster_interrupted_courses: Vec<super::RasterInterruptedCourseReceipt>,
 }
 
-const THRESHOLD: u8 = 174;
+pub(super) const THRESHOLD: u8 = 174;
 const MAX_PIXELS: usize = 32 * 1024 * 1024;
 const MAX_FACES: usize = 12_000;
 const MAX_BANDS: usize = 12_000;
@@ -66,7 +72,7 @@ struct Face {
     ink_half_width: f64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Stripe {
     first: usize,
     last: usize,
@@ -80,8 +86,10 @@ fn median(values: &mut [usize]) -> usize {
     values[k]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn edge_support(
     ink: &[bool],
+    mask: Option<&[bool]>,
     width: usize,
     height: usize,
     vertical: bool,
@@ -90,12 +98,12 @@ fn edge_support(
     start: usize,
     end: usize,
 ) -> f64 {
-    let at = |along: usize, across: usize| {
-        ink[if vertical {
+    let index = |along: usize, across: usize| {
+        if vertical {
             along * width + across
         } else {
             across * width + along
-        }]
+        }
     };
     let across_limit = if vertical { width } else { height };
     let outside = outside.filter(|v| *v < across_limit);
@@ -104,7 +112,14 @@ fn edge_support(
         return 0.;
     }
     (start..end)
-        .filter(|&along| at(along, inside) && outside.is_none_or(|v| !at(along, v)))
+        .filter(|&along| {
+            // The edge of a mask is not a transition to observed paper.
+            ink[index(along, inside)]
+                && outside.is_none_or(|v| {
+                    let i = index(along, v);
+                    !ink[i] && mask.is_none_or(|m| m[i])
+                })
+        })
         .count() as f64
         / n as f64
 }
@@ -115,6 +130,7 @@ fn edge_support(
 #[allow(clippy::too_many_arguments)]
 fn fringed_thin_face(
     ink: &[bool],
+    mask: Option<&[bool]>,
     width: usize,
     height: usize,
     vertical: bool,
@@ -128,6 +144,7 @@ fn fringed_thin_face(
     let left = first.checked_sub(2).is_some_and(|outside| {
         edge_support(
             ink,
+            mask,
             width,
             height,
             vertical,
@@ -143,6 +160,7 @@ fn fringed_thin_face(
         .is_some_and(|outside| {
             edge_support(
                 ink,
+                mask,
                 width,
                 height,
                 vertical,
@@ -191,9 +209,39 @@ struct CrossSums<'a> {
     vertical: bool,
     stride: usize,
     sums: Vec<[u32; 2]>,
+    unindexed: usize,
 }
 impl<'a> CrossSums<'a> {
     const BLOCK: usize = 8;
+    fn sparse(ink: &'a [bool], luma: &'a [u8], width: usize, vertical: bool) -> Self {
+        Self {
+            ink,
+            luma,
+            width,
+            vertical,
+            stride: 0,
+            sums: Vec::new(),
+            unindexed: ink.len(),
+        }
+    }
+    // Measure narrow corridors directly. Most scanned sheets request far
+    // fewer cross pixels than it would take to index the whole page. Once
+    // cumulative work reaches one full pass, index subsequent queries.
+    fn prepare(&mut self, work: usize) {
+        if !self.sums.is_empty() {
+            return;
+        }
+        self.unindexed = self.unindexed.saturating_sub(work);
+        if self.unindexed == 0 {
+            *self = Self::new(
+                self.ink,
+                self.luma,
+                self.width,
+                self.ink.len() / self.width,
+                self.vertical,
+            );
+        }
+    }
     fn new(ink: &'a [bool], luma: &'a [u8], width: usize, height: usize, vertical: bool) -> Self {
         let (major, minor) = if vertical {
             (height, width)
@@ -224,6 +272,7 @@ impl<'a> CrossSums<'a> {
             vertical,
             stride,
             sums,
+            unindexed: 0,
         }
     }
     fn sum(&self, along: usize, lo: usize, hi: usize) -> [u32; 2] {
@@ -239,7 +288,7 @@ impl<'a> CrossSums<'a> {
             value[0] += u32::from(self.ink[index]);
             value[1] += self.luma[index] as u32;
         };
-        if first >= last {
+        if first >= last || self.sums.is_empty() {
             for across in lo..hi {
                 sample(across);
             }
@@ -257,11 +306,48 @@ impl<'a> CrossSums<'a> {
     }
 }
 
+/// White page margins and wholly masked blocks are common. Fast paths
+/// skip all arithmetic for those pixels. Keep the same integer rounding,
+/// including for partially transparent source pixels.
+pub(super) fn luma_and_ink(rgba: &[u8], mask: Option<&[bool]>) -> (Vec<u8>, Vec<bool>) {
+    const BLOCK: usize = 32;
+    let n = rgba.len() / 4;
+    let mut luma = vec![255; n];
+    let mut ink = vec![false; n];
+    for (block, ((pixels, values), flags)) in rgba
+        .chunks(BLOCK * 4)
+        .zip(luma.chunks_mut(BLOCK))
+        .zip(ink.chunks_mut(BLOCK))
+        .enumerate()
+    {
+        if pixels == [255; BLOCK * 4] {
+            continue;
+        }
+        let region = mask.map(|v| &v[block * BLOCK..block * BLOCK + values.len()]);
+        if region.is_some_and(|v| v == [false; BLOCK]) {
+            continue;
+        }
+        let (samples, _) = pixels.as_chunks::<4>();
+        for (i, ((&[r, g, b, a], value), flag)) in samples.iter().zip(values).zip(flags).enumerate()
+        {
+            if region.is_some_and(|m| !m[i]) {
+                continue;
+            }
+            let gray = (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b) + 128) >> 8;
+            let alpha = u32::from(a);
+            *value = ((gray * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+            let high = r.max(g).max(b);
+            let low = r.min(g).min(b);
+            *flag = (*value < THRESHOLD) & ((high - low <= 25) | (high <= 95));
+        }
+    }
+    (luma, ink)
+}
+
 /// Extract orthogonal faces at the actual rendered scale. `region_mask` limits
 /// eligibility to painted image footprints on a mixed page. White compositing,
 /// image masks and clipping belong to the renderer, before this operation.
-/// Thin-fringe recovery is an explicit pure-raster opt-in. Mixed pages retain
-/// the established face interpretation beside their authoritative vectors.
+/// The test helper can disable fringe recovery to measure its contribution.
 #[cfg(test)]
 pub fn extract(
     width: usize,
@@ -281,17 +367,6 @@ pub fn extract(
         region_mask,
         recover_thin_fringe,
         false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
     )
 }
 
@@ -304,20 +379,9 @@ pub(super) fn extract_with_residual_hatch(
     page_height: f64,
     region_mask: Option<&[bool]>,
     recover_thin_fringe: bool,
-    recover_residual_hatch: bool,
-    recover_course_receipts: bool,
-    recover_face_continuations: bool,
-    recover_hinged_doors: bool,
-    recover_jamb_stocks: bool,
-    recover_narrow_courses: bool,
-    recover_section_courses: bool,
-    recover_jamb_returns: bool,
-    recover_aligned_courses: bool,
-    recover_corner_courses: bool,
-    recover_transverse_courses: bool,
-    recover_interrupted_courses: bool,
+    recover_details: bool,
 ) -> Result<Extracted, String> {
-    let recover_residual_hatch = recover_thin_fringe && recover_residual_hatch;
+    let recover_details = recover_thin_fringe && recover_details;
     let mut stage = crate::stage_profile::scope("raster_luma_mask");
     let pixels = width
         .checked_mul(height)
@@ -332,27 +396,13 @@ pub(super) fn extract_with_residual_hatch(
     {
         return Err("Raster geometry has inconsistent pixels, mask or page dimensions".into());
     }
-    let mut luma = Vec::with_capacity(pixels);
-    let mut ink = Vec::with_capacity(pixels);
-    for (i, p) in rgba.chunks_exact(4).enumerate() {
-        // Transparent inputs are composited here too, so the public API cannot
-        // mistake invisible RGB data for source ink.
-        let alpha = p[3] as u32;
-        let gray = (77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32 + 128) >> 8;
-        let value = ((gray * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
-        let spread = p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap();
-        let eligible = region_mask.is_none_or(|m| m[i]);
-        luma.push(value);
-        // Colored room fills and highlighting cannot create a wall face.
-        ink.push(
-            eligible && value < THRESHOLD && (spread <= 25 || p[..3].iter().all(|v| *v <= 95)),
-        );
-    }
+    let (luma, ink) = luma_and_ink(rgba, region_mask);
     let min_run = ((width.min(height) as f64 * 0.007).round() as usize).max(12);
     let max_width = (width.min(height) as f64 * 0.030).max(8.);
     stage.next("raster_stripe_faces");
     let mut faces = Vec::new();
     let mut recovered_faces = Vec::new();
+    let mut rejected_pens = Vec::new();
     for vertical in [false, true] {
         let stripes = stripes(&ink, width, height, vertical, min_run)?;
         let mut thin_widths: Vec<_> = stripes
@@ -363,6 +413,7 @@ pub(super) fn extract_with_residual_hatch(
                 start < end
                     && (edge_support(
                         &ink,
+                        region_mask,
                         width,
                         height,
                         vertical,
@@ -373,6 +424,7 @@ pub(super) fn extract_with_residual_hatch(
                     ) >= 0.80
                         || edge_support(
                             &ink,
+                            region_mask,
                             width,
                             height,
                             vertical,
@@ -414,7 +466,15 @@ pub(super) fn extract_with_residual_hatch(
                     // A run-length change inside a broad solid fill is not a
                     // source edge. Require the actual outward pixel transition.
                     if edge_support(
-                        &ink, width, height, vertical, inside, outside, a as usize, b as usize,
+                        &ink,
+                        region_mask,
+                        width,
+                        height,
+                        vertical,
+                        inside,
+                        outside,
+                        a as usize,
+                        b as usize,
                     ) < 0.80
                     {
                         continue;
@@ -433,6 +493,7 @@ pub(super) fn extract_with_residual_hatch(
                 // An internal run-length split in a solid slab has neither.
                 if edge_support(
                     &ink,
+                    region_mask,
                     width,
                     height,
                     vertical,
@@ -443,6 +504,7 @@ pub(super) fn extract_with_residual_hatch(
                 ) < 0.80
                     && edge_support(
                         &ink,
+                        region_mask,
                         width,
                         height,
                         vertical,
@@ -455,6 +517,7 @@ pub(super) fn extract_with_residual_hatch(
                     if recover_thin_fringe
                         && let Some(face) = fringed_thin_face(
                             &ink,
+                            region_mask,
                             width,
                             height,
                             vertical,
@@ -468,6 +531,19 @@ pub(super) fn extract_with_residual_hatch(
                         if recovered_faces.len() < MAX_FACES {
                             recovered_faces.push(face);
                         }
+                    } else if recover_details
+                        && stripe.first == stripe.last
+                        && rejected_pens.len() < MAX_FACES
+                    {
+                        // A resampled pen may have a wider, broken fringe.
+                        // Keep this trace separate from general face pairing.
+                        rejected_pens.push(Face {
+                            vertical,
+                            coordinate: stripe.first as f64 + 0.5,
+                            start: a,
+                            end: b,
+                            ink_half_width: 0.5,
+                        });
                     }
                     continue;
                 }
@@ -562,11 +638,6 @@ pub(super) fn extract_with_residual_hatch(
     stage.next("raster_band_measurement");
     for (position, &i) in face_order.iter().enumerate() {
         let a = faces[i];
-        if sums.as_ref().is_none_or(|s| s.vertical != a.vertical) {
-            drop(sums.take());
-            sums = Some(CrossSums::new(&ink, &luma, width, height, a.vertical));
-        }
-        let sums = sums.as_ref().unwrap();
         for &j in &face_order[position + 1..] {
             let b = faces[j];
             if a.vertical != b.vertical {
@@ -692,6 +763,13 @@ pub(super) fn extract_with_residual_hatch(
             } else {
                 return Err("Raster band measurement exceeds pixel work budget".into());
             }
+            // Do not index an orientation with no viable pair of faces.
+            if sums.as_ref().is_some_and(|s| s.vertical != a.vertical) {
+                drop(sums.take());
+            }
+            let sums =
+                sums.get_or_insert_with(|| CrossSums::sparse(&ink, &luma, width, a.vertical));
+            sums.prepare(work);
             let mut density = Vec::with_capacity(hi - lo);
             let mut brightness = Vec::with_capacity(hi - lo);
             let mut edges = Vec::with_capacity(hi - lo);
@@ -726,13 +804,26 @@ pub(super) fn extract_with_residual_hatch(
                     edge_prefix[k + 1][side] = edge_prefix[k][side] + edges[k][side];
                 }
             }
-            let solid: Vec<_> = (0..density.len())
+            let mut solid: Vec<_> = (0..density.len())
                 .map(|k| {
                     let x = k.saturating_sub(radius);
                     let y = (k + radius + 1).min(density.len());
                     (prefix[y] - prefix[x]) / (y - x) as f64 >= 0.12
                 })
                 .collect();
+            // Cut before measuring each contiguous section. Both flanks
+            // must independently earn all material and face evidence.
+            if recover_details && thickness <= (cross_hi - cross_lo) as f64 * 1.5 {
+                glazing_cut::protect(
+                    &source_pixels,
+                    a.vertical,
+                    lo,
+                    cross_lo..cross_hi,
+                    thickness,
+                    &brightness,
+                    &mut solid,
+                );
+            }
             let mut k = 0;
             while k < solid.len() {
                 if !solid[k] {
@@ -786,17 +877,19 @@ pub(super) fn extract_with_residual_hatch(
                         && continuous_core
                         && inner_support.iter().all(|v| *v >= 0.065)
                         && (!recovered_pair || dense_material_tone(dark, mean_luma))
-                        && !(recovered_pair
-                            && mean_luma > 180.
-                            && dark <= 0.45
-                            && rule_matrix::contains(
+                        && !(recovered_pair && mean_luma > 180. && dark <= 0.45 && {
+                            // The form veto charges by row, so retain the
+                            // indexed bound for arbitrary cell widths.
+                            sums.prepare(usize::MAX);
+                            rule_matrix::contains(
                                 &faces[..original_faces],
                                 [a, b],
                                 [lo + first, lo + end],
                                 [width, height],
                                 sums,
                                 &mut rule_work_budget,
-                            ))
+                            )
+                        })
                     {
                         let from = (lo + first) as f64;
                         let to = (lo + end) as f64;
@@ -862,8 +955,16 @@ pub(super) fn extract_with_residual_hatch(
             }
         }
     }
+    // The threshold and smoothing tests tolerate small gaps in real ink.
+    // Missing pixels and authored strokes are unknown, not observed paper.
+    // Only allow a complete image-supported section to anchor later proofs.
+    let supported = |b: &RasterBand| {
+        region_mask
+            .is_none_or(|m| support::supported_box(m, width, support::band_bounds(b, [sx, sy])))
+    };
     // Complete the old strict + hatch sequence before adding any recovery.
     bands.append(&mut hatch_bands);
+    bands.retain(supported);
     let original_bands = bands.len();
     // Recovery is additive: it may not replace an established parallel body,
     // even if a new observation appears wider or has a higher material score.
@@ -881,19 +982,21 @@ pub(super) fn extract_with_residual_hatch(
             .into_iter()
             .map(|(band, seed)| (band, Some(seed))),
     ) {
+        if !supported(&band) {
+            continue;
+        }
         if bands[..original_bands]
             .iter()
             .any(|old| parallel_bands_overlap(old, &band))
         {
-            if recover_residual_hatch && let Some(seed) = seed {
+            if recover_details && let Some(seed) = seed {
                 rejected_hatch.push(seed);
             }
         } else {
             bands.push(band);
         }
     }
-    let bands_before_residuals = bands.len();
-    let raster_course_receipts = if recover_thin_fringe && recover_course_receipts {
+    let raster_course_receipts = if recover_details {
         let _profile = crate::stage_profile::scope("raster_course_receipt_measurement");
         course_receipts::derive(&source_pixels, &bands, &primitives)
     } else {
@@ -921,6 +1024,27 @@ pub(super) fn extract_with_residual_hatch(
             &rejected_hatch,
             capacity,
         );
+        bands.retain(supported);
+    }
+    if !rejected_pens.is_empty() {
+        let _profile = crate::stage_profile::scope("raster_thin_continuation");
+        thin_continuation::append(
+            &source_pixels,
+            &faces,
+            &mut primitives,
+            &mut bands,
+            &rejected_pens,
+            &raster_course_receipts,
+        );
+    }
+    if recover_details {
+        let _profile = crate::stage_profile::scope("raster_tinted_course");
+        tinted_course::append(
+            &source_pixels,
+            &faces[..original_faces],
+            &mut primitives,
+            &mut bands,
+        );
     }
     let supported_faces: std::collections::HashSet<_> = bands[original_bands..]
         .iter()
@@ -932,25 +1056,41 @@ pub(super) fn extract_with_residual_hatch(
         index += 1;
         keep
     });
-    let raster_face_continuations = if recover_thin_fringe && recover_face_continuations {
+    let raster_face_continuations = if recover_details {
         let _profile = crate::stage_profile::scope("raster_face_continuation_measurement");
         face_continuation::collect(&source_pixels, &bands, &primitives)
     } else {
         vec![]
     };
-    let raster_hinged_doors = if recover_thin_fringe && recover_hinged_doors {
+    let raster_hinged_doors = if recover_details {
         let _profile = crate::stage_profile::scope("raster_hinged_door_measurement");
         hinged_doors::collect(&source_pixels, &faces[..original_faces])
     } else {
         vec![]
     };
-    let raster_jamb_stocks = if recover_jamb_stocks && !raster_hinged_doors.is_empty() {
+    let raster_framed_doors = if recover_details {
+        let _profile = crate::stage_profile::scope("raster_framed_door_measurement");
+        hinged_doors::collect_framed(
+            &source_pixels,
+            &faces[..original_faces],
+            &raster_hinged_doors,
+        )
+    } else {
+        vec![]
+    };
+    let raster_window_frames = if recover_details {
+        let _profile = crate::stage_profile::scope("raster_window_measurement");
+        hinged_doors::collect_windows(&source_pixels)
+    } else {
+        vec![]
+    };
+    let raster_jamb_stocks = if recover_details && !raster_hinged_doors.is_empty() {
         let _profile = crate::stage_profile::scope("raster_jamb_stock_measurement");
         jamb_stocks::collect(&source_pixels, &raster_hinged_doors, &bands)
     } else {
         vec![]
     };
-    let raster_narrow_courses = if recover_narrow_courses && !raster_jamb_stocks.is_empty() {
+    let raster_narrow_courses = if recover_details && !raster_jamb_stocks.is_empty() {
         let _profile = crate::stage_profile::scope("raster_narrow_course_measurement");
         narrow_courses::collect(
             &source_pixels,
@@ -961,7 +1101,7 @@ pub(super) fn extract_with_residual_hatch(
     } else {
         vec![]
     };
-    let raster_section_courses = if recover_section_courses && !raster_narrow_courses.is_empty() {
+    let raster_section_courses = if recover_details && !raster_narrow_courses.is_empty() {
         let _profile = crate::stage_profile::scope("raster_section_course_measurement");
         narrow_courses::collect_sections(
             &source_pixels,
@@ -973,7 +1113,7 @@ pub(super) fn extract_with_residual_hatch(
     } else {
         vec![]
     };
-    let raster_jamb_returns = if recover_jamb_returns && !raster_jamb_stocks.is_empty() {
+    let raster_jamb_returns = if recover_details && !raster_jamb_stocks.is_empty() {
         let _profile = crate::stage_profile::scope("raster_jamb_return_measurement");
         narrow_courses::collect_jamb_returns(
             &source_pixels,
@@ -984,7 +1124,7 @@ pub(super) fn extract_with_residual_hatch(
     } else {
         vec![]
     };
-    let raster_aligned_courses = if recover_aligned_courses
+    let raster_aligned_courses = if recover_details
         && !raster_section_courses.is_empty()
         && !raster_face_continuations.is_empty()
     {
@@ -1000,7 +1140,7 @@ pub(super) fn extract_with_residual_hatch(
     } else {
         vec![]
     };
-    let raster_corner_courses = if recover_corner_courses && !raster_aligned_courses.is_empty() {
+    let raster_corner_courses = if recover_details && !raster_aligned_courses.is_empty() {
         let _profile = crate::stage_profile::scope("raster_corner_course_measurement");
         narrow_courses::collect_corner_courses(
             &source_pixels,
@@ -1014,7 +1154,7 @@ pub(super) fn extract_with_residual_hatch(
     } else {
         vec![]
     };
-    let raster_transverse_courses = if recover_transverse_courses
+    let raster_transverse_courses = if recover_details
         && !raster_jamb_returns.is_empty()
         && !raster_corner_courses.is_empty()
     {
@@ -1030,20 +1170,53 @@ pub(super) fn extract_with_residual_hatch(
     } else {
         vec![]
     };
-    let raster_interrupted_courses = if recover_interrupted_courses {
+    let raster_interrupted_courses = if recover_details {
         let _profile = crate::stage_profile::scope("raster_interrupted_course_measurement");
         narrow_courses::collect_interrupted_courses(&source_pixels, &bands, &raster_hinged_doors)
     } else {
         vec![]
     };
+    let mut pixel_swings = vec![];
+    // Keep the extra review observations out of all previous evidence and
+    // receipt passes. Only consider fully visible scans with no aperture or
+    // insulation receipts on which a placement rule might already depend.
+    if recover_details
+        && region_mask.is_none()
+        && raster_hinged_doors.is_empty()
+        && raster_framed_doors.is_empty()
+        && raster_window_frames.is_empty()
+        && raster_course_receipts.is_empty()
+        && bands.iter().all(|b| b.hatch.is_none())
+    {
+        let _profile = crate::stage_profile::scope("raster_residual_face_review");
+        crate::walls::raster_faces::recover(
+            [width, height],
+            [sx, sy],
+            &ink,
+            &luma,
+            &mut primitives,
+            &mut bands,
+            [MAX_FACES, MAX_BANDS],
+        );
+        pixel_swings = crate::openings::pixel_swings::collect(
+            [width, height],
+            [sx, sy],
+            &ink,
+            &luma,
+            &primitives,
+            &bands,
+        );
+    }
     Ok(Extracted {
+        pixel_swings,
         primitives,
         bands,
         threshold: THRESHOLD,
-        bands_before_residuals,
         raster_course_receipts,
         raster_face_continuations,
         raster_hinged_doors,
+        raster_framed_doors,
+        raster_window_frames,
         raster_jamb_stocks,
         raster_narrow_courses,
         raster_section_courses,
@@ -1067,42 +1240,90 @@ fn stripes(
     } else {
         (width, height)
     };
+    if major < min_run {
+        return Ok(Vec::new());
+    }
     let mut active: Vec<Stripe> = Vec::new();
     let mut complete = Vec::new();
-    for across in 0..minor {
-        let at = |along: usize| {
-            ink[if vertical {
-                along * width + across
-            } else {
-                across * width + along
-            }]
-        };
-        let mut runs = Vec::new();
-        let mut k = 0;
-        while k < major {
-            if !at(k) {
-                k += 1;
-                continue;
-            }
-            let start = k;
-            let mut last = k;
-            k += 1;
-            while k < major {
-                if at(k) {
-                    last = k;
-                    k += 1;
-                } else if k + 1 < major && at(k + 1) {
-                    k += 1;
-                } else {
-                    break;
+    let mut next = Vec::new();
+    let mut runs = Vec::new();
+    // Traverse the image once in row order, even when measuring columns.
+    // Keep only nonempty column runs, evicting each as it is joined.
+    // Huge, extremely narrow inputs use the bounded single-line path.
+    let mut columns = Vec::new();
+    if vertical && width <= 8192 {
+        columns.resize_with(width, Vec::new);
+        let mut spans = vec![(0usize, 0usize); width];
+        let mut count = 0;
+        for (y, row) in ink.chunks_exact(width).enumerate() {
+            for (x, &dark) in row.iter().enumerate() {
+                if !dark {
+                    continue;
                 }
+                let (start, end) = &mut spans[x];
+                // Up to one light pixel can be crossed, only between
+                // actual dark pixels. Trailing light is never measured.
+                if y > *end + 1 || *end == 0 {
+                    if *end - *start >= min_run {
+                        columns[x].push((*start, *end));
+                        count += 1;
+                        if count > MAX_FACES * 4 * 8 {
+                            // Fall back to the original scan order for dense
+                            // pages rather than holding an unbounded run list.
+                            columns.clear();
+                            break;
+                        }
+                    }
+                    *start = y;
+                }
+                *end = y + 1;
             }
-            if last + 1 - start >= min_run {
-                runs.push((start, last + 1));
+            if columns.is_empty() {
+                break;
             }
         }
-        let mut next = Vec::new();
-        for (start, end) in runs {
+        for (dest, (start, end)) in columns.iter_mut().zip(spans) {
+            if end - start >= min_run {
+                dest.push((start, end));
+            }
+        }
+    }
+    for across in 0..minor {
+        if let Some(stored) = columns.get_mut(across) {
+            runs = std::mem::take(stored);
+        } else {
+            let at = |along: usize| {
+                ink[if vertical {
+                    along * width + across
+                } else {
+                    across * width + along
+                }]
+            };
+            let mut k = 0;
+            while k < major {
+                if !at(k) {
+                    k += 1;
+                    continue;
+                }
+                let start = k;
+                let mut last = k;
+                k += 1;
+                while k < major {
+                    if at(k) {
+                        last = k;
+                        k += 1;
+                    } else if k + 1 < major && at(k + 1) {
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if last + 1 - start >= min_run {
+                    runs.push((start, last + 1));
+                }
+            }
+        }
+        for (start, end) in runs.drain(..) {
             let matching = active
                 .iter()
                 .enumerate()
@@ -1133,8 +1354,8 @@ fn stripes(
             stripe.ends.push(end);
             next.push(stripe);
         }
-        complete.extend(active);
-        active = next;
+        complete.append(&mut active);
+        std::mem::swap(&mut active, &mut next);
         if complete.len() + active.len() > MAX_FACES * 4 {
             return Err("Raster page exceeds sustained-run budget".into());
         }
@@ -1146,6 +1367,51 @@ fn stripes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn masked_luma_matches_scalar_including_partial_alpha_and_tail() {
+        let n = 65_553;
+        let mut rgba = vec![255; n * 4];
+        for (i, p) in rgba.chunks_exact_mut(4).enumerate().skip(32) {
+            p.copy_from_slice(&[i as u8, (i * 13) as u8, (i * 7) as u8, (i / 256) as u8]);
+        }
+        let mask: Vec<_> = (0..n).map(|i| i >= 64 && i % 5 != 0).collect();
+        for region in [None, Some(mask.as_slice())] {
+            let (luma, ink) = luma_and_ink(&rgba, region);
+            for (i, p) in rgba.chunks_exact(4).enumerate() {
+                let a = p[3] as u32;
+                let g = (77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32 + 128) >> 8;
+                let gray = ((g * a + 255 * (255 - a) + 127) / 255) as u8;
+                let spread = p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap();
+                let allowed = region.is_none_or(|m| m[i]);
+                assert_eq!(luma[i], if allowed { gray } else { 255 });
+                assert_eq!(
+                    ink[i],
+                    allowed
+                        && gray < THRESHOLD
+                        && (spread <= 25 || p[..3].iter().all(|v| *v <= 95))
+                );
+            }
+        }
+    }
+    #[test]
+    fn column_stripes_match_transposed_row_runs_with_single_pixel_gaps() {
+        let (w, h) = (193, 131);
+        let mut ink = vec![false; w * h];
+        let mut transposed = ink.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let dark = (x * 73 + y * 17 + x * y) % 11 < 8;
+                ink[y * w + x] = dark;
+                transposed[x * h + y] = dark;
+            }
+        }
+        for run in [1, 2, 12, 18, 131] {
+            assert_eq!(
+                stripes(&ink, w, h, true, run).unwrap(),
+                stripes(&transposed, h, w, false, run).unwrap()
+            );
+        }
+    }
     fn canvas(w: usize, h: usize) -> Vec<u8> {
         vec![255; w * h * 4]
     }
@@ -1584,6 +1850,9 @@ mod tests {
         let ink: Vec<_> = luma.iter().map(|v| *v < 100).collect();
         for vertical in [false, true] {
             let sums = CrossSums::new(&ink, &luma, w, h, vertical);
+            let mut sparse = CrossSums::sparse(&ink, &luma, w, vertical);
+            sparse.prepare(w * h - 1);
+            assert!(sparse.sums.is_empty());
             let (major, minor) = if vertical { (h, w) } else { (w, h) };
             for along in 0..major {
                 for lo in 0..minor {
@@ -1599,9 +1868,12 @@ mod tests {
                             expected[1] += luma[i] as u32;
                         }
                         assert_eq!(sums.sum(along, lo, hi), expected);
+                        assert_eq!(sparse.sum(along, lo, hi), expected);
                     }
                 }
             }
+            sparse.prepare(1);
+            assert_eq!(sparse.sums, sums.sums);
         }
         let (w, h) = (400, 200);
         let mut p = canvas(w, h);

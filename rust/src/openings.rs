@@ -2,12 +2,20 @@
 use crate::model::*;
 use std::collections::BTreeSet;
 pub(crate) mod batt_window_frames;
+pub(crate) mod bypass;
+pub(crate) mod capped_layered;
+pub(crate) mod cased_studs;
+pub(crate) mod composite_swing;
 pub(crate) mod dashed_swing;
 mod exterior_frame;
 pub(crate) mod exterior_swing;
+mod inter_window_pier;
+pub(crate) mod pixel_swings;
+pub(crate) mod pixel_windows;
 pub(crate) use exterior_frame::{
     append as append_exterior_window_frames, validate as validate_exterior_window_frames,
 };
+pub(crate) mod layered_swing;
 pub(crate) mod layerless_overhead;
 pub(crate) mod overhead_frame;
 pub mod physical_jambs;
@@ -19,6 +27,7 @@ pub(crate) use physical_view::{
 };
 mod paired_gap;
 pub(crate) use paired_gap::validate as validate_paired_gap_openings;
+pub(crate) mod rebated_swing;
 mod segmented_caps;
 mod short_swing;
 mod single_gap;
@@ -29,6 +38,31 @@ mod tests;
 pub use swing::door_leaf_walls;
 
 pub(crate) const AUTHORED_GAP_LEAF_TOLERANCE_RATIO: f64 = 0.0125;
+
+// Earlier source filters can leave gaps in detector serials. Do not reuse
+// an occupied serial or change the identity of an unrelated opening.
+fn assign_recovered_ids(page: &PageScan, evidence: OpeningEvidence, additions: &mut [Opening]) {
+    if additions.is_empty() {
+        return;
+    }
+    let used: std::collections::HashSet<_> = page
+        .openings
+        .iter()
+        .filter(|o| o.evidence != evidence)
+        .map(|o| o.id.as_str())
+        .collect();
+    let mut serial = used.len();
+    for o in additions {
+        loop {
+            serial += 1;
+            let id = format!("p{}:opening:{serial}", page.page_number);
+            if !used.contains(id.as_str()) {
+                o.id = id;
+                break;
+            }
+        }
+    }
+}
 
 pub(crate) fn append_authored_interior_gaps(page: &mut PageScan) -> Result<(), String> {
     let recovered = single_gap::proposals(page)?;
@@ -73,6 +107,32 @@ pub(crate) fn validate_swing_sources(
     o: &Opening,
     sources: &std::collections::HashMap<&str, &Primitive>,
 ) -> bool {
+    // A measured two-jamb gap can have an ambiguous swing or a
+    // non-swinging symbol. The paired network replays its full symbol proof.
+    if o.evidence == OpeningEvidence::PairedWallGap && o.operation != "Hinged" {
+        return o.swing_observations.is_empty() && o.hinge.is_none()
+            && o.physical_jambs.is_none() && o.requires_review;
+    }
+    if o.evidence == OpeningEvidence::CappedBypassDoor {
+        return o.kind == OpeningKind::Door
+            && o.operation == "Sliding"
+            && o.hinge.is_none()
+            && o.swing_observations.is_empty()
+            && o.physical_jambs.is_none()
+            && o.host_wall_id.is_empty()
+            && o.host_wall_ids.is_empty()
+            && o.source_ids.len() == 6
+            && o.source_ids
+                .iter()
+                .all(|id| sources.contains_key(id.as_str()))
+            && o.requires_review;
+    }
+    if o.evidence == OpeningEvidence::CappedLayeredSwing {
+        return capped_layered::validate_swing(o, sources);
+    }
+    if o.evidence == OpeningEvidence::CompositeJambSwing {
+        return composite_swing::validate_swing(o, sources);
+    }
     if o.evidence == OpeningEvidence::LayerlessDashedSwing {
         return dashed_swing::validate_swing(o, sources);
     }
@@ -700,6 +760,7 @@ pub fn detect(page: &Page, walls: &[Wall], o: &Options) -> Result<Vec<Opening>, 
         }
     }
     let mut proposals = swing::shared_apertures(door_proposals, o.snap_tolerance)?;
+    rebated_swing::correct(page, walls, &mut proposals)?;
     // An explicit CAD window stroke must project onto one finite and parallel host.
     for p in &page.primitives {
         if p.layer_kind() != LayerKind::Window {
@@ -832,6 +893,14 @@ pub fn detect(page: &Page, walls: &[Wall], o: &Options) -> Result<Vec<Opening>, 
     if page.pdf_input.is_some() && page.primitives.iter().any(sketch_frames::is_sketch) {
         let sources = page.primitives.iter().map(|p| (p.id.as_str(), p)).collect();
         out.retain(|opening| !sketch_frames::outside_authored_wall(opening, &sources, &wall_by_id));
+    }
+    // Keep detector serials stable. Remove the duplicate before any routing,
+    // window grouping or physical cuts can refer to the false pane.
+    let insets = exterior_swing::leaf_insets(&page.primitives, &wall_by_id, &out);
+    out.retain(|o| !insets.contains(&o.id));
+    if page.pdf_input.is_some() {
+        inter_window_pier::remove(&page.primitives, &frame_sources, &wall_by_id, &mut out);
+        cased_studs::expand(&page.primitives, &frame_sources, &wall_by_id, &mut out);
     }
     Ok(out)
 }

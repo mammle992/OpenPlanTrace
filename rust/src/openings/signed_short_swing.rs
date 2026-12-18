@@ -14,6 +14,7 @@ use std::{
     collections::{BTreeSet, HashMap},
 };
 
+pub(crate) mod returns;
 mod standalone;
 
 const PAIR_PREFIX: &str = "authored-short-swing-pair:";
@@ -986,8 +987,7 @@ mod tests {
         assert_eq!(source.openings.len(), 1);
     }
 
-    #[test]
-    fn standalone_short_swing_uses_exact_rough_edges_and_both_painted_jambs() {
+    fn painted_single() -> PageScan {
         let p = Point::new;
         let mut source = original();
         source.openings.clear();
@@ -1019,6 +1019,91 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec(),
         );
+        source
+    }
+
+    #[test]
+    fn signed_return_needs_two_placed_jambs_and_replays_the_leaf() {
+        use crate::placement::{WallDecision, WallReason, WallStatus};
+        use std::f64::consts::FRAC_PI_2;
+        let p = Point::new;
+        let mut page = painted_single();
+        page.primitives.retain(|p| !p.id.starts_with("pdf:single:"));
+        let mut leaf = leaf_ink(
+            "pdf:right-angle",
+            p(160., 60.),
+            -FRAC_PI_2,
+            FRAC_PI_2,
+            -FRAC_PI_2,
+        );
+        for v in &mut leaf {
+            if matches!(v.shape, Shape::Line { .. }) {
+                v.stroke_width = Some(0.1);
+            }
+        }
+        page.primitives.extend(leaf);
+        page.walls.clear();
+        let mut ds = Vec::new();
+        for (id, paint, a, b) in [
+            ("interior-return:left", "pdf:left jamb stock", 149., 158.8),
+            ("other", "pdf:right jamb stock", 200., 191.2),
+        ] {
+            page.walls.push(Wall {
+                id: id.into(),
+                page: 1,
+                start: p(a, 61.25),
+                end: p(b, 61.25),
+                thickness: 3.5,
+                body: BodyEvidence::FilledBody,
+                curve: None,
+                source_ids: vec![paint.into()],
+                requires_review: true,
+            });
+            ds.push(WallDecision {
+                wall_id: id.into(),
+                status: WallStatus::Ready,
+                reason: WallReason::SourceBoundedInteriorReturn,
+                component_id: id.into(),
+                component_wall_count: 1,
+                junction_node_ids: vec![],
+                support_wall_ids: vec![],
+                support_source_ids: vec![paint.into()],
+                opening_ids: vec![],
+                room_ids: vec![],
+                placement_extent: None,
+            });
+        }
+        page.placement_decisions = Some(ds);
+        let mut found = page.clone();
+        returns::append(&mut found);
+        assert_eq!(found.openings.len(), 1);
+        let o = &found.openings[0];
+        assert_eq!(o.host_wall_ids, ["interior-return:left", "other"]);
+        assert_eq!((o.start, o.end), (p(158.8, 61.25), p(191.2, 61.25)));
+        assert!(returns::rewind(&mut Cow::Borrowed(&found), false).is_err());
+        assert!(returns::rewind(&mut Cow::Borrowed(&page), true).is_err());
+        returns::rewind(&mut Cow::Borrowed(&found), true).unwrap();
+        found.openings[0].host_wall_ids.reverse();
+        assert!(returns::rewind(&mut Cow::Borrowed(&found), true).is_err());
+        for i in 0..4 {
+            let mut negative = page.clone();
+            match i {
+                0 => negative.primitives.retain(|p| p.id != "pdf:single code"),
+                1 => negative
+                    .primitives
+                    .retain(|p| p.id != "pdf:right-angle:leaf:3"),
+                2 => negative.walls[0].end.x -= 0.05,
+                _ => negative.placement_decisions.as_mut().unwrap()[1].status = WallStatus::Review,
+            }
+            returns::append(&mut negative);
+            assert!(negative.openings.is_empty(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn standalone_short_swing_uses_exact_rough_edges_and_both_painted_jambs() {
+        let p = Point::new;
+        let mut source = painted_single();
         let mut detected = source.clone();
         append_v51(&mut detected).unwrap();
         let [older_pair, standalone] = detected.openings.as_slice() else {

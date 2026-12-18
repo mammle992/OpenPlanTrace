@@ -475,6 +475,17 @@ fn crop_drafts_filter_aggregate_and_fail_before_replacing_output() {
     assert_eq!(fs::read_to_string(&output).unwrap(), "old output");
     fs::write(&input, data).unwrap();
     assert!(
+        !run(
+            "kvemo-profile-template",
+            &input,
+            &["--json", output.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_to_string(&output).unwrap(), "old output");
+    let output = scratch.0.join("new-profile.json");
+    assert!(
         run(
             "kvemo-profile-template",
             &input,

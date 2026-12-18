@@ -1,7 +1,7 @@
 //! Opposed short raster returns can be credible without building-scale
 //! connectivity. Their witnesses establish wall role, never additional solid.
 use super::{BandIndex, corroborated_hatch, hatch_material, is_raster};
-use crate::input::raster::{PdfRoute, RasterBand};
+use crate::input::raster::RasterBand;
 use crate::model::{PageScan, Point, Shape, Wall};
 use crate::placement::{WallDecision, WallReason, WallStatus, effective_wall, overlap};
 use std::collections::HashMap;
@@ -163,12 +163,11 @@ fn proof<'a>(a: &Candidate<'a>, b: &Candidate<'a>, pixel: f64) -> Option<Proof<'
 }
 
 pub(in crate::placement) fn select(page: &PageScan, decisions: &mut [WallDecision]) {
-    let Some(info) = page.pdf_input.as_ref().filter(|p| {
-        p.route == PdfRoute::Raster
-            && p.analysis_revision == 1
-            && p.render_width > 0
-            && p.render_height > 0
-    }) else {
+    let Some(info) = page
+        .pdf_input
+        .as_ref()
+        .filter(|p| p.allows_raster_recovery() && p.render_width > 0 && p.render_height > 0)
+    else {
         return;
     };
     if page.walls.len() > 2048 {

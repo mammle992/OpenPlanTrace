@@ -412,14 +412,7 @@ fn proposals(page: &PageScan) -> Result<Vec<Opening>, String> {
     result.dedup_by(|a, b| {
         a.start == b.start && a.end == b.end && a.host_wall_ids == b.host_wall_ids
     });
-    let count = page
-        .openings
-        .iter()
-        .filter(|o| o.evidence != OpeningEvidence::ExteriorFrameGap)
-        .count();
-    for (index, window) in result.iter_mut().enumerate() {
-        window.id = format!("p{}:opening:{}", page.page_number, count + index + 1);
-    }
+    super::assign_recovered_ids(page, OpeningEvidence::ExteriorFrameGap, &mut result);
     Ok(result)
 }
 

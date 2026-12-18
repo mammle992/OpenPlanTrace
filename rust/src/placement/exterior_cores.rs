@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 mod corner_patch;
 mod finite_batts;
-mod interior;
+pub(super) mod interior;
 mod interior_corners;
 mod interior_jambs;
 mod interior_seams;
@@ -44,7 +44,7 @@ pub(super) fn exterior_layer(name: &str) -> bool {
             .any(|word| matches!(word, "exterior" | "external" | "yttervegg" | "yttervegger"))
 }
 
-fn body(tile: &insulation::MaterialTile, page: u32, index: usize) -> Option<Wall> {
+pub(super) fn body(tile: &insulation::MaterialTile, page: u32, index: usize) -> Option<Wall> {
     batt_body(tile, page, index, 2.)
 }
 
@@ -152,7 +152,7 @@ struct Rail<'a> {
     stroked: bool,
 }
 
-fn draw_path(id: &str) -> &str {
+pub(super) fn draw_path(id: &str) -> &str {
     id.rsplit_once(":subpath:").map_or(id, |(path, _)| path)
 }
 

@@ -7,6 +7,7 @@ use crate::{
     placement::{WallStatus, effective_wall},
 };
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+pub(super) mod framed;
 
 const MAX_WORK: usize = 12_000_000;
 
@@ -248,7 +249,7 @@ impl Aperture {
 
 fn blocked(
     area: Aperture,
-    members: [usize; 2],
+    members: &[usize],
     page: &PageScan,
     walls: &HashMap<&str, &Wall>,
     ready: &[std::borrow::Cow<'_, Wall>],
@@ -527,7 +528,7 @@ pub(super) fn proposals(
             let Some((bounds, proof)) = find_casing([a, b], axis, &local, &ids, &mut work)? else {
                 continue;
             };
-            if blocked(bounds, members, page, &walls, &ready, &paints, &mut work)? {
+            if blocked(bounds, &members, page, &walls, &ready, &paints, &mut work)? {
                 continue;
             }
             let center = bounds.sides[0].midpoint(bounds.sides[1]);

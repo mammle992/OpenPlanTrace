@@ -10,8 +10,8 @@ use super::{
 };
 use crate::{
     input::raster::{
-        PdfInput, PdfRoute, RasterAlignedCourseReceipt, RasterCoursePatch,
-        RasterFaceContinuationReceipt, RasterHingedDoorReceipt, RasterSectionCourseReceipt,
+        PdfInput, RasterAlignedCourseReceipt, RasterCoursePatch, RasterFaceContinuationReceipt,
+        RasterHingedDoorReceipt, RasterSectionCourseReceipt,
     },
     model::{Point, Primitive},
 };
@@ -669,8 +669,7 @@ pub(crate) fn verified_aligned_courses(
     if records.is_empty() {
         return Ok(vec![]);
     }
-    if info.route != PdfRoute::Raster
-        || info.analysis_revision != 1
+    if !info.allows_raster_recovery()
         || info.threshold != THRESHOLD
         || records.len() > MAX_RECEIPTS
         || info.render_width == 0

@@ -14,6 +14,7 @@ fn window_units(
     page: &PageScan,
     combine_panes: bool,
     recover_frames: bool,
+    framed_sashes: bool,
 ) -> Result<WindowUnits, String> {
     let frame_owners = super::units::owners(page)?;
     let mut owners = frame_owners
@@ -57,11 +58,25 @@ fn window_units(
             frames.push(frame.opening);
         }
     }
+    if framed_sashes {
+        for (i, mut group) in super::composite::framed::proposals(page, &owners, &frames)
+            .into_iter()
+            .enumerate()
+        {
+            group.opening.id = format!("p{}:cased-window:{}", page.page_number, i + 1);
+            for member in group.members {
+                if owners[member].replace(group.opening.id.clone()).is_some() {
+                    return Err("window pane has multiple frame owners".into());
+                }
+            }
+            frames.push(group.opening);
+        }
+    }
     Ok(WindowUnits { owners, frames })
 }
 
 pub(crate) fn separate_panes(page: &mut PageScan) -> Result<(), String> {
-    let units = window_units(page, true, true)?;
+    let units = window_units(page, true, true, true)?;
     if units.frames.is_empty() && units.owners.iter().all(Option::is_none) {
         return Ok(());
     }
@@ -158,8 +173,9 @@ pub(crate) fn validate_window_units(
     observed: &PageScan,
     combine_panes: bool,
     recover_frames: bool,
+    framed_sashes: bool,
 ) -> Result<(), String> {
-    let units = window_units(observed, combine_panes, recover_frames)?;
+    let units = window_units(observed, combine_panes, recover_frames, framed_sashes)?;
     if !page
         .openings
         .iter()

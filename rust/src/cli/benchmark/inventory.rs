@@ -1,6 +1,9 @@
-use openplantrace_rs::model::{Point, Scan};
+use openplantrace_rs::{
+    input::raster::PdfRoute,
+    model::{Point, Scan, Shape},
+};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub(super) const GROUPS: &[(&str, &str)] = &[
     ("regionMetrics", "regions"),
@@ -19,8 +22,13 @@ pub(super) struct Inventory {
     pub counts: BTreeMap<String, usize>,
     pub groups: BTreeMap<&'static str, Vec<Value>>,
     pub calibrated: bool,
+    /// Authored geometry only. Pixel-derived faces retain line shapes but are
+    /// explicitly excluded by their recorded raster provenance.
     pub has_vector_geometry: bool,
-    pub image_only_pages: usize,
+    pub has_raster_geometry: bool,
+    /// Aggregate route is known only when every included PDF page records one.
+    /// A vector page and a raster page together form a mixed document.
+    pub pdf_route: Option<PdfRoute>,
 }
 fn bounds(pts: impl IntoIterator<Item = Point>) -> Value {
     let mut pts = pts.into_iter();
@@ -153,29 +161,48 @@ impl Inventory {
         for (kind, records) in &groups {
             counts.insert((*kind).into(), records.len());
         }
+        let (mut vector_pages, mut raster_pages, mut routed_pages) = (false, false, 0usize);
+        let (mut has_vector_geometry, mut has_raster_geometry) = (false, false);
+        for page in &scan.pages {
+            let raster_ids: HashSet<_> = page
+                .pdf_input
+                .iter()
+                .flat_map(|info| info.raster_source_ids.iter().map(String::as_str))
+                .collect();
+            for primitive in &page.primitives {
+                if matches!(
+                    primitive.shape,
+                    Shape::Line { .. } | Shape::Polyline { .. } | Shape::Arc { .. }
+                ) {
+                    if raster_ids.contains(primitive.id.as_str()) {
+                        has_raster_geometry = true;
+                    } else {
+                        has_vector_geometry = true;
+                    }
+                }
+            }
+            if let Some(info) = &page.pdf_input {
+                routed_pages += 1;
+                vector_pages |= matches!(info.route, PdfRoute::Vector | PdfRoute::Mixed);
+                raster_pages |= matches!(info.route, PdfRoute::Raster | PdfRoute::Mixed);
+            }
+        }
+        let pdf_route =
+            (!scan.pages.is_empty() && routed_pages == scan.pages.len()).then(|| {
+                match (vector_pages, raster_pages) {
+                    (true, true) => PdfRoute::Mixed,
+                    (false, true) => PdfRoute::Raster,
+                    _ => PdfRoute::Vector,
+                }
+            });
         Self {
             counts,
             groups,
             calibrated: !scan.pages.is_empty()
                 && scan.pages.iter().all(|p| p.units_to_millimeters.is_some()),
-            has_vector_geometry: scan.pages.iter().flat_map(|p| &p.primitives).any(|p| {
-                matches!(
-                    p.shape,
-                    openplantrace_rs::model::Shape::Line { .. }
-                        | openplantrace_rs::model::Shape::Polyline { .. }
-                        | openplantrace_rs::model::Shape::Arc { .. }
-                )
-            }),
-            image_only_pages: scan
-                .pages
-                .iter()
-                .filter(|p| {
-                    !p.primitives.is_empty()
-                        && p.primitives.iter().all(|p| {
-                            matches!(p.shape, openplantrace_rs::model::Shape::Image { .. })
-                        })
-                })
-                .count(),
+            has_vector_geometry,
+            has_raster_geometry,
+            pdf_route,
         }
     }
 }

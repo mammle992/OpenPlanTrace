@@ -8,16 +8,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod authored;
+mod batt_boundaries;
 mod batt_door_thresholds;
 mod batt_thresholds;
+mod corner_glazing;
 mod exterior_boundaries;
 mod exterior_finite_contacts;
 mod exterior_paint_joints;
 mod exterior_thresholds;
 mod finite_paint_contacts;
 mod nominal_axis;
+mod paired_runs;
 mod painted_contact;
 mod stepped_jambs;
+
+pub(crate) use paired_runs::{build_paired_runs, paired_runs_consistent};
 
 const MAX_WALLS: usize = 12_000;
 const MAX_SPANS: usize = 40_000;
@@ -26,8 +31,13 @@ const MAX_WORK: usize = 16_000_000;
 const MAX_FACE_VERTICES: usize = 4096;
 const MAX_GAPS: usize = 4096;
 const BODY_CONTACT: &str = "finite_aperture_clipped_wall_material_contact";
+const PANEL_CAP: &str = "placement_ready_panel_cap_axis";
+pub(crate) const STOCK_APERTURE_THRESHOLD: &str = exterior_thresholds::EVIDENCE;
+pub(crate) const BATT_APERTURE_THRESHOLD: &str = batt_thresholds::EVIDENCE;
+pub(crate) const RECESSED_BATT_THRESHOLD: &str = batt_door_thresholds::EVIDENCE;
 pub(crate) const STEPPED_APERTURE_THRESHOLD: &str = stepped_jambs::THRESHOLD;
 pub(crate) const STEPPED_APERTURE_JAMB: &str = stepped_jambs::JAMB;
+pub(crate) const CORNER_GLAZING_THRESHOLD: &str = "signed_batt_corner_glazing_return_no_material";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +79,8 @@ pub enum ConnectionKind {
     RasterInterruptedCornerSeat,
     MaskedStockContact,
     BearingStockContact,
+    WindowCornerContact,
+    PanelJoint,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -445,6 +457,103 @@ fn raster_jamb_axis(opening: &Opening, hosts: &[&Wall], eps: f64) -> Option<(Rec
     match_caps(a, b).or_else(|| match_caps(b, a))
 }
 
+/// A working leaf is shorter than the cut around its frame. Only when two
+/// existing ready raster bodies end exactly on the measured rough cuts can
+/// the graph represent the entire frame as a non-material threshold.
+fn inset_raster_threshold(
+    page: &PageScan,
+    opening: &Opening,
+    eligible: &[usize],
+    eps: f64,
+) -> Option<(Rect, FramedDoor)> {
+    if opening.evidence != OpeningEvidence::RasterFiniteHingedDoor {
+        return None;
+    }
+    let info = page.pdf_input.as_ref()?;
+    if info.raster_framed_doors.is_empty() || info.raster_framed_doors.len() > 16 {
+        return None;
+    }
+    let sx = page.width / info.render_width as f64;
+    let sy = page.height / info.render_height as f64;
+    for record in &info.raster_framed_doors {
+        let c = (record.cross[0] as f64 + record.cross[1] as f64) * 0.5;
+        let point = |i: u32| {
+            if record.vertical {
+                Point::new(c * sx, i as f64 * sy)
+            } else {
+                Point::new(i as f64 * sx, c * sy)
+            }
+        };
+        if record.active_jambs.map(point) != [opening.start, opening.end] {
+            continue;
+        }
+        let width = record.cross[1].checked_sub(record.cross[0])?;
+        // A side panel beyond a jamb is never part of the active threshold.
+        if record
+            .rough_jambs
+            .iter()
+            .zip(record.active_jambs)
+            .any(|(&a, b)| a.abs_diff(b) > width / 2 + 1)
+        {
+            return None;
+        }
+        let [start, end] = record.rough_jambs.map(point);
+        let thickness = width as f64 * if record.vertical { sx } else { sy };
+        return exact_raster_caps(
+            opening,
+            start,
+            end,
+            thickness,
+            eligible.iter().map(|&i| &page.walls[i]),
+            eps,
+        );
+    }
+    None
+}
+
+fn exact_raster_caps<'a>(
+    opening: &Opening,
+    start: Point,
+    end: Point,
+    thickness: f64,
+    ready: impl Iterator<Item = &'a Wall>,
+    eps: f64,
+) -> Option<(Rect, FramedDoor)> {
+    let axis = (end - start).unit();
+    let mut hosts = [None, None];
+    let body = super::exterior_piers::corners(start, end, thickness);
+    for w in ready {
+        let dir = w.end - w.start;
+        if super::exterior_piers::overlaps(
+            body,
+            super::exterior_piers::corners(w.start, w.end, w.thickness),
+            eps,
+        ) {
+            return None;
+        }
+        if !super::raster::is_raster(w)
+            || dir.cross(axis).abs() > eps
+            || w.thickness < thickness * 0.75
+            || w.thickness > thickness * 1.5
+            || dir.norm() < 2. * w.thickness
+        {
+            continue;
+        }
+        for (side, p) in [start, end].into_iter().enumerate() {
+            let offset = (w.start - p).cross(axis).abs();
+            let [a, b] = [w.start, w.end].map(|q| (q - p).dot(axis).abs());
+            if a.min(b) <= eps && offset <= thickness * 0.15 && hosts[side].replace(w).is_some() {
+                return None;
+            }
+        }
+    }
+    let [left, right] = hosts;
+    let mut frame = opening.clone();
+    frame.start = start;
+    frame.end = end;
+    raster_jamb_axis(&frame, &[left?, right?], eps)
+}
+
 fn crosses_aperture(
     a: Point,
     b: Point,
@@ -499,6 +608,25 @@ struct SourcePath {
 }
 
 impl SourcePath {
+    fn panel_joint(
+        walls: [&str; 2],
+        ends: [Point; 2],
+        corner: Option<Point>,
+        sources: &[&str],
+    ) -> Self {
+        Self {
+            wall_ids: walls.map(str::to_owned),
+            path: [ends[0]]
+                .into_iter()
+                .chain(corner)
+                .chain([ends[1]])
+                .collect(),
+            source_ids: ids(sources.iter().copied().map(str::to_owned)),
+            kind: ConnectionKind::PanelJoint,
+            evidence: "source_supported_panel_seam_no_material",
+        }
+    }
+
     fn from_joint(
         p: super::stepped_facade::Joint,
         kind: ConnectionKind,
@@ -826,6 +954,8 @@ impl Builder {
                     | ConnectionKind::RasterInterruptedCornerSeat
                     | ConnectionKind::MaskedStockContact
                     | ConnectionKind::BearingStockContact
+                    | ConnectionKind::WindowCornerContact
+                    | ConnectionKind::PanelJoint
             ),
             adds_wall_material: false,
             requires_review: true,
@@ -837,6 +967,9 @@ impl Builder {
 /// Build a separate graph from a validated native scan. Observed walls, existing
 /// graph nodes, aperture measurements and placement material remain unchanged.
 pub fn build(page: &PageScan) -> Result<ConnectionPass, String> {
+    if super::courses::claims(page) {
+        return build_paired_runs(page);
+    }
     build_certified_facades(
         page,
         true,
@@ -889,6 +1022,26 @@ pub(crate) fn build_scan_v55(page: &PageScan) -> Result<ConnectionPass, String> 
         true,
         true,
     )
+}
+
+pub(crate) fn build_scan_v61(page: &PageScan) -> Result<ConnectionPass, String> {
+    let mut report = build_scan_v55(page)?;
+    batt_boundaries::classify(page, &mut report);
+    Ok(report)
+}
+
+pub(super) fn build_panel_layout(page: &PageScan) -> Result<ConnectionPass, String> {
+    build_measured(page, false, false, ExteriorLinks::None)
+}
+
+/// Construction joints only relate the two signed panel tips. The physical
+/// stock ends and the observation graph retain their original coordinates.
+pub(crate) fn build_joined_panels(page: &PageScan) -> Result<ConnectionPass, String> {
+    let seams = super::seams::contacts(page)
+        .into_iter()
+        .map(|s| SourcePath::panel_joint(s.walls, s.ends, s.corner, &s.sources))
+        .collect();
+    build_with_joint_paths(page, false, false, ExteriorLinks::None, seams)
 }
 
 pub(crate) fn build_scan_v47(page: &PageScan) -> Result<ConnectionPass, String> {
@@ -1019,6 +1172,23 @@ fn build_measured(
     painted_contacts: bool,
     exterior: ExteriorLinks,
 ) -> Result<ConnectionPass, String> {
+    build_with_joint_paths(
+        page,
+        authored_vectors,
+        painted_contacts,
+        exterior,
+        Vec::new(),
+    )
+}
+
+fn build_with_joint_paths(
+    page: &PageScan,
+    authored_vectors: bool,
+    painted_contacts: bool,
+    exterior: ExteriorLinks,
+    panel_joints: Vec<SourcePath>,
+) -> Result<ConnectionPass, String> {
+    let mut profile = crate::stage_profile::scope("connection_setup");
     if !page.width.is_finite() || !page.height.is_finite() || page.width <= 0. || page.height <= 0.
     {
         return Err("connection pass requires positive finite page dimensions".into());
@@ -1085,6 +1255,7 @@ fn build_measured(
         report.diagnostics.push("No placement-ready finite wall bodies; exterior connectivity is unresolved, not an empty complete house.".into());
         return Ok(report);
     }
+    profile.next("connection_aperture_proofs");
     let mut framed_hosts = HashMap::<&str, Vec<&Wall>>::new();
     for decision in page.placement_decisions.iter().flatten() {
         charge(&mut work, 1)?;
@@ -1102,6 +1273,19 @@ fn build_measured(
                 .entry(opening.as_str())
                 .or_default()
                 .push(&page.walls[i]);
+        }
+    }
+    // The symbol host can belong to the leaf. Only independent wall bodies
+    // ending on opposite sides of a measured frame can supply a threshold.
+    for (id, pair) in super::measured_flanks::hosts(page)
+        .into_iter()
+        .chain(super::grouped_hosts::hosts(page))
+    {
+        let hosts = framed_hosts.entry(id).or_default();
+        for wall in pair {
+            if !hosts.iter().any(|host| host.id == wall.id) {
+                hosts.push(wall);
+            }
         }
     }
     let use_stock_portals = matches!(
@@ -1144,6 +1328,22 @@ fn build_measured(
     for o in &page.openings {
         charge(&mut work, 1)?;
         charge(&mut work, o.host_wall_ids.len())?;
+        if o.evidence == OpeningEvidence::RasterFiniteHingedDoor
+            && page
+                .pdf_input
+                .as_ref()
+                .is_some_and(|i| !i.raster_framed_doors.is_empty())
+        {
+            charge(&mut work, eligible.len())?;
+            if let Some((rect, proof)) = inset_raster_threshold(page, o, &eligible, eps) {
+                apertures.push(Aperture {
+                    opening: o,
+                    rect,
+                    framed_door: Some(proof),
+                });
+                continue;
+            }
+        }
         let mut stock_portal = white_stock_portals.remove(&o.id);
         if use_stock_portals && super::exterior_cores::white_stock::is_white_overhead(o) {
             let hosts: Vec<_> = o
@@ -1221,6 +1421,7 @@ fn build_measured(
             ));
         }
     }
+    profile.next("connection_wall_spans");
     let mut solids = vec![];
     let offsets = if authored_vectors {
         nominal_axis::offsets(page, &eligible)
@@ -1282,6 +1483,7 @@ fn build_measured(
         alternatives.sort_unstable();
         alternatives.dedup();
     }
+    profile.next("connection_body_contacts");
     let mut links = vec![];
     let mut order: Vec<_> = (0..solids.len()).collect();
     order.sort_by(|&a, &b| {
@@ -1376,6 +1578,7 @@ fn build_measured(
             )?;
         }
     }
+    profile.next("connection_coextensive_material");
     for proof in super::cavity_material::coextensive::assemblies(page) {
         let hit = |id: &str, point: Point, terminal| {
             let mut matches = by_wall.get(id)?.iter().copied().filter(|&i| {
@@ -1421,6 +1624,7 @@ fn build_measured(
             },
         )?;
     }
+    profile.next("connection_raster_contacts");
     for proof in super::raster_narrow_course::contacts(page)? {
         let anchor = |id: &str, at: Point| {
             let mut found = by_wall.get(id)?.iter().copied().filter(|&i| {
@@ -1509,6 +1713,7 @@ fn build_measured(
             },
         )?;
     }
+    profile.next("connection_facade_joints");
     let facade_paths = super::stepped_facade::joints(page)
         .into_iter()
         .map(|p| {
@@ -1525,6 +1730,7 @@ fn build_measured(
                 "source_bounded_capped_facade_contact",
             )
         }));
+    profile.next("connection_course_and_branch_contacts");
     let shoulders = super::raster_jamb_return::contacts(page)?
         .into_iter()
         .map(|p| SourcePath {
@@ -1571,6 +1777,7 @@ fn build_measured(
             kind: ConnectionKind::RasterTransverseSeat,
             evidence: "source_bounded_raster_transverse_seat",
         });
+    profile.next("connection_masked_stock_joints");
     let masked_junctions = super::masked_junction_stock::joints(page)
         .into_iter()
         .map(|p| SourcePath {
@@ -1589,6 +1796,7 @@ fn build_measured(
             kind: ConnectionKind::MaskedStockContact,
             evidence: "source_bounded_masked_facade_corner",
         });
+    profile.next("connection_bearing_spine_joints");
     let bearing_spine = super::bearing_spine_stock::joints(page)
         .into_iter()
         .map(|p| {
@@ -1598,6 +1806,7 @@ fn build_measured(
                 "source_bounded_bearing_spine_contact",
             )
         });
+    profile.next("connection_raster_interrupted_corners");
     let interrupted_corners = if matches!(
         exterior,
         ExteriorLinks::CertifiedFacades {
@@ -1616,7 +1825,9 @@ fn build_measured(
         kind: ConnectionKind::RasterInterruptedCornerSeat,
         evidence: "source_bounded_raster_interrupted_corner_seat",
     });
-    for proof in facade_paths
+    profile.next("connection_source_paths");
+    let mut panel_caps = HashSet::new();
+    for mut proof in facade_paths
         .chain(shoulders)
         .chain(aligned_courses)
         .chain(recessed_branches)
@@ -1626,8 +1837,54 @@ fn build_measured(
         .chain(masked_facade_corners)
         .chain(bearing_spine)
         .chain(interrupted_corners)
+        .chain(panel_joints)
     {
         let mut path = proof.path;
+        let mut panel_cap = None;
+        if proof.kind == ConnectionKind::PanelJoint {
+            // A seam owns two physical tips. For a return the intersection
+            // is inside exactly one through-panel axis. Split that body at
+            // the hub and keep its actual end, with no second logical edge
+            // doubling back along the short, already occupied cap.
+            charge(&mut work, links.len() + proof.source_ids.len() + 1)?;
+            let [Some(i), Some(j)] = proof.wall_ids.each_ref().map(|id| {
+                let &[i] = by_wall.get(id.as_str())?.as_slice() else {
+                    return None;
+                };
+                Some(i)
+            }) else {
+                continue;
+            };
+            if i == j
+                || !(2..=3).contains(&path.len())
+                || proof.source_ids.is_empty()
+                || path.iter().any(|p| !p.finite())
+                || path.windows(2).any(|p| p[0].distance(p[1]) <= eps)
+                || ![i, j].into_iter().enumerate().all(|(side, index)| {
+                    let s = &solids[index];
+                    let tip = path[side * (path.len() - 1)];
+                    s.a == tip || s.b == tip
+                })
+            {
+                continue;
+            }
+            if let &[first, hub, last] = path.as_slice() {
+                let on_body = |index: usize| solids[index].project(hub).0.distance(hub) <= eps;
+                let (host, cap, butt) = match (on_body(i), on_body(j)) {
+                    (true, false) => {
+                        proof.wall_ids.swap(0, 1);
+                        (i, first, last)
+                    }
+                    (false, true) => (j, last, first),
+                    _ => continue,
+                };
+                if cap.distance(hub) > 2. * solids[host].half + eps {
+                    continue;
+                }
+                panel_cap = Some((host, cap == solids[host].a));
+                path = vec![butt, hub];
+            }
+        }
         path.dedup_by(|a, b| a.distance(*b) <= eps);
         if path.len() < 2 {
             continue;
@@ -1666,6 +1923,9 @@ fn build_measured(
         if obstructed {
             continue;
         }
+        if let Some(cap) = panel_cap {
+            panel_caps.insert(cap);
+        }
         solids[a].cut(start);
         solids[b].cut(end);
         for (i, p) in path.windows(2).enumerate() {
@@ -1688,6 +1948,7 @@ fn build_measured(
     // corner material. These are existing placement joints, never new solids.
     // Reserve optional measured-source work separately. Failure leaves the
     // independently proven finite-body graph intact and explicitly incomplete.
+    profile.next("connection_source_corners");
     let corner_budget = work.min(4_000_000);
     charge(&mut work, corner_budget)?;
     let corners = match crate::placement::stroked::connection_corner_joints(page, corner_budget) {
@@ -1783,6 +2044,7 @@ fn build_measured(
             )?;
         }
     }
+    profile.next("connection_authored_contacts");
     if let Some(source) = &source {
         source.join(page, &mut solids, &apertures, &mut links, eps, &mut work)?;
     } else if painted_contacts
@@ -1795,6 +2057,7 @@ fn build_measured(
     if exterior != ExteriorLinks::None {
         exterior_paint_joints::append(page, &mut solids, &apertures, &mut links, eps, &mut work)?;
     }
+    profile.next("connection_opening_thresholds");
     // Canonical opening nodes use the measured aperture, including windows.
     // A portal is retained only when BOTH jambs attach through real host body.
     for portal in &apertures {
@@ -1884,6 +2147,7 @@ fn build_measured(
             }
         }
     }
+    profile.next("connection_exterior_thresholds");
     if exterior != ExteriorLinks::None {
         let previous = links.len();
         exterior_thresholds::append(page, &mut solids, &apertures, &mut links, eps, &mut work)?;
@@ -1897,6 +2161,7 @@ fn build_measured(
             .diagnostics
             .retain(|diagnostic| !resolved.contains(diagnostic));
     }
+    profile.next("connection_finite_exterior_contacts");
     if exterior.exact_contacts()
         && !exterior_finite_contacts::append(page, &solids, &apertures, &mut links, eps, &mut work)
     {
@@ -1904,6 +2169,7 @@ fn build_measured(
             .diagnostics
             .push("Exact exterior painted contacts exceeded the optional graph work limit.".into());
     }
+    profile.next("connection_stepped_jambs");
     if exterior.stepped_jambs() {
         let previous = links.len();
         if stepped_jambs::append(page, &solids, &apertures, &mut links, eps, &mut work) {
@@ -1922,6 +2188,7 @@ fn build_measured(
                 .push("Exact stepped jamb review exceeded the optional graph work limit.".into());
         }
     }
+    profile.next("connection_batt_thresholds");
     if let ExteriorLinks::CertifiedFacades {
         batt_portals: true,
         partition_batt_portals,
@@ -1940,6 +2207,9 @@ fn build_measured(
         );
         let recessed_complete = !partition_batt_portals
             || batt_door_thresholds::append(page, &solids, &apertures, &mut links, eps, &mut work);
+        corner_glazing::append(
+            page, &solids, &by_wall, &apertures, &mut links, eps, &mut work,
+        )?;
         if complete && recessed_complete {
             let resolved: HashSet<_> = links[previous..]
                 .iter()
@@ -1955,6 +2225,7 @@ fn build_measured(
             );
         }
     }
+    profile.next("connection_finalize_graph");
     // Resolve all cuts before emitting links so exact shared points retain one
     // deterministic coordinate even when source projections differ by roundoff.
     for s in &mut solids {
@@ -1983,7 +2254,7 @@ fn build_measured(
     }
     let mut graph = Builder::new(page.page_number);
     graph.aliases = incidence_aliases(&links, eps, &mut work)?;
-    for s in &solids {
+    for (si, s) in solids.iter().enumerate() {
         let w = &page.walls[s.wall];
         for ts in s.cuts.windows(2) {
             if (ts[1] - ts[0]) * s.length() <= eps {
@@ -1996,7 +2267,13 @@ fn build_measured(
                 wall_ids: vec![w.id.clone()],
                 opening_ids: vec![],
                 source_ids: w.source_ids.clone(),
-                evidence: "placement_ready_aperture_clipped_wall_axis",
+                evidence: if (ts[0] == 0. && panel_caps.contains(&(si, true)))
+                    || (ts[1] == 1. && panel_caps.contains(&(si, false)))
+                {
+                    PANEL_CAP
+                } else {
+                    "placement_ready_aperture_clipped_wall_axis"
+                },
                 anchors: [None, None],
             })?;
         }
@@ -2009,6 +2286,7 @@ fn build_measured(
     let exterior_walls = source
         .as_ref()
         .map_or_else(HashSet::new, |s| s.exterior_walls(page));
+    profile.next("connection_boundaries_and_gaps");
     finish(page, &mut report, eps, &mut work, &exterior_walls, exterior)?;
     if !report.omitted_walls.is_empty() {
         report.diagnostics.push(format!("{} observed walls are outside the eligible finite-ready subset; closed graph cycles do not establish complete house coverage.",report.omitted_walls.len()));
@@ -2126,7 +2404,7 @@ fn finish(
     let ends: Vec<_> = adj
         .iter()
         .enumerate()
-        .filter(|(_, n)| n.len() == 1)
+        .filter(|(_, n)| n.len() == 1 && report.edges[n[0].1].evidence != PANEL_CAP)
         .map(|(i, _)| i)
         .collect();
     if ends.len() > MAX_GAPS {
@@ -2205,7 +2483,24 @@ fn finish(
             requires_review: true,
         });
     }
-    if report.boundary_candidates.is_empty() {
+    let cap_count = report
+        .edges
+        .iter()
+        .filter(|e| e.evidence == PANEL_CAP)
+        .count();
+    if cap_count != 0 {
+        report.diagnostics.push(format!(
+            "{cap_count} measured panel corner caps retain their full physical ends beyond the joint axis and are excluded from uncertain gaps."
+        ));
+    }
+    if report.boundary_candidates.is_empty()
+        && report
+            .edges
+            .iter()
+            .any(|e| e.kind == ConnectionKind::PanelJoint)
+    {
+        report.diagnostics.push("Panel joints describe assembly connectivity only. They do not establish a building boundary or room.".into());
+    } else if report.boundary_candidates.is_empty() {
         report.diagnostics.push("No supported closed boundary candidate in the eligible wall subset; uncertain gaps remain unconnected.".into());
     }
     Ok(())
@@ -2281,6 +2576,9 @@ fn append_boundaries(
             if (a, b, e) != (start, next, edge)
                 || ns.len() < 3
                 || ns.iter().collect::<HashSet<_>>().len() != ns.len()
+                // A closed run of panel joints is a topological component.
+                // A panel-layout sheet does not certify a building envelope.
+                || es.iter().any(|&i| report.edges[i].kind == ConnectionKind::PanelJoint)
                 || exterior.is_some_and(|proof| !es.iter().any(|i| proof.exact_edges.contains(i)))
             {
                 continue;
@@ -2795,6 +3093,143 @@ mod tests {
         wall(&mut p, "west", at(0., 100.), at(0., 0.), 2.);
         p
     }
+
+    #[test]
+    fn precast_joint_keeps_the_host_cap_and_never_fills_the_seam() {
+        let mut p = page();
+        let a = Point::new(149.8, 100.);
+        let b = Point::new(150.2, 100.);
+        let cap = Point::new(300., 100.);
+        let hub = Point::new(295., 100.);
+        let butt = Point::new(295., 105.4);
+        wall(&mut p, "left", Point::new(100., 100.), a, 10.);
+        wall(&mut p, "right", b, cap, 10.);
+        wall(&mut p, "east", butt, Point::new(295., 300.), 10.);
+        for d in p.placement_decisions.as_mut().unwrap() {
+            d.reason = WallReason::SourceBoundedPrecastPanel;
+        }
+        let before = build_panel_layout(&p).unwrap();
+        assert_eq!(before.components.len(), 3);
+        assert_eq!(before.uncertain_gaps.len(), 6);
+        let pass = |corner| {
+            let paths = vec![
+                SourcePath::panel_joint(["left", "right"], [a, b], None, &["rail", "cap"]),
+                corner,
+            ];
+            build_with_joint_paths(&p, false, false, ExteriorLinks::None, paths).unwrap()
+        };
+        let supports = &["through", "butt", "through"];
+        let joined = pass(SourcePath::panel_joint(
+            ["right", "east"],
+            [cap, butt],
+            Some(hub),
+            supports,
+        ));
+        assert_eq!(
+            joined,
+            pass(SourcePath::panel_joint(
+                ["east", "right"],
+                [butt, cap],
+                Some(hub),
+                supports,
+            ))
+        );
+        assert_eq!(joined.components.len(), 1);
+        assert_eq!(joined.uncertain_gaps.len(), 2);
+        assert!(joined.boundary_candidates.is_empty());
+        let point = |id: &str| joined.nodes.iter().find(|n| n.id == id).unwrap().position;
+        let edges = joined
+            .edges
+            .iter()
+            .filter(|e| e.kind == ConnectionKind::PanelJoint)
+            .collect::<Vec<_>>();
+        assert_eq!(edges.len(), 2);
+        let turn = edges[1];
+        assert_eq!(turn.wall_ids, ["east", "right"]);
+        assert_eq!(turn.source_ids, ["butt", "through"]);
+        assert_eq!(point(&turn.start_node_id), butt);
+        assert!(point(&turn.end_node_id).distance(hub) < 1e-10);
+        assert!(edges.iter().all(|e| !e.contributes_wall_material
+            && !e.adds_wall_material
+            && e.opening_ids.is_empty()
+            && e.requires_review));
+        let terminal = joined
+            .edges
+            .iter()
+            .find(|e| e.evidence == PANEL_CAP)
+            .unwrap();
+        assert_eq!(terminal.kind, ConnectionKind::Wall);
+        assert!(terminal.contributes_wall_material && !terminal.adds_wall_material);
+        assert_eq!(terminal.start_node_id, turn.end_node_id);
+        assert_eq!(point(&terminal.end_node_id), cap);
+        let length: f64 = joined
+            .edges
+            .iter()
+            .filter(|e| e.kind == ConnectionKind::Wall)
+            .map(|e| point(&e.start_node_id).distance(point(&e.end_node_id)))
+            .sum();
+        assert!(
+            (length - p.walls.iter().map(|w| w.start.distance(w.end)).sum::<f64>()).abs() < 1e-10
+        );
+        // A hub in blank space, or a claimed attachment to a point inside
+        // a body instead of its authored tip, must leave the gap unresolved.
+        for (tip, corner) in [(cap, Point::new(304., 100.)), (hub, hub)] {
+            let invalid = pass(SourcePath::panel_joint(
+                ["right", "east"],
+                [tip, butt],
+                Some(corner),
+                supports,
+            ));
+            assert_eq!(invalid.components.len(), 2);
+            assert_eq!(invalid.uncertain_gaps.len(), 4);
+            assert!(!invalid.edges.iter().any(|e| e.evidence == PANEL_CAP));
+        }
+        assert_eq!(build_panel_layout(&p).unwrap(), before);
+    }
+
+    #[test]
+    fn complete_precast_assembly_does_not_claim_a_building_envelope() {
+        let mut p = page();
+        let mut paths = vec![];
+        for (h, y, side) in [("north", 100., 1.), ("south", 300., -1.)] {
+            wall(&mut p, h, Point::new(100., y), Point::new(300., y), 10.);
+            for (v, x, dx) in [("west", 100., 5.), ("east", 300., -5.)] {
+                paths.push(SourcePath::panel_joint(
+                    [h, v],
+                    [Point::new(x, y), Point::new(x + dx, y + side * 5.4)],
+                    Some(Point::new(x + dx, y)),
+                    &["rail", "caps"],
+                ));
+            }
+        }
+        for (v, x) in [("west", 105.), ("east", 295.)] {
+            wall(&mut p, v, Point::new(x, 105.4), Point::new(x, 294.6), 10.);
+        }
+        for d in p.placement_decisions.as_mut().unwrap() {
+            d.reason = WallReason::SourceBoundedPrecastPanel;
+        }
+        let joined = build_with_joint_paths(&p, false, false, ExteriorLinks::None, paths).unwrap();
+        assert_eq!(joined.components.len(), 1);
+        assert!(joined.components[0].branching);
+        assert!(joined.uncertain_gaps.is_empty());
+        assert!(joined.boundary_candidates.is_empty());
+        assert_eq!(
+            joined
+                .edges
+                .iter()
+                .filter(|e| e.evidence == PANEL_CAP)
+                .count(),
+            4
+        );
+        assert_eq!(
+            joined
+                .edges
+                .iter()
+                .filter(|e| e.kind == ConnectionKind::PanelJoint)
+                .count(),
+            4
+        );
+    }
     fn opening(p: &mut PageScan, kind: OpeningKind, gap: bool, angle: f64) {
         let at = |x, y| {
             Point::new(200., 200.)
@@ -2887,6 +3322,37 @@ mod tests {
                 .all(|g| g.distance.is_some_and(|d| (d - 0.1).abs() < 1e-8))
         );
     }
+    #[test]
+    fn inset_raster_leaf_requires_two_exact_stock_ends_and_an_empty_cut() {
+        let mut p = house(0., true, false);
+        opening(&mut p, OpeningKind::Door, true, 0.);
+        let mut o = p.openings[0].clone();
+        let (start, end) = (o.start, o.end);
+        o.start.x += 1.;
+        o.end.x -= 1.;
+        let check = |p: &PageScan| exact_raster_caps(&o, start, end, 2., p.walls.iter(), 1e-7);
+        assert!(check(&p).is_none());
+        p.walls[0].id = "pixel-band:1:1".into();
+        p.walls[1].id = "pixel-band:1:2".into();
+        let (cut, _) = check(&p).unwrap();
+        assert_eq!((cut.a, cut.b), (start, end));
+        assert_eq!(o.start.x, start.x + 1.);
+        p.walls[0].end.x -= 0.01;
+        assert!(check(&p).is_none());
+        p.walls[0].end = start;
+        p.walls[1].start.x -= 0.01;
+        assert!(check(&p).is_none());
+        p.walls[1].start = end;
+        wall(
+            &mut p,
+            "obstruction",
+            Point::new(240., 193.),
+            Point::new(240., 207.),
+            1.,
+        );
+        assert!(check(&p).is_none());
+    }
+
     #[test]
     fn measured_raster_jambs_attach_to_the_original_laterally_offset_portal() {
         let mut p = house(0., true, false);

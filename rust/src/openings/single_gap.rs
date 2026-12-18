@@ -192,11 +192,6 @@ pub(crate) fn proposals(page: &PageScan) -> Result<Vec<Opening>, String> {
             }
         }
     }
-    let count = page
-        .openings
-        .iter()
-        .filter(|o| o.evidence != OpeningEvidence::AuthoredInteriorGap)
-        .count();
     let mut out: Vec<_> = matches
         .into_values()
         .filter_map(|mut group| (group.len() == 1).then(|| group.remove(0)))
@@ -221,9 +216,7 @@ pub(crate) fn proposals(page: &PageScan) -> Result<Vec<Opening>, String> {
         .zip(ambiguous)
         .filter_map(|(o, ambiguous)| (!ambiguous).then_some(o))
         .collect();
-    for (i, o) in out.iter_mut().enumerate() {
-        o.id = format!("p{}:opening:{}", page.page_number, count + i + 1);
-    }
+    super::assign_recovered_ids(page, OpeningEvidence::AuthoredInteriorGap, &mut out);
     Ok(out)
 }
 

@@ -15,10 +15,10 @@ use std::{
 
 const MAX_COMPARISONS: usize = 4_000_000;
 
-struct Footprint {
-    outline: [Point; 4],
-    min: Point,
-    max: Point,
+pub(super) struct Footprint {
+    pub(super) outline: [Point; 4],
+    pub(super) min: Point,
+    pub(super) max: Point,
 }
 
 impl Footprint {
@@ -139,40 +139,7 @@ fn placements(
                 .push(([p, q], &edge.source_ids));
         }
     }
-    let mut occupied = Vec::new();
-    let mut walls: HashMap<&str, (usize, Range<usize>)> = HashMap::new();
-    for (index, barrier) in barriers.iter().enumerate() {
-        let id = barrier["wallId"].as_str()?;
-        let width = barrier["thickness"].as_f64()?;
-        let spans = barrier["spans"].as_array()?;
-        let start = occupied.len();
-        // Connection faces are meaningful only on the emitted straight spans.
-        for span in spans.iter().filter(|s| s["curve"].is_null()) {
-            occupied.push(body(span, width)?);
-        }
-        if walls.insert(id, (index, start..occupied.len())).is_some() {
-            return None;
-        }
-        for span in spans.iter().filter(|s| !s["curve"].is_null()) {
-            occupied.push(body(span, width)?);
-        }
-        for field in ["materialLayers", "junctionMaterial"] {
-            if let Some(rows) = barrier.get(field) {
-                for row in rows.as_array()? {
-                    let [a, b, c, d] = row["outline"].as_array()?.as_slice() else {
-                        return None;
-                    };
-                    occupied.push(Footprint::new([point(a)?, point(b)?, point(c)?, point(d)?]));
-                }
-            }
-        }
-    }
-    occupied.extend(
-        corners
-            .iter()
-            .filter(|p| p.adds_material)
-            .map(|p| Footprint::new(p.polygon)),
-    );
+    let (occupied, walls) = footprints(barriers, corners)?;
     if material
         .len()
         .saturating_mul(occupied.len() + material.len())
@@ -246,6 +213,50 @@ fn placements(
         (&a.owner_id, &a.target_id, &a.paint_id).cmp(&(&b.owner_id, &b.target_id, &b.paint_id))
     });
     Some(kept)
+}
+
+pub(super) type SpanRanges<'a> = HashMap<&'a str, (usize, Range<usize>)>;
+
+/// Include the actual supplemental layers, joint patches and measured corners
+/// in clearance checks. Only straight solid spans can witness an end plane.
+pub(super) fn footprints<'a>(
+    barriers: &'a [Value],
+    corners: &[CornerJoint],
+) -> Option<(Vec<Footprint>, SpanRanges<'a>)> {
+    let mut occupied = Vec::new();
+    let mut walls = HashMap::new();
+    for (index, barrier) in barriers.iter().enumerate() {
+        let id = barrier["wallId"].as_str()?;
+        let width = barrier["thickness"].as_f64()?;
+        let spans = barrier["spans"].as_array()?;
+        let start = occupied.len();
+        for span in spans.iter().filter(|s| s["curve"].is_null()) {
+            occupied.push(body(span, width)?);
+        }
+        if walls.insert(id, (index, start..occupied.len())).is_some() {
+            return None;
+        }
+        for span in spans.iter().filter(|s| !s["curve"].is_null()) {
+            occupied.push(body(span, width)?);
+        }
+        for field in ["materialLayers", "junctionMaterial"] {
+            if let Some(rows) = barrier.get(field) {
+                for row in rows.as_array()? {
+                    let [a, b, c, d] = row["outline"].as_array()?.as_slice() else {
+                        return None;
+                    };
+                    occupied.push(Footprint::new([point(a)?, point(b)?, point(c)?, point(d)?]));
+                }
+            }
+        }
+    }
+    occupied.extend(
+        corners
+            .iter()
+            .filter(|p| p.adds_material)
+            .map(|p| Footprint::new(p.polygon)),
+    );
+    Some((occupied, walls))
 }
 
 pub(super) fn append(page: &PageScan, barriers: &mut [Value], corners: &[CornerJoint]) {

@@ -153,6 +153,8 @@ pub(crate) mod tests {
             withheld_walls: Some(vec![]),
             openings: vec![],
             window_panes: vec![],
+            pocket_glazing_observations: vec![],
+            frame_axis: vec![],
             nodes: vec![],
             edges: vec![],
             rooms: vec![Room {

@@ -87,7 +87,7 @@ pub(super) fn paint(
                 g,
             );
         } else {
-            history.record_paths(
+            history.record_fill(
                 order,
                 subs.iter()
                     .filter(|p| p.ps.len() >= 3)
@@ -95,8 +95,28 @@ pub(super) fn paint(
                     .collect(),
                 even_odd,
                 clip_polygon(g),
+                g.black_fill
+                    && g.opaque_native_ink().is_some()
+                    && matches!(
+                        g.fill_device,
+                        Some(super::strokes::Device::Gray | super::strokes::Device::Rgb)
+                    )
+                    && !g.finish_clip_unsafe
+                    && g.uncertain_clip.is_none(),
             );
         }
+    }
+    // A lighter or unidentified pen can conceal the black rail locally.
+    // White, masked and unsafe strokes use the original erasure path below.
+    if stroke
+        && g.stroke
+        && !g.white_pen
+        && !g.masked
+        && g.pen_state_safe
+        && g.stroke_alpha > 0.
+        && !(g.black_pen && g.stroke_device.is_some())
+    {
+        super::local_pen::cover(history, subs, g, order);
     }
     if !stroke
         || (g.stroke_alpha == 0. && g.pen_state_safe && !g.masked)
@@ -164,18 +184,31 @@ pub(super) fn paint(
     }
 }
 
+fn text_clip(history: &mut PaintHistory, g: &Graphics, order: u64) {
+    if let Some(bounds) = g.clip.or(g.uncertain_clip) {
+        let tight = if !g.clip_planes.is_empty()
+            && g.clip_planes.len() <= 32
+            && g.uncertain_clip.is_none()
+            && !g.finish_clip_unsafe
+        {
+            clip_polygon(g)
+        } else {
+            vec![]
+        };
+        history.record_text_bounds(
+            order,
+            Point::new(bounds.l, bounds.t),
+            Point::new(bounds.r, bounds.b),
+            tight,
+        );
+    }
+}
 // A text run can erase a finish without contributing a source primitive. Glyph
 // outlines (including Type3 programs) are not available here, so an uncertain or
 // potentially erasing run conservatively invalidates its graphics clip.
 pub(super) fn text(history: &mut PaintHistory, g: &Graphics, order: u64) {
     if g.tr >= 4 && g.tr <= 7 {
-        if let Some(bounds) = g.clip.or(g.uncertain_clip) {
-            history.record_bounds(
-                order,
-                Point::new(bounds.l, bounds.t),
-                Point::new(bounds.r, bounds.b),
-            );
-        }
+        text_clip(history, g, order);
     }
     let mode = g.tr.rem_euclid(4);
     let unknown = g.masked || !g.pen_state_safe;
@@ -184,13 +217,7 @@ pub(super) fn text(history: &mut PaintHistory, g: &Graphics, order: u64) {
         && (g.stroke_alpha != 0. || unknown)
         && (g.white_pen || !g.stroke || !g.pen_state_safe || unknown);
     if fill || stroke {
-        if let Some(bounds) = g.clip.or(g.uncertain_clip) {
-            history.record_bounds(
-                order,
-                Point::new(bounds.l, bounds.t),
-                Point::new(bounds.r, bounds.b),
-            );
-        }
+        text_clip(history, g, order);
     }
 }
 
@@ -200,12 +227,6 @@ pub(super) fn unknown_text(history: &mut PaintHistory, g: &Graphics, order: u64)
     if (matches!(mode, 0 | 2) && (g.fill_alpha != 0. || unknown))
         || (matches!(mode, 1 | 2) && (g.stroke_alpha != 0. || unknown))
     {
-        if let Some(bounds) = g.clip.or(g.uncertain_clip) {
-            history.record_bounds(
-                order,
-                Point::new(bounds.l, bounds.t),
-                Point::new(bounds.r, bounds.b),
-            );
-        }
+        text_clip(history, g, order);
     }
 }

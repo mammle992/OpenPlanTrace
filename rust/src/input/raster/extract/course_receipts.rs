@@ -1,7 +1,7 @@
 //! Local positive raster evidence for a finite wall between a capped void and a return.
 use super::residual_hatch::Pixels;
 use crate::{
-    input::raster::{PdfInput, PdfRoute, RasterBand, RasterCoursePatch, RasterCourseReceipt},
+    input::raster::{PdfInput, RasterBand, RasterCoursePatch, RasterCourseReceipt},
     model::Primitive,
 };
 use std::collections::BTreeMap;
@@ -470,8 +470,7 @@ pub(crate) fn verified_course(
     page_height: f64,
     receipt: &RasterCourseReceipt,
 ) -> Option<VerifiedRasterCourse> {
-    if info.route != PdfRoute::Raster
-        || info.analysis_revision != 1
+    if !info.allows_raster_recovery()
         || info.render_width == 0
         || info.render_height == 0
         || info.threshold != super::THRESHOLD
@@ -552,9 +551,11 @@ fn patch(pixels: &Pixels<'_>, frame: Frame) -> Option<RasterCoursePatch> {
     for y in y0..y1 {
         for x in x0..x1 {
             let at = y * pixels.width + x;
-            let eligible = pixels.mask.is_none_or(|m| m[at]);
-            luma.push(if eligible { *pixels.luma.get(at)? } else { 255 });
-            neutral_ink.push(eligible && *pixels.ink.get(at)?);
+            if pixels.mask.is_some_and(|m| !m[at]) {
+                return None;
+            }
+            luma.push(*pixels.luma.get(at)?);
+            neutral_ink.push(*pixels.ink.get(at)?);
         }
     }
     Some(RasterCoursePatch {

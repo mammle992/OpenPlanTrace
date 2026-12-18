@@ -1,6 +1,7 @@
 //! Source readers. Extraction runs directly on the original drawing, before semantic scanning.
 mod dxf;
 mod pdf;
+pub(crate) use pdf::local_pen;
 pub mod raster;
 #[doc(hidden)]
 pub use pdf::capped_stock;

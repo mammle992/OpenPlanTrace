@@ -6,10 +6,21 @@ use crate::input::raster::PdfRoute;
 const DRAW_WINDOW: u64 = 96;
 const MAX_INK: usize = 128;
 
+/// A perpendicular finish may obscure the outer edge of a short return.
+/// Verify the inner three quarters independently during the paint pass.
+fn inset_heel(form: Form) -> [Point; 4] {
+    let [a, b, c, d] = form.outline();
+    [a + (b - a) * 0.25, b, c, d + (c - d) * 0.25]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Receipt {
     pub stock_source_id: String,
+    #[serde(default, skip_serializing_if = "no_rails")]
+    pub visible_rails: bool,
+    #[serde(default, skip_serializing_if = "no_rails")]
+    pub inset_heel: bool,
     pub rough_source_id: String,
     pub chase_source_id: String,
     pub rough: [Point; 4],
@@ -28,7 +39,7 @@ struct Seed {
 }
 
 pub(super) struct Tracker {
-    heel: VisibleFills<u64>,
+    heel: VisibleFills<(u64, u8)>,
     clear: VisibleFills<u64>,
     ink: VisibleFills<(u64, u8)>,
     seeds: Vec<Seed>,
@@ -100,7 +111,8 @@ impl Tracker {
                 self.exhausted = true;
                 return;
             }
-            self.heel.add(path, form.outline());
+            form.track_stock(&mut self.heel, path, g);
+            self.heel.add((path, 3), inset_heel(form));
             self.seeds.push(Seed {
                 order: path,
                 form,
@@ -208,14 +220,23 @@ impl Tracker {
             let (Some((cut, rough)), Some((slot, chase))) = (seed.cut, seed.chase) else {
                 continue;
             };
-            let heel_visible = heel.binary_search(&seed.order).is_ok();
+            let heel_visible = heel.binary_search(&(seed.order, 0)).is_ok();
             let cut_visible = clear.binary_search(&cut).is_ok();
             let chase_visible = clear.binary_search(&slot).is_ok();
-            if seed.ambiguous || !heel_visible || !cut_visible || !chase_visible {
+            let both_rails = [1, 2]
+                .into_iter()
+                .all(|i| heel.binary_search(&(seed.order, i)).is_ok());
+            if seed.ambiguous
+                || !cut_visible
+                || !chase_visible
+                || (!heel_visible && (!both_rails || heel.binary_search(&(seed.order, 3)).is_err()))
+            {
                 continue;
             }
             let receipt = Receipt {
                 stock_source_id: source_id(page, seed.order),
+                visible_rails: both_rails,
+                inset_heel: !heel_visible,
                 rough_source_id: source_id(page, cut),
                 chase_source_id: source_id(page, slot),
                 rough,
@@ -243,6 +264,8 @@ impl Tracker {
                 receipts.push(receipt);
             }
         }
+        // Later partial returns must not change the sequence IDs of full doors.
+        receipts.sort_by_key(|r| r.inset_heel);
         receipts
     }
 }
@@ -300,6 +323,9 @@ impl Receipt {
         let chase = order(&self.chase_source_id, page)?;
         let p = *primitives.get(self.stock_source_id.as_str())?;
         let form = Form::short(filled(p)?)?;
+        if self.inset_heel && !self.visible_rails {
+            return None;
+        }
         let layer = p.layer.as_deref()?;
         if !(stock < rough && rough < chase && chase - stock <= 64)
             || primitives.contains_key(self.rough_source_id.as_str())
@@ -323,7 +349,11 @@ impl Receipt {
             prior = pen.order;
         }
         Some(Geometry {
-            heel: form.outline(),
+            heel: if self.inset_heel {
+                inset_heel(form)
+            } else {
+                form.outline()
+            },
             source: p,
         })
     }
@@ -396,7 +426,7 @@ mod tests {
             layer_category_override: None,
             shape,
         };
-        for case in 0..4 {
+        for case in 0..7 {
             let mut t = Tracker::new(zone);
             let mut g = Graphics::new(Mat::ID, zone);
             g.pen_width = 0.15;
@@ -446,15 +476,37 @@ mod tests {
                     r: 99.,
                     b: 55.,
                 })),
+                // An overpaint inside one shoulder invalidates both-rail
+                // placement, but the door and the heel remain visible.
+                4 => t.paint(
+                    30,
+                    &[sub(
+                        &[p(20., 24.2), p(22., 24.2), p(22., 24.8), p(20., 24.8)],
+                        true,
+                    )],
+                    &g,
+                    true,
+                    false,
+                    None,
+                    false,
+                ),
+                5 | 6 => t.unknown(Some(Rect {
+                    l: 4.9,
+                    t: 24.5,
+                    r: if case == 5 { 5.3 } else { 6. },
+                    b: 26.,
+                })),
                 _ => {}
             }
             let found = t.finish(&source, 1);
-            let expected = usize::from(matches!(case, 0 | 3));
+            let expected = usize::from(matches!(case, 0 | 3 | 4 | 5));
             assert_eq!(found.len(), expected, "case {case}");
             if let [r] = found.as_slice() {
                 assert_eq!(r.rough, rough);
                 assert_eq!(r.chase, chase);
                 assert_eq!(r.ink_source_ids.len(), 25);
+                assert_eq!(r.visible_rails, case != 4);
+                assert_eq!(r.inset_heel, case == 5);
             }
         }
     }

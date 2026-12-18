@@ -861,10 +861,12 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openplantrace-rs"
-version = "0.12.70-alpha.60"
+version = "0.74.0-dev.9"
 dependencies = [
  "flate2",
  "hayro",
+ "hayro-jbig2",
+ "hayro-jpeg2000",
  "lopdf",
  "serde",
  "serde_json",
@@ -872,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "openplantrace-viewer"
-version = "0.12.32-alpha.20"
+version = "0.74.0-dev.9"
 dependencies = [
  "axum",
  "openplantrace-rs",

@@ -11,6 +11,8 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
 };
+pub(crate) mod exterior_recovery;
+pub(crate) mod pocket;
 
 const EVIDENCE: OpeningEvidence = OpeningEvidence::AuthoredExteriorBattWindow;
 const MAX_WORK: usize = 8_000_000;
@@ -411,7 +413,7 @@ fn image_outline(min: Point, max: Point) -> [Point; 4] {
     [min, Point::new(max.x, min.y), max, Point::new(min.x, max.y)]
 }
 
-fn block_geometry(page: &PageScan) -> Vec<[Point; 4]> {
+pub(crate) fn block_geometry(page: &PageScan) -> Vec<[Point; 4]> {
     let walls = page
         .walls
         .iter()
@@ -478,17 +480,19 @@ fn competing_opening(g: &Gap, sides: [f64; 2], opening: &Opening) -> bool {
             .any(|s| crosses(s.hinge, s.closed_tip, s.leaf_tolerance))
 }
 
-fn proposals(page: &PageScan) -> Option<Vec<Opening>> {
-    if !authored_scope::supports_local(page)
-        || !page
-            .walls
-            .iter()
-            .any(|w| w.id.starts_with("finite-exterior-batt:"))
+fn source_layers<'a>(
+    page: &'a PageScan,
+    work: &mut usize,
+) -> Option<BTreeMap<&'a str, Sources<'a>>> {
+    if !page
+        .walls
+        .iter()
+        .any(|w| w.id.starts_with("finite-exterior-batt:"))
+        || !authored_scope::supports_local(page)
     {
-        return Some(vec![]);
+        return Some(BTreeMap::new());
     }
-    let mut work = MAX_WORK;
-    charge(&mut work, page.primitives.len().saturating_mul(3))?;
+    charge(work, page.primitives.len().saturating_mul(3))?;
     let mut by_layer = BTreeMap::<&str, Sources<'_>>::new();
     for p in &page.primitives {
         if p.id.starts_with("pdf:")
@@ -501,7 +505,7 @@ fn proposals(page: &PageScan) -> Option<Vec<Opening>> {
     hosts(page, &mut by_layer);
     by_layer.retain(|_, sources| sources.hosts.len() >= 2);
     if by_layer.is_empty() {
-        return Some(vec![]);
+        return Some(by_layer);
     }
     for p in &page.primitives {
         if p.id.starts_with("pdf:")
@@ -518,7 +522,17 @@ fn proposals(page: &PageScan) -> Option<Vec<Opening>> {
             });
         }
     }
+    Some(by_layer)
+}
+
+fn proposals(page: &PageScan, include_returns: bool) -> Option<Vec<Opening>> {
+    let mut work = MAX_WORK;
+    let by_layer = source_layers(page, &mut work)?;
+    if by_layer.is_empty() {
+        return Some(vec![]);
+    }
     let blocked = block_geometry(page);
+    let corner_budget = work;
     let mut found = vec![];
     for s in by_layer.values() {
         charge(&mut work, s.hosts.len().saturating_pow(2))?;
@@ -611,11 +625,20 @@ fn proposals(page: &PageScan) -> Option<Vec<Opening>> {
     for (i, opening) in openings.iter_mut().enumerate() {
         opening.id = format!("p{}:batt-window:{}", page.page_number, i + 1);
     }
+    // The two passes use the same indexed source layers and exact blockers.
+    // Keep the optional corner work separately bounded so budget exhaustion
+    // cannot withdraw a verified straight window.
+    if include_returns
+        && let Some(returns) =
+            exterior_recovery::proposals(page, &by_layer, &blocked, &openings, corner_budget)
+    {
+        openings.extend(returns);
+    }
     Some(openings)
 }
 
-pub(crate) fn append(page: &mut PageScan) -> Result<(), String> {
-    let recovered = proposals(page).unwrap_or_default();
+pub(crate) fn append(page: &mut PageScan, include_returns: bool) -> Result<(), String> {
+    let recovered = proposals(page, include_returns).unwrap_or_default();
     for o in &recovered {
         page.semantics.routing.push(RoutingItem {
             kind: RoutingKind::WindowCandidate,

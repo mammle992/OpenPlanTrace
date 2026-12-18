@@ -80,6 +80,18 @@ pub(super) fn matching_ready<'a>(
 }
 
 pub(super) fn occupied<'a>(page: &'a PageScan, ready: &'a Ready<'_>) -> Vec<Obstacle<'a>> {
+    let mut occupied = material_obstacles(page, ready);
+    occupied.extend(aperture_guard(page).into_iter().map(|outline| Obstacle {
+        host: None,
+        outline,
+    }));
+    occupied
+}
+
+pub(super) fn material_obstacles<'a>(
+    page: &'a PageScan,
+    ready: &'a Ready<'_>,
+) -> Vec<Obstacle<'a>> {
     let outside = |outline| Obstacle {
         host: None,
         outline,
@@ -122,7 +134,6 @@ pub(super) fn occupied<'a>(page: &'a PageScan, ready: &'a Ready<'_>) -> Vec<Obst
             .flatten()
             .filter_map(|w| w.furniture_outline.map(outside)),
     );
-    occupied.extend(aperture_guard(page).into_iter().map(outside));
     occupied
 }
 

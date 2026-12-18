@@ -1,13 +1,23 @@
 //! Automatic PDF routing and pixel provenance. The original vectors remain authoritative.
 mod extract;
+pub(crate) mod faint;
+pub(crate) mod glazing;
+pub(crate) mod parallel;
 pub mod render;
+mod rotation;
+pub(crate) mod solid;
+mod support;
+#[cfg(test)]
+mod tests;
 
 use crate::model::{Document, Point, Primitive, Shape};
 pub(crate) use extract::dense_material_tone;
 pub(crate) use extract::verified_face_continuations;
+pub(crate) use extract::verified_framed_doors;
 pub(crate) use extract::verified_hinged_doors;
 pub(crate) use extract::verified_interrupted_courses;
 pub(crate) use extract::verified_jamb_stocks;
+pub(crate) use extract::verified_window_frames;
 pub(crate) use extract::{
     VerifiedRasterAlignedCourse, VerifiedRasterCornerCourse, verified_aligned_courses,
     verified_corner_courses,
@@ -108,6 +118,31 @@ pub struct RasterHingedDoorReceipt {
     pub patch: RasterCoursePatch,
 }
 
+/// A swing within a complete frame. The active leaf can be narrower than the
+/// rough opening, for example when a fixed panel adjoins the working leaf.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RasterFramedDoorReceipt {
+    pub vertical: bool,
+    pub rough_jambs: [u32; 2],
+    pub active_jambs: [u32; 2],
+    pub cross: [u32; 2],
+    pub leaf: [u32; 2],
+    pub hinge_at_high: bool,
+    pub opens_high: bool,
+    pub patch: RasterCoursePatch,
+}
+
+/// The strip includes both structural end caps, rail profile and stock shoulders.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RasterWindowFrameReceipt {
+    pub vertical: bool,
+    pub caps: [u32; 2],
+    pub cross: [u32; 2],
+    pub patch: RasterCoursePatch,
+}
+
 /// Independently sampled finite material next to a hinged aperture.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,6 +238,9 @@ pub struct RasterJambReturnReceipt {
 pub struct PdfInput {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub analysis_revision: u32,
+    /// Display rotation of the native text exclusion boxes on mixed pages.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mask_quarter_turns: u32,
     pub route: PdfRoute,
     pub vector_primitive_count: usize,
     pub source_image_ids: Vec<String>,
@@ -219,6 +257,22 @@ pub struct PdfInput {
     pub raster_face_continuations: Vec<RasterFaceContinuationReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raster_hinged_doors: Vec<RasterHingedDoorReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_framed_doors: Vec<RasterFramedDoorReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_window_frames: Vec<RasterWindowFrameReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_parallel_strips: Vec<parallel::Strip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_solid_strips: Vec<solid::SolidReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_faint_strips: Vec<faint::Strip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_glazing: Vec<glazing::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pixel_swings: Vec<crate::openings::pixel_swings::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_cased_windows: Vec<crate::openings::pixel_windows::WindowReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raster_jamb_stocks: Vec<RasterJambStockReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -239,17 +293,127 @@ pub struct PdfInput {
 
 const COVERAGE_SIDE: usize = 256;
 const MAX_RENDER_DIMENSION: u32 = 3200;
-const MAX_DOCUMENT_COURSE_SAMPLES: usize = 262_144;
-const MAX_DOCUMENT_CONTINUATION_SAMPLES: usize = 131_072;
-const MAX_DOCUMENT_HINGED_DOOR_SAMPLES: usize = 262_144;
-const MAX_DOCUMENT_JAMB_STOCK_SAMPLES: usize = 131_072;
-const MAX_DOCUMENT_NARROW_COURSE_SAMPLES: usize = 131_072;
-const MAX_DOCUMENT_SECTION_COURSE_SAMPLES: usize = 131_072;
-const MAX_DOCUMENT_JAMB_RETURN_SAMPLES: usize = 131_072;
-const MAX_DOCUMENT_ALIGNED_COURSE_SAMPLES: usize = 131_072;
-const MAX_DOCUMENT_CORNER_COURSE_SAMPLES: usize = 131_072;
-const MAX_DOCUMENT_TRANSVERSE_COURSE_SAMPLES: usize = 131_072;
-const MAX_DOCUMENT_INTERRUPTED_COURSE_SAMPLES: usize = 131_072;
+/// Retained source patches use one luminance byte and one neutral-ink byte per
+/// sample. Bound the document's combined payload to 64 MiB, with independent
+/// per-sheet extraction limits. A later sheet must never evict earlier proofs.
+pub(crate) const DOCUMENT_SAMPLE_LIMIT: usize = 32 * 1024 * 1024;
+
+impl PdfInput {
+    /// Mixed pages before revision 2 did not exclude authored ink locally.
+    /// Replaying them must not authorize additional placement rules.
+    pub(crate) fn allows_raster_recovery(&self) -> bool {
+        matches!(
+            (self.route, self.analysis_revision),
+            (PdfRoute::Raster, 1) | (PdfRoute::Mixed, 2)
+        )
+    }
+
+    fn visit_patches(
+        &self,
+        mut visit: impl FnMut(&'static str, &RasterCoursePatch) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for r in &self.raster_course_receipts {
+            for patch in [&r.cap, &r.middle, &r.shoulder] {
+                visit("bounded course", patch)?;
+            }
+        }
+        for r in &self.raster_face_continuations {
+            visit("face continuation", &r.patch)?;
+        }
+        for r in &self.raster_hinged_doors {
+            visit("hinged door", &r.patch)?;
+        }
+        for r in &self.raster_framed_doors {
+            visit("framed hinged door", &r.patch)?;
+        }
+        for r in &self.raster_solid_strips {
+            visit("solid raster strip", &r.patch)?;
+        }
+        for r in &self.raster_faint_strips {
+            visit("faint raster strip", &r.patch)?;
+        }
+        for r in &self.pixel_swings {
+            visit("measured pixel swing", &r.patch)?;
+        }
+        for r in &self.raster_cased_windows {
+            visit("measured pixel window", &r.patch)?;
+        }
+        for r in &self.raster_glazing {
+            visit("glazing", &r.patch)?;
+        }
+        for r in &self.raster_parallel_strips {
+            visit("parallel strip", &r.patch)?;
+        }
+        for r in &self.raster_window_frames {
+            visit("window frame", &r.patch)?;
+        }
+        for r in &self.raster_jamb_stocks {
+            visit("jamb stock", &r.patch)?;
+        }
+        for r in &self.raster_narrow_courses {
+            visit("narrow course", &r.patch)?;
+        }
+        for r in &self.raster_section_courses {
+            visit("section course", &r.course_patch)?;
+            visit("section course", &r.section_patch)?;
+        }
+        for r in &self.raster_jamb_returns {
+            for patch in &r.course_patches {
+                visit("jamb return", patch)?;
+            }
+            visit("jamb return", &r.shoulder_patch)?;
+        }
+        for r in &self.raster_aligned_courses {
+            visit("aligned course", &r.first)?;
+            for patch in r.second.iter().chain(&r.seam) {
+                visit("aligned course", patch)?;
+            }
+        }
+        for r in &self.raster_corner_courses {
+            for patch in [&r.body, &r.north_seat, &r.corner_seat] {
+                visit("corner course", patch)?;
+            }
+        }
+        for r in &self.raster_transverse_courses {
+            for patch in [
+                &r.head,
+                &r.body[0],
+                &r.body[1],
+                &r.short_seat,
+                &r.corner_seat,
+            ] {
+                visit("transverse course", patch)?;
+            }
+        }
+        for r in &self.raster_interrupted_courses {
+            for patch in &r.core_patches {
+                visit("interrupted course", patch)?;
+            }
+            visit("interrupted course", &r.stop_patch)?;
+        }
+        Ok(())
+    }
+}
+
+/// Charge a whole page atomically during both extraction and saved-scan replay.
+pub(crate) fn charge_evidence(
+    remaining: &mut usize,
+    page: u32,
+    info: &PdfInput,
+) -> Result<(), String> {
+    let mut available = *remaining;
+    info.visit_patches(|family, patch| {
+        if patch.neutral_ink.len() != patch.luma.len() {
+            return Err(format!("PDF page {page} has inconsistent {family} sample counts"));
+        }
+        available = available.checked_sub(patch.luma.len()).ok_or_else(|| {
+            format!("PDF page {page} ({family}) exceeds the document raster evidence budget. Scan individual sheets with --scan-page N.")
+        })?;
+        Ok(())
+    })?;
+    *remaining = available;
+    Ok(())
+}
 
 fn image_rectangles(primitives: &[Primitive]) -> Vec<(&str, Point, Point)> {
     primitives
@@ -333,31 +497,7 @@ fn interpret_with(
     let mut source_count: usize = doc.pages.iter().map(|p| p.primitives.len()).sum();
     let band_limit = super::MAX_ITEMS / 4;
     let mut band_count = 0usize;
-    let mut residual_band_count = 0usize;
-    let mut residual_appendices = Vec::new();
-    let mut allow_residual_hatch = true;
-    let mut course_sample_count = 0usize;
-    let mut course_pages = Vec::new();
-    let mut continuation_sample_count = 0usize;
-    let mut continuation_pages = Vec::new();
-    let mut hinged_door_samples = 0usize;
-    let mut hinged_door_pages = Vec::new();
-    let mut jamb_stock_samples = 0usize;
-    let mut jamb_stock_pages = Vec::new();
-    let mut narrow_course_samples = 0usize;
-    let mut narrow_course_pages = Vec::new();
-    let mut section_course_samples = 0usize;
-    let mut section_course_pages = Vec::new();
-    let mut jamb_return_samples = 0usize;
-    let mut jamb_return_pages = Vec::new();
-    let mut aligned_course_samples = 0usize;
-    let mut aligned_course_pages = Vec::new();
-    let mut corner_course_samples = 0usize;
-    let mut corner_course_pages = Vec::new();
-    let mut transverse_course_samples = 0usize;
-    let mut transverse_course_pages = Vec::new();
-    let mut interrupted_course_samples = 0usize;
-    let mut interrupted_course_pages = Vec::new();
+    let mut remaining = DOCUMENT_SAMPLE_LIMIT;
     let renderer = doc
         .pages
         .iter()
@@ -365,8 +505,7 @@ fn interpret_with(
         .then(renderer)
         .transpose()?;
     drop(setup);
-    for page_index in 0..doc.pages.len() {
-        let page = &mut doc.pages[page_index];
+    for page in &mut doc.pages {
         let _profile = crate::stage_profile::page("pdf_route_page", page.number);
         let mut stage = crate::stage_profile::scope("pdf_route_and_image_coverage");
         let mut image_ids: Vec<_> = image_rectangles(&page.primitives)
@@ -394,7 +533,8 @@ fn interpret_with(
             PdfRoute::Mixed
         };
         let mut info = PdfInput {
-            analysis_revision: 1,
+            mask_quarter_turns: 0,
+            analysis_revision: if route == PdfRoute::Mixed { 2 } else { 1 },
             route,
             vector_primitive_count: vectors,
             source_image_ids: image_ids,
@@ -407,6 +547,14 @@ fn interpret_with(
             raster_course_receipts: vec![],
             raster_face_continuations: vec![],
             raster_hinged_doors: vec![],
+            raster_framed_doors: vec![],
+            raster_window_frames: vec![],
+            raster_parallel_strips: vec![],
+            raster_solid_strips: vec![],
+            raster_faint_strips: vec![],
+            raster_glazing: vec![],
+            pixel_swings: vec![],
+            raster_cased_windows: vec![],
             raster_jamb_stocks: vec![],
             raster_narrow_courses: vec![],
             raster_section_courses: vec![],
@@ -425,54 +573,42 @@ fn interpret_with(
                 MAX_RENDER_DIMENSION
             };
             stage.next("raster_render_page");
-            let rendered = renderer
+            // Image-backed mixed plans use the same source grid for the
+            // raster pass. Native vectors and their exclusion mask stay in
+            // display coordinates. Keep the existing renderer on compound
+            // raster mosaics with multiple overlay planes for now.
+            let source_frame = match route {
+                PdfRoute::Raster => info.source_image_ids.len() <= 2,
+                PdfRoute::Mixed => budget == MAX_RENDER_DIMENSION,
+                PdfRoute::Vector => false,
+            };
+            let (mut rendered, turns) = renderer
                 .as_ref()
                 .ok_or("missing PDF renderer")?
-                .render((page.number - 1) as usize, budget)
+                .for_extraction((page.number - 1) as usize, budget, source_frame)
                 .map_err(|e| {
                     format!("PDF page {} raster interpretation failed: {e}", page.number)
                 })?;
             stage.next("raster_image_mask");
-            let eligible = mask(
-                rendered.width,
-                rendered.height,
-                page.width,
-                page.height,
-                &page.primitives,
-            );
+            if route == PdfRoute::Mixed {
+                info.mask_quarter_turns = u32::from(turns);
+            }
+            (info.render_width, info.render_height) = if turns % 2 == 1 {
+                (rendered.height, rendered.width)
+            } else {
+                (rendered.width, rendered.height)
+            };
+            let eligible = support::eligible(&info, &page.primitives, page.width, page.height)?;
+            let restricted = eligible.contains(&false).then_some(eligible.as_slice());
             stage.next("raster_extract");
-            let pure_raster = route == PdfRoute::Raster;
-            let extracted = extract::extract_with_residual_hatch(
-                rendered.width,
-                rendered.height,
-                &rendered.rgba,
-                page.width,
-                page.height,
-                Some(&eligible),
-                pure_raster,
-                pure_raster && allow_residual_hatch,
-                pure_raster && course_sample_count <= MAX_DOCUMENT_COURSE_SAMPLES,
-                pure_raster && continuation_sample_count <= MAX_DOCUMENT_CONTINUATION_SAMPLES,
-                pure_raster && hinged_door_samples <= MAX_DOCUMENT_HINGED_DOOR_SAMPLES,
-                pure_raster && jamb_stock_samples <= MAX_DOCUMENT_JAMB_STOCK_SAMPLES,
-                pure_raster && narrow_course_samples <= MAX_DOCUMENT_NARROW_COURSE_SAMPLES,
-                pure_raster && section_course_samples <= MAX_DOCUMENT_SECTION_COURSE_SAMPLES,
-                pure_raster && jamb_return_samples <= MAX_DOCUMENT_JAMB_RETURN_SAMPLES,
-                pure_raster && aligned_course_samples <= MAX_DOCUMENT_ALIGNED_COURSE_SAMPLES,
-                pure_raster && corner_course_samples <= MAX_DOCUMENT_CORNER_COURSE_SAMPLES,
-                pure_raster && transverse_course_samples <= MAX_DOCUMENT_TRANSVERSE_COURSE_SAMPLES,
-                pure_raster
-                    && hinged_door_samples <= MAX_DOCUMENT_HINGED_DOOR_SAMPLES
-                    && interrupted_course_samples <= MAX_DOCUMENT_INTERRUPTED_COURSE_SAMPLES,
-            )?;
+            let extracted =
+                rotation::extract(&mut rendered, [page.width, page.height], turns, restricted)?;
             stage.next("raster_source_inventory");
             // A raster face can coincide with a vector grid or a real vector
             // wall. Keep both source witnesses; deduplicate physical placements
             // only after vector authority has been evaluated independently.
             let raster = extracted.primitives;
             info.bands = extracted.bands;
-            info.render_width = rendered.width;
-            info.render_height = rendered.height;
             info.threshold = extracted.threshold;
             info.raster_source_ids = raster.iter().map(|p| p.id.clone()).collect();
             info.raster_source_ids.sort();
@@ -483,267 +619,79 @@ fn interpret_with(
                     "PDF document exceeds total source geometry budget after raster interpretation",
                 )?;
             band_count = band_count
-                .checked_add(extracted.bands_before_residuals)
+                .checked_add(info.bands.len())
                 .filter(|n| *n <= band_limit)
-                .ok_or("PDF document exceeds measured raster band budget")?;
-            let residual_count = info.bands.len() - extracted.bands_before_residuals;
-            if residual_count > 0 {
-                residual_band_count = residual_band_count.saturating_add(residual_count);
-                residual_appendices.push((page_index, extracted.bands_before_residuals));
+                .ok_or_else(|| format!("PDF page {} exceeds the document raster band budget. Scan individual sheets with --scan-page N.", page.number))?;
+            info.raster_course_receipts = extracted.raster_course_receipts;
+            info.raster_face_continuations = extracted.raster_face_continuations;
+            info.raster_hinged_doors = extracted.raster_hinged_doors;
+            info.raster_framed_doors = extracted.raster_framed_doors;
+            info.raster_window_frames = extracted.raster_window_frames;
+            info.raster_jamb_stocks = extracted.raster_jamb_stocks;
+            info.raster_narrow_courses = extracted.raster_narrow_courses;
+            info.raster_section_courses = extracted.raster_section_courses;
+            info.raster_jamb_returns = extracted.raster_jamb_returns;
+            info.raster_aligned_courses = extracted.raster_aligned_courses;
+            info.raster_corner_courses = extracted.raster_corner_courses;
+            info.raster_transverse_courses = extracted.raster_transverse_courses;
+            info.raster_interrupted_courses = extracted.raster_interrupted_courses;
+            charge_evidence(&mut remaining, page.number, &info)?;
+            if route == PdfRoute::Mixed {
+                let _stage = crate::stage_profile::scope("mixed_parallel_strip_measurement");
+                info.raster_parallel_strips = parallel::collect(
+                    &info,
+                    &page.primitives,
+                    [page.width, page.height],
+                    &rendered.rgba,
+                    &eligible,
+                    &mut remaining,
+                );
             }
-            if !extracted.raster_course_receipts.is_empty() {
-                let samples: usize = extracted
-                    .raster_course_receipts
-                    .iter()
-                    .map(|r| r.cap.luma.len() + r.middle.luma.len() + r.shoulder.luma.len())
-                    .sum();
-                course_sample_count = course_sample_count.saturating_add(samples);
-                info.raster_course_receipts = extracted.raster_course_receipts;
-                course_pages.push(page_index);
-            }
-            if !extracted.raster_face_continuations.is_empty() {
-                let samples: usize = extracted
-                    .raster_face_continuations
-                    .iter()
-                    .map(|r| r.patch.luma.len())
-                    .sum();
-                continuation_sample_count = continuation_sample_count.saturating_add(samples);
-                info.raster_face_continuations = extracted.raster_face_continuations;
-                continuation_pages.push(page_index);
-            }
-            if !extracted.raster_hinged_doors.is_empty() {
-                let samples: usize = extracted
-                    .raster_hinged_doors
-                    .iter()
-                    .map(|r| r.patch.luma.len())
-                    .sum();
-                hinged_door_samples = hinged_door_samples.saturating_add(samples);
-                info.raster_hinged_doors = extracted.raster_hinged_doors;
-                hinged_door_pages.push(page_index);
-            }
-            if !extracted.raster_jamb_stocks.is_empty() {
-                let samples: usize = extracted
-                    .raster_jamb_stocks
-                    .iter()
-                    .map(|r| r.patch.luma.len())
-                    .sum();
-                jamb_stock_samples = jamb_stock_samples.saturating_add(samples);
-                info.raster_jamb_stocks = extracted.raster_jamb_stocks;
-                jamb_stock_pages.push(page_index);
-            }
-            if !extracted.raster_narrow_courses.is_empty() {
-                let samples: usize = extracted
-                    .raster_narrow_courses
-                    .iter()
-                    .map(|r| r.patch.luma.len())
-                    .sum();
-                narrow_course_samples = narrow_course_samples.saturating_add(samples);
-                info.raster_narrow_courses = extracted.raster_narrow_courses;
-                narrow_course_pages.push(page_index);
-            }
-            if !extracted.raster_section_courses.is_empty() {
-                let samples: usize = extracted
-                    .raster_section_courses
-                    .iter()
-                    .map(|r| r.course_patch.luma.len() + r.section_patch.luma.len())
-                    .sum();
-                section_course_samples = section_course_samples.saturating_add(samples);
-                info.raster_section_courses = extracted.raster_section_courses;
-                section_course_pages.push(page_index);
-            }
-            if !extracted.raster_jamb_returns.is_empty() {
-                let samples: usize = extracted
-                    .raster_jamb_returns
-                    .iter()
-                    .map(|r| {
-                        r.course_patches.iter().map(|p| p.luma.len()).sum::<usize>()
-                            + r.shoulder_patch.luma.len()
-                    })
-                    .sum();
-                jamb_return_samples = jamb_return_samples.saturating_add(samples);
-                info.raster_jamb_returns = extracted.raster_jamb_returns;
-                jamb_return_pages.push(page_index);
-            }
-            if !extracted.raster_aligned_courses.is_empty() {
-                let samples = extracted
-                    .raster_aligned_courses
-                    .iter()
-                    .map(|r| {
-                        r.first.luma.len()
-                            + r.second.as_ref().map_or(0, |p| p.luma.len())
-                            + r.seam.as_ref().map_or(0, |p| p.luma.len())
-                    })
-                    .sum::<usize>();
-                aligned_course_samples = aligned_course_samples.saturating_add(samples);
-                info.raster_aligned_courses = extracted.raster_aligned_courses;
-                aligned_course_pages.push(page_index);
-            }
-            if !extracted.raster_corner_courses.is_empty() {
-                let samples = extracted
-                    .raster_corner_courses
-                    .iter()
-                    .map(|r| r.body.luma.len() + r.north_seat.luma.len() + r.corner_seat.luma.len())
-                    .sum::<usize>();
-                corner_course_samples = corner_course_samples.saturating_add(samples);
-                info.raster_corner_courses = extracted.raster_corner_courses;
-                corner_course_pages.push(page_index);
-            }
-            if !extracted.raster_transverse_courses.is_empty() {
-                let samples = extracted
-                    .raster_transverse_courses
-                    .iter()
-                    .map(|r| {
-                        r.head.luma.len()
-                            + r.body.iter().map(|patch| patch.luma.len()).sum::<usize>()
-                            + r.short_seat.luma.len()
-                            + r.corner_seat.luma.len()
-                    })
-                    .sum::<usize>();
-                transverse_course_samples = transverse_course_samples.saturating_add(samples);
-                info.raster_transverse_courses = extracted.raster_transverse_courses;
-                transverse_course_pages.push(page_index);
-            }
-            if !extracted.raster_interrupted_courses.is_empty() {
-                let samples = extracted
-                    .raster_interrupted_courses
-                    .iter()
-                    .map(|r| {
-                        r.core_patches.iter().map(|p| p.luma.len()).sum::<usize>()
-                            + r.stop_patch.luma.len()
-                    })
-                    .sum::<usize>();
-                interrupted_course_samples = interrupted_course_samples.saturating_add(samples);
-                info.raster_interrupted_courses = extracted.raster_interrupted_courses;
-                interrupted_course_pages.push(page_index);
+            if route == PdfRoute::Raster {
+                let _stage = crate::stage_profile::scope("local_pixel_profiles");
+                info.raster_solid_strips = solid::collect(
+                    rendered.width,
+                    rendered.height,
+                    &rendered.rgba,
+                    &eligible,
+                    &mut remaining,
+                    turns,
+                );
+                info.raster_faint_strips = faint::collect(
+                    &info,
+                    &page.primitives,
+                    [page.width, page.height],
+                    &rendered.rgba,
+                    &eligible,
+                    &mut remaining,
+                    turns,
+                );
+                info.raster_glazing =
+                    glazing::collect(&info, &rendered.rgba, &eligible, &mut remaining);
+                // Admit new review evidence only within the remaining document
+                // budget. Do not evict prior physical wall or glazing proofs.
+                if info.source_image_ids.len() == 1
+                    && let Some(left) = extracted
+                        .pixel_swings
+                        .iter()
+                        .try_fold(remaining, |left, r| left.checked_sub(r.patch.luma.len()))
+                {
+                    info.pixel_swings = extracted.pixel_swings;
+                    remaining = left;
+                }
+                info.raster_cased_windows = crate::openings::pixel_windows::collect(
+                    &info,
+                    &rendered.rgba,
+                    &eligible,
+                    &mut remaining,
+                    &raster,
+                    [page.width, page.height],
+                );
             }
             page.primitives.extend(raster);
             doc.warnings.push(format!("PDF page {} automatically selected {:?}: {:.1}% combined image coverage, {} vector primitives, {} pixel-derived faces.", page.number, route, coverage*100., vectors, info.raster_source_ids.len()));
         }
         page.pdf_input = Some(info);
-        // Release the optional appendices as soon as the whole-document
-        // budget would overflow. Later sheets still get the old allowance.
-        if allow_residual_hatch && band_count.saturating_add(residual_band_count) > band_limit {
-            allow_residual_hatch = false;
-            for (page_index, prefix) in residual_appendices.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.bands.truncate(prefix);
-                    info.raster_interrupted_courses.clear();
-                    info.raster_face_continuations.clear();
-                    info.raster_jamb_stocks.clear();
-                    info.raster_jamb_returns.clear();
-                    info.raster_narrow_courses.clear();
-                    info.raster_section_courses.clear();
-                    info.raster_aligned_courses.clear();
-                    info.raster_corner_courses.clear();
-                    info.raster_transverse_courses.clear();
-                }
-            }
-        }
-        if course_sample_count > MAX_DOCUMENT_COURSE_SAMPLES {
-            for page_index in course_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_course_receipts.clear();
-                }
-            }
-        }
-        if continuation_sample_count > MAX_DOCUMENT_CONTINUATION_SAMPLES {
-            for page_index in continuation_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_face_continuations.clear();
-                    info.raster_aligned_courses.clear();
-                    info.raster_corner_courses.clear();
-                    info.raster_transverse_courses.clear();
-                }
-            }
-        }
-        if hinged_door_samples > MAX_DOCUMENT_HINGED_DOOR_SAMPLES {
-            for page_index in hinged_door_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_hinged_doors.clear();
-                    info.raster_interrupted_courses.clear();
-                    info.raster_jamb_stocks.clear();
-                    info.raster_jamb_returns.clear();
-                    info.raster_narrow_courses.clear();
-                    info.raster_section_courses.clear();
-                    info.raster_aligned_courses.clear();
-                    info.raster_corner_courses.clear();
-                    info.raster_transverse_courses.clear();
-                }
-            }
-        }
-        if jamb_stock_samples > MAX_DOCUMENT_JAMB_STOCK_SAMPLES {
-            for page_index in jamb_stock_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_jamb_stocks.clear();
-                    info.raster_jamb_returns.clear();
-                    info.raster_narrow_courses.clear();
-                    info.raster_section_courses.clear();
-                    info.raster_aligned_courses.clear();
-                    info.raster_corner_courses.clear();
-                    info.raster_transverse_courses.clear();
-                }
-            }
-        }
-        if narrow_course_samples > MAX_DOCUMENT_NARROW_COURSE_SAMPLES {
-            for page_index in narrow_course_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_narrow_courses.clear();
-                    info.raster_section_courses.clear();
-                    info.raster_aligned_courses.clear();
-                    info.raster_corner_courses.clear();
-                    info.raster_transverse_courses.clear();
-                }
-            }
-        }
-        if section_course_samples > MAX_DOCUMENT_SECTION_COURSE_SAMPLES {
-            for page_index in section_course_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_section_courses.clear();
-                    info.raster_aligned_courses.clear();
-                    info.raster_corner_courses.clear();
-                    info.raster_transverse_courses.clear();
-                }
-            }
-        }
-        if aligned_course_samples > MAX_DOCUMENT_ALIGNED_COURSE_SAMPLES {
-            for page_index in aligned_course_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_aligned_courses.clear();
-                    info.raster_corner_courses.clear();
-                    info.raster_transverse_courses.clear();
-                }
-            }
-        }
-        if corner_course_samples > MAX_DOCUMENT_CORNER_COURSE_SAMPLES {
-            for page_index in corner_course_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_corner_courses.clear();
-                    info.raster_transverse_courses.clear();
-                }
-            }
-        }
-        if jamb_return_samples > MAX_DOCUMENT_JAMB_RETURN_SAMPLES {
-            for page_index in jamb_return_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_jamb_returns.clear();
-                    info.raster_transverse_courses.clear();
-                }
-            }
-        }
-        if transverse_course_samples > MAX_DOCUMENT_TRANSVERSE_COURSE_SAMPLES {
-            for page_index in transverse_course_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_transverse_courses.clear();
-                }
-            }
-        }
-        if interrupted_course_samples > MAX_DOCUMENT_INTERRUPTED_COURSE_SAMPLES {
-            for page_index in interrupted_course_pages.drain(..) {
-                if let Some(info) = &mut doc.pages[page_index].pdf_input {
-                    info.raster_interrupted_courses.clear();
-                }
-            }
-        }
     }
     doc.warnings
         .retain(|w| !w.starts_with("PDF image footprint retained; raster contents not vectorized"));
@@ -771,13 +719,31 @@ fn validate_course_receipts(info: &PdfInput, width: f64, height: f64) -> Result<
     Ok(())
 }
 
+/// Hayro uses one f32 scale and truncates both output dimensions. Measure
+/// the discrepancy in short-axis pixels so rotation does not change the test.
+fn render_scale_matches(w: f64, h: f64, x: usize, y: usize) -> bool {
+    if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
+        return false;
+    }
+    let delta = if w >= h {
+        y as f64 - x as f64 * (h / w)
+    } else {
+        x as f64 - y as f64 * (w / h)
+    };
+    delta.abs() <= 1. + 4. * f32::EPSILON as f64 * x.max(y) as f64
+}
+
 pub fn validate(
     info: &PdfInput,
     sources: &[Primitive],
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    if info.analysis_revision > 1 {
+    if info.analysis_revision > 2
+        || (info.analysis_revision == 2 && info.route != PdfRoute::Mixed)
+        || info.mask_quarter_turns > 3
+        || info.mask_quarter_turns != 0 && info.analysis_revision != 2
+    {
         return Err("unsupported raster analysis revision".into());
     }
     let ordered = |ids: &[String]| ids.windows(2).all(|w| w[0] < w[1]);
@@ -843,7 +809,8 @@ pub fn validate(
         || info.render_height == 0
         || info.render_width > MAX_RENDER_DIMENSION as usize
         || info.render_height > MAX_RENDER_DIMENSION as usize
-        || (info.render_width as f64 / info.render_height as f64 - width / height).abs() > 0.01
+        || info.threshold != extract::THRESHOLD
+        || !render_scale_matches(width, height, info.render_width, info.render_height)
     {
         return Err("invalid raster render dimensions".into());
     }
@@ -855,7 +822,13 @@ pub fn validate(
     }
     for id in &info.raster_source_ids {
         let p = get(id).ok_or("missing pixel-derived source")?;
-        if p.stroke_width.is_some() || p.layer.is_some() || !matches!(p.shape, Shape::Line { .. }) {
+        if !id.starts_with("raster:")
+            || p.stroke_width.is_some()
+            || p.layer.is_some()
+            || !matches!(p.shape, Shape::Line { start, end }
+                if start.finite() && end.finite() && start != end
+                && (start.x == end.x || start.y == end.y))
+        {
             return Err("pixel-derived face cannot claim authored pen or fill".into());
         }
     }
@@ -901,6 +874,9 @@ pub fn validate(
             }
         }
         let axis = (b.end - b.start).unit();
+        if b.start.x != b.end.x && b.start.y != b.end.y {
+            return Err("raster band is not aligned to a pixel axis".into());
+        }
         let pixel_width = if axis.x.abs() > axis.y.abs() {
             height / info.render_height as f64
         } else {
@@ -909,7 +885,10 @@ pub fn validate(
         if (b.width_pixels - b.thickness / pixel_width).abs() > 1e-6 {
             return Err("raster band pixel scale disagrees with page coordinates".into());
         }
-        if let Some(h) = &b.hatch {
+        // The two source faces must be in increasing cross-axis order even
+        // when the wall itself runs backwards. A non-hatched strip has no
+        // extra pen extents, so it must pass exactly the same separation test.
+        {
             let cross = if axis.x.abs() > axis.y.abs() {
                 Point::new(0., 1.)
             } else {
@@ -919,9 +898,11 @@ pub fn validate(
                 Some(Shape::Line { start, .. }) => Some(start.dot(cross)),
                 _ => None,
             };
-            let ca = center(&b.face_source_ids[0]).ok_or("missing first hatch face")?;
-            let cb = center(&b.face_source_ids[1]).ok_or("missing second hatch face")?;
-            let [pa, pb] = h.face_ink_half_widths_pixels.map(|v| v * pixel_width);
+            let ca = center(&b.face_source_ids[0]).ok_or("missing first raster face")?;
+            let cb = center(&b.face_source_ids[1]).ok_or("missing second raster face")?;
+            let [pa, pb] = b.hatch.as_ref().map_or([0., 0.], |h| {
+                h.face_ink_half_widths_pixels.map(|v| v * pixel_width)
+            });
             let expected_center = (ca + cb - pa + pb) * 0.5;
             let eps = pixel_width * 1e-4;
             if cb <= ca
@@ -929,7 +910,7 @@ pub fn validate(
                 || (b.start.dot(cross) - expected_center).abs() > eps
                 || (b.end.dot(cross) - expected_center).abs() > eps
             {
-                return Err("hatch band disagrees with measured source-ink extents".into());
+                return Err("raster band disagrees with opposite measured source faces".into());
             }
         }
         for (side, id) in b.face_source_ids.iter().enumerate() {
@@ -959,8 +940,27 @@ pub fn validate(
             }
         }
     }
+    support::validate(info, sources, width, height)?;
+    parallel::verify(info, sources, [width, height])?;
+    if !info.raster_solid_strips.is_empty()
+        || !info.raster_faint_strips.is_empty()
+        || !info.raster_glazing.is_empty()
+        || !info.pixel_swings.is_empty()
+        || !info.raster_cased_windows.is_empty()
+    {
+        if info.route != PdfRoute::Raster || info.analysis_revision != 1 {
+            return Err("adaptive raster evidence on incompatible page".into());
+        }
+        solid::verify(info, sources, [width, height])?;
+        faint::verify(info, sources, [width, height])?;
+        glazing::verify(info, sources, [width, height])?;
+        crate::openings::pixel_swings::verify(info, sources, [width, height])?;
+        crate::openings::pixel_windows::verify(info, sources, [width, height])?;
+    }
     validate_course_receipts(info, width, height)?;
     verified_face_continuations(info, sources, width, height)?;
+    verified_framed_doors(info, sources, width, height)?;
+    verified_window_frames(info, sources, width, height)?;
     if !info.raster_interrupted_courses.is_empty() {
         verified_interrupted_courses(info, sources, width, height)?;
     }

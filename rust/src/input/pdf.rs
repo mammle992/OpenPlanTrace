@@ -1,8 +1,13 @@
 use super::{MAX_ITEMS, Mat, Warnings, finite};
 mod clip;
+mod composite;
 mod contact_paint;
 mod finish;
+pub(crate) mod local_pen;
 mod material;
+mod operators;
+mod paired_stock;
+mod panel_text;
 pub mod partition_batt_fragments;
 pub mod pocket_stock;
 mod rectangular_remainders;
@@ -18,6 +23,7 @@ use lopdf::{
 };
 pub(crate) use rectangular_remainders::validate as validate_paint_remainders;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     f64::consts::{PI, TAU},
     rc::Rc,
@@ -211,6 +217,14 @@ struct Subpath {
     curve_bounds: Option<Rect>,
 }
 impl Subpath {
+    fn start(first: Point, spare: &mut Vec<Point>) -> Self {
+        let mut ps = std::mem::take(spare);
+        ps.push(first);
+        Self {
+            ps,
+            ..Self::default()
+        }
+    }
     fn bounds(&self) -> Option<Rect> {
         let r = Rect::points(&self.ps)?;
         Some(self.curve_bounds.map_or(r, |b| b.union(r)))
@@ -289,7 +303,18 @@ struct Graphics {
     stroke_ink: Option<visibility::NativeInk>,
     fill_device: Option<strokes::Device>,
     fill_ink: Option<visibility::NativeInk>,
+    // Unlayered bodies can use dark tint evidence. Never give an ICC alternate
+    // authority to attest exact black pens, patterns, or material identity.
+    stock_rgb: bool,
+    stock_dark: bool,
+    panel_rgb_pen: bool,
+    panel_outline: bool,
+    panel_gray_pen: bool,
+    panel_overprint: bool,
+    stock_state_safe: bool,
+    panel_state_safe: bool,
     default_rendering_intent: bool,
+    panel_intent: bool,
     black_pen: bool,
     black_fill: bool,
     pen_width: f64,
@@ -298,7 +323,7 @@ struct Graphics {
     projecting_cap: bool,
     miter_limit: f64,
     dashed: bool,
-    font: Vec<u8>,
+    font: Rc<[u8]>,
     size: f64,
     lead: f64,
     tr: i64,
@@ -306,8 +331,8 @@ struct Graphics {
     word_spacing: f64,
     hscale: f64,
     rise: f64,
-    fill_space: Vec<u8>,
-    stroke_space: Vec<u8>,
+    fill_space: Cow<'static, [u8]>,
+    stroke_space: Cow<'static, [u8]>,
     material_cell: Option<Rc<material::Cell>>,
     material_state_safe: bool,
     solid_fill_safe: bool,
@@ -331,7 +356,16 @@ impl Graphics {
             stroke_ink: Some(visibility::NativeInk::Gray([0])),
             fill_device: Some(strokes::Device::Gray),
             fill_ink: Some(visibility::NativeInk::Gray([0])),
+            stock_rgb: false,
+            stock_dark: true,
+            panel_rgb_pen: false,
+            panel_outline: true,
+            panel_gray_pen: false,
+            panel_overprint: false,
+            stock_state_safe: true,
+            panel_state_safe: true,
             default_rendering_intent: true,
+            panel_intent: true,
             black_pen: true,
             black_fill: true,
             pen_width: 1.,
@@ -340,7 +374,7 @@ impl Graphics {
             projecting_cap: false,
             miter_limit: 10.,
             dashed: false,
-            font: vec![],
+            font: Rc::from(&b""[..]),
             size: 0.,
             lead: 0.,
             tr: 0,
@@ -348,8 +382,8 @@ impl Graphics {
             word_spacing: 0.,
             hscale: 1.,
             rise: 0.,
-            fill_space: b"DeviceGray".to_vec(),
-            stroke_space: b"DeviceGray".to_vec(),
+            fill_space: Cow::Borrowed(b"DeviceGray"),
+            stroke_space: Cow::Borrowed(b"DeviceGray"),
             material_cell: None,
             material_state_safe: true,
             solid_fill_safe: true,
@@ -385,6 +419,50 @@ impl Graphics {
     }
     fn contains_footprint(&self, points: &[Point]) -> bool {
         self.contains_path(points, true)
+    }
+    // A rotated scanner form can trim a few pixels off every side of
+    // the source image. Intersect the transformed image quadrilateral
+    // with all convex clip planes before publishing its routing bounds.
+    // The compositor remains responsible for exact per-pixel coverage.
+    fn clipped_image(&self, points: &[Point]) -> Option<Rect> {
+        if !self.concave_clips.is_empty() {
+            return None;
+        }
+        let rect = self.clip?;
+        let mut path = points.to_vec();
+        let mut next = Vec::new();
+        let corners = rect.corners();
+        let crop = [
+            (corners[0], Point::new(1., 0.)),
+            (corners[0], Point::new(0., 1.)),
+            (corners[2], Point::new(-1., 0.)),
+            (corners[2], Point::new(0., -1.)),
+        ];
+        for &(p, n) in crop.iter().chain(&self.clip_planes) {
+            let mut a = *path.last()?;
+            for &b in &path {
+                let s = (a - p).dot(n);
+                let t = (b - p).dot(n);
+                if (s < 0.) != (t < 0.) {
+                    next.push(a + (b - a) * (s / (s - t)));
+                }
+                if t >= 0. {
+                    next.push(b);
+                }
+                a = b;
+            }
+            std::mem::swap(&mut path, &mut next);
+            next.clear();
+        }
+        let origin = *path.first()?;
+        let twice_area = path
+            .windows(2)
+            .map(|w| (w[0] - origin).cross(w[1] - origin))
+            .sum::<f64>();
+        if twice_area.abs() < 1e-7 {
+            return None;
+        }
+        Rect::points(&path)?.intersect(rect)
     }
     fn contains_path(&self, points: &[Point], closed: bool) -> bool {
         points.iter().all(|p| self.inside(*p))
@@ -493,14 +571,18 @@ impl Graphics {
 }
 struct Draw<'a> {
     finish_history: crate::finish_visibility::PaintHistory,
+    pen_overlay: Option<local_pen::Overlay>,
     doc: &'a Pdf,
     page: u32,
     items: Vec<Primitive>,
     material_tiles: Vec<MaterialTile>,
     normalized_tile_visibility: material::NormalizedTileVisibility,
     partition_batt_visibility: partition_batt_fragments::Tracker,
+    partition_ends: partition_batt_fragments::Tracker,
     placement_paint: visibility::RectangularFills,
     placement_polygon_paint: visibility::VisibleFills,
+    composite: composite::Tracker,
+    neutral_strips: composite::Tracker,
     placement_remainders: rectangular_remainders::Tracker,
     placement_annotation_remainders: Option<rectangular_remainders::Tracker>,
     white_nested: white_nested::Tracker,
@@ -508,6 +590,8 @@ struct Draw<'a> {
     terminal_stock: terminal_stock::Tracker,
     pocket_stock: pocket_stock::Tracker,
     stroke_widths: strokes::StrokeWidths,
+    stock_profiles: HashMap<usize, bool>,
+    panel_profiles: HashMap<usize, bool>,
     material_cells: HashMap<Vec<u8>, Option<Rc<material::Cell>>>,
     cell_budget: usize,
     material_strokes: usize,
@@ -649,7 +733,43 @@ impl<'a> Draw<'a> {
             g,
             self.path_count * 2,
         );
+        if layer.is_none()
+            && sub.curves == 0
+            && !id.contains(":clip:")
+            && g.pen_state_safe
+            && g.material_state_safe
+            && !g.finish_clip_unsafe
+            && !g.masked
+            && g.undashed_pen
+            && g.stroke
+            && g.stroke_alpha == 1.
+            && g.black_pen
+            && g.stroke_device.is_some()
+            && !g.projecting_cap
+            && let Shape::Line { start, end } = shape
+            && let Some(scale) = g.ctm.similarity()
+        {
+            let width = scale * g.pen_width;
+            if width >= 2.
+                && start.distance(end) >= 6. * width
+                && (start.x == end.x || start.y == end.y)
+            {
+                let fragment = crate::finish_visibility::VisibleStroke {
+                    source_id: id.clone(),
+                    start,
+                    end,
+                    width,
+                };
+                if g.contains_footprint(&fragment.footprint()) {
+                    self.finish_history
+                        .record_broad(fragment, self.path_count * 2);
+                }
+            }
+        }
         self.stroke_widths.observe(self.items.len(), &shape, sub, g);
+        if local_pen::eligible(layer, &id, sub, g) {
+            self.stroke_widths.local.observe(self.items.len(), &shape, g);
+        }
         self.emit(id, layer, shape)
     }
     fn cover(&mut self, bounds: Option<Rect>) {
@@ -662,10 +782,13 @@ impl<'a> Draw<'a> {
         }
         self.placement_paint.unknown(bounds);
         self.placement_polygon_paint.unknown(bounds);
+        self.composite.unknown(bounds);
+        self.neutral_strips.unknown(bounds);
         if let Some(visible) = self.normalized_tile_visibility.active() {
             visible.unknown(bounds);
         }
         self.partition_batt_visibility.unknown(bounds);
+        self.partition_ends.unknown(bounds);
         self.placement_remainders.unknown(bounds);
         if let Some(tracker) = self.placement_annotation_remainders.as_mut() {
             tracker.unknown(bounds);
@@ -711,6 +834,9 @@ impl<'a> Draw<'a> {
             }
         }
         self.path_count += 1;
+        self.composite.paint(subs, g, fill, stroke, even_odd, layer);
+        self.neutral_strips
+            .paint(subs, g, fill, stroke, even_odd, layer);
         self.terminal_stock.paint(
             self.path_count,
             subs,
@@ -742,11 +868,14 @@ impl<'a> Draw<'a> {
         let paint_id = format!("pdf:p{}:path:{}:subpath:1", self.page, self.path_count);
         self.partition_batt_visibility
             .paint(&paint_id, layer, subs, g, fill, stroke, even_odd);
+        self.partition_ends
+            .paint(&paint_id, layer, subs, g, fill, stroke, even_odd);
         self.placement_remainders
             .paint(&paint_id, layer, subs, g, fill, stroke);
         if let Some(tracker) = self.placement_annotation_remainders.as_mut() {
             tracker.paint(&paint_id, layer, subs, g, fill, stroke);
         }
+        let events_before = self.finish_history.event_count();
         finish::paint(
             &mut self.finish_history,
             subs,
@@ -756,6 +885,23 @@ impl<'a> Draw<'a> {
             even_odd,
             self.path_count * 2,
         );
+        // Smoothness changes how a curve is approximated, not its ink.
+        // An opaque dark pen therefore cannot erase earlier dark material.
+        if !fill && stroke && g.stroke && !g.white_pen && !g.masked
+            && g.panel_state_safe && !g.panel_overprint && !g.pen_state_safe
+            && g.stroke_alpha == 1. && !g.finish_clip_unsafe
+            && g.panel_intent
+        {
+            if g.panel_outline {
+                self.finish_history.panel_pen(events_before);
+            } else if g.panel_gray_pen && g.pen_width > 0. && g.undashed_pen
+                && g.uncertain_clip.is_none()
+                && let [s] = subs && s.curves == 0 && !s.closed
+                && let [a,b] = s.ps.as_slice()
+            {
+                self.finish_history.panel_tick(events_before, *a, *b);
+            }
+        }
         // Separate v14 evidence: preserve the frozen rectangular tracker while
         // conservatively retiring nonrectangular receipts under later paint.
         if fill && g.fill_alpha != 0. {
@@ -781,16 +927,7 @@ impl<'a> Draw<'a> {
             // A combined operation may cover the crossing with different stroke ink.
             let ink = if stroke { None } else { g.opaque_native_ink() };
             self.placement_paint.paint(subs, g, even_odd, ink);
-            // Opaque black composited over identical native black leaves that
-            // pen visible; a black glyph can still obscure a colored stroke.
-            let black = g
-                .fill_device
-                .filter(|_| g.black_fill && g.fill_alpha == 1. && g.pen_state_safe && !g.masked);
-            self.stroke_widths
-                .footprints
-                .paint_clipped(subs, g, even_odd, |&(_, source)| {
-                    black.is_none() || black != source
-                });
+            self.stroke_widths.paint(subs, g, even_odd, stroke);
         }
         let erasing_stroke = stroke && g.white_pen && g.stroke_alpha == 1. && g.material_state_safe;
         if erasing_stroke {
@@ -864,6 +1001,7 @@ impl<'a> Draw<'a> {
                         strokes: cell.strokes.clone(),
                     };
                     self.partition_batt_visibility.add(&tile);
+                    self.partition_ends.add(&tile);
                     if subdivided {
                         self.normalized_tile_visibility.add(tile);
                     } else {
@@ -881,18 +1019,41 @@ impl<'a> Draw<'a> {
         if !fill && !stroke {
             return Ok(());
         }
-        let boxes: Vec<_> = subs.iter().map(|s| Rect::points(&s.ps)).collect();
+        // Only a compound fill needs pairwise subpath bounds. Single lines
+        // are by far the most frequent case and need no scratch allocation.
+        let boxes: Vec<_> = if fill && (2..=128).contains(&subs.len()) {
+            subs.iter().map(|s| Rect::points(&s.ps)).collect()
+        } else {
+            Vec::new()
+        };
+        if subs.len() == 2 {
+            paired_stock::observe(
+                &mut self.finish_history, &paint_id, self.path_count * 2,
+                subs, g, layer, fill, stroke,
+            );
+        }
+        let mut first_id = Some(paint_id);
         for (i, sub) in subs.iter().enumerate() {
             let ps = &sub.ps;
-            if ps.len() < 2 || boxes[i].is_none() {
+            if ps.len() < 2
+                || if boxes.is_empty() {
+                    !ps.iter().copied().all(finite)
+                } else {
+                    boxes[i].is_none()
+                }
+            {
                 continue;
             }
-            let id = format!(
-                "pdf:p{}:path:{}:subpath:{}",
-                self.page,
-                self.path_count,
-                i + 1
-            );
+            let id = if i == 0 {
+                first_id.take().unwrap()
+            } else {
+                format!(
+                    "pdf:p{}:path:{}:subpath:{}",
+                    self.page,
+                    self.path_count,
+                    i + 1
+                )
+            };
             let inside = g.contains_subpath(sub, fill || sub.closed);
             // A compound fill can describe a hole. Do not report such subpaths as independent solid observations.
             let solid = fill
@@ -909,6 +1070,51 @@ impl<'a> Draw<'a> {
                     .add("Ambiguous compound PDF fill not emitted as solid")
             }
             if solid && inside {
+                if layer.is_none()
+                    && !stroke
+                    && sub.curves == 0
+                    && !g.finish_clip_unsafe
+                    && g.fill_alpha == 1.
+                    && g.panel_state_safe && !g.panel_overprint
+                    && g.solid_fill_safe
+                    && g.panel_intent
+                    && (g.stock_dark || g.fill_ink.is_some_and(visibility::NativeInk::process_dark))
+                {
+                    if subs.len() == 1 {
+                        self.finish_history.panel_ink(self.path_count * 2);
+                    }
+                    self.finish_history.record_panel(&id, self.path_count * 2, ps);
+                }
+                if !stroke && layer.is_some() && subs.len() == 1 {
+                    self.composite.observe(&id, sub, g, layer);
+                } else if !stroke && layer.is_none() && subs.len() == 1 {
+                    self.neutral_strips.neutral_strip(&id, sub, g);
+                }
+                if !stroke
+                    && sub.curves == 0
+                    && !g.finish_clip_unsafe
+                    && g.fill
+                    && !g.masked
+                    && g.fill_alpha == 1.
+                    && g.solid_fill_safe
+                    && g.default_rendering_intent
+                    && (if let Some(name) = layer {
+                        g.opaque_native_ink()
+                            .is_some_and(visibility::NativeInk::dark)
+                            && crate::placement::dark_stock::structural_layer(name)
+                    } else {
+                        g.stock_state_safe && g.stock_dark
+                    })
+                    && let Some(body) = crate::placement::dark_stock::visible_shape(ps)
+                {
+                    if layer.is_some() {
+                        self.finish_history
+                            .record_dark(&id, self.path_count * 2, body);
+                    } else {
+                        self.finish_history
+                            .record_layerless_dark(&id, self.path_count * 2, body);
+                    }
+                }
                 if (ps.len() == 4 || ps.first() == ps.last())
                     && let Some(corners) = rectangular_fill
                 {
@@ -1011,6 +1217,7 @@ impl<'a> Draw<'a> {
     fn remainder_text(&mut self, g: &Graphics, resolved: bool) {
         self.placement_remainders.text(g, resolved);
         self.partition_batt_visibility.text(g, resolved);
+        self.partition_ends.text(g, resolved);
         if let Some(tracker) = self.placement_annotation_remainders.as_mut() {
             tracker.text(g, resolved);
         }
@@ -1023,7 +1230,10 @@ impl<'a> Draw<'a> {
         values: &[Object],
         visible: bool,
         layer: Option<&str>,
+        positioned: &mut bool,
     ) -> Result<(), String> {
+        let known_origin = std::mem::take(positioned);
+        let first_event = self.finish_history.event_count();
         let has_text = visible
             && values
                 .iter()
@@ -1049,6 +1259,9 @@ impl<'a> Draw<'a> {
             font.get(b"Subtype").ok().and_then(|o| o.as_name().ok()),
             Some(b"Type1" | b"MMType1" | b"TrueType" | b"Type0")
         );
+        if has_text && let Some(overlay) = &mut self.pen_overlay {
+            overlay.text(g,known_font);
+        }
         if has_text {
             self.remainder_text(g, known_font);
             self.contact_paint.text(g, known_font);
@@ -1079,6 +1292,18 @@ impl<'a> Draw<'a> {
                 self.warnings.add("PDF font encoding unavailable");
                 return Ok(());
             }
+        }
+        if known_font && has_text && g.tr == 0 && g.fill && g.fill_alpha == 1.
+            && g.panel_state_safe && !g.panel_overprint && g.panel_intent && !g.masked && g.solid_fill_safe
+            && (g.stock_dark || g.fill_ink.is_some_and(visibility::NativeInk::process_dark))
+        {
+            // A known dark glyph cannot clear an opaque dark section.
+            self.finish_history.panel_pen(first_event);
+        } else if known_origin && known_font && has_text
+            && self.finish_history.event_count() == first_event + 1
+            && let Some(bounds) = panel_text::bounds(self.doc, font, g, *tm, values)
+        {
+            self.finish_history.panel_text(first_event, bounds);
         }
         let mut text = String::new();
         let mut advance = 0.;
@@ -1233,9 +1458,12 @@ impl<'a> Draw<'a> {
         let bounds = Rect::points(&footprint);
         let covered = bounds.and_then(|r| g.clip.or(g.uncertain_clip)?.intersect(r));
         if g.fill_alpha == 0. && (!g.pen_state_safe || g.masked) {
+            self.composite.unknown(covered);
+            self.neutral_strips.unknown(covered);
             self.terminal_stock.unknown(self.path_count, covered);
             self.pocket_stock.unknown(covered);
             self.partition_batt_visibility.unknown(covered);
+            self.partition_ends.unknown(covered);
             if let Some(bounds) = covered {
                 self.finish_history.record_bounds(
                     self.path_count * 2 + 1,
@@ -1263,14 +1491,25 @@ impl<'a> Draw<'a> {
         if g.masked || g.fill_alpha <= 0. {
             return Ok(());
         }
-        if (!g.clip_planes.is_empty() || !g.concave_clips.is_empty())
+        let visible = if (!g.clip_planes.is_empty() || !g.concave_clips.is_empty())
             && !g.contains_footprint(&footprint)
         {
-            self.warnings
-                .add("Partially clipped oblique PDF image footprint omitted");
-            return Ok(());
-        }
-        if let Some(r) = bounds.and_then(|r| g.clip.and_then(|c| c.intersect(r))) {
+            if !g.concave_clips.is_empty() {
+                self.warnings
+                    .add("Partially clipped oblique PDF image footprint omitted");
+                return Ok(());
+            }
+            self.point_work = self
+                .point_work
+                .saturating_add((g.clip_planes.len() + 8).pow(2));
+            if self.point_work > POINT_WORK_LIMIT {
+                return Err("PDF expanded geometry budget exceeded".into());
+            }
+            g.clipped_image(&footprint)
+        } else {
+            bounds.and_then(|r| g.clip.and_then(|c| c.intersect(r)))
+        };
+        if let Some(r) = visible {
             self.emit(
                 format!("pdf:p{}:image:{}", self.page, self.operations),
                 layer,
@@ -1304,25 +1543,28 @@ impl<'a> Draw<'a> {
         // A tiling pattern's matrix maps to the default, not the current user space.
         let default_space = g.ctm;
         let mut paths: Vec<Subpath> = vec![];
+        let mut spare = Vec::new();
         let mut clipping = false;
         let mut text_active = false;
+        let mut positioned = false;
         let (mut tm, mut line) = (Mat::ID, Mat::ID);
         let mut marks: Vec<(bool, Option<String>)> = vec![];
-        for op in Content::decode_iter(data) {
-            let op = op.map_err(|e| format!("Invalid PDF content: {e}"))?;
+        let mut decoder = operators::Decoder::new(data);
+        while let Some((code, a)) = decoder
+            .next()
+            .map_err(|e| format!("Invalid PDF content: {e}"))?
+        {
             self.operations += 1;
+            if let Some(overlay) = &mut self.pen_overlay {
+                overlay.operator(code);
+            }
             if self.operations > 6_000_000 || self.point_work > POINT_WORK_LIMIT {
                 return Err("PDF expanded geometry budget exceeded".into());
             }
-            let a = &op.operands;
-            let code = op.operator.as_str();
             // h/re leave the current point at the beginning of the closed subpath.
             if matches!(code, "l" | "c" | "v" | "y") && paths.last().is_some_and(|p| p.closed) {
                 if let Some(p) = paths.last().and_then(|p| p.ps.first().copied()) {
-                    paths.push(Subpath {
-                        ps: vec![p],
-                        ..Default::default()
-                    });
+                    paths.push(Subpath::start(p, &mut spare));
                     self.point_work += 1;
                 }
             }
@@ -1353,10 +1595,7 @@ impl<'a> Draw<'a> {
                 }
                 "m" => {
                     if let Some([x, y]) = numbers(a) {
-                        paths.push(Subpath {
-                            ps: vec![g.ctm.point(Point::new(x, y))],
-                            ..Default::default()
-                        });
+                        paths.push(Subpath::start(g.ctm.point(Point::new(x, y)), &mut spare));
                         self.point_work += 1
                     }
                 }
@@ -1472,6 +1711,14 @@ impl<'a> Draw<'a> {
                         }
                         clipping = false;
                     }
+                    // Preserve only one small, emptied point allocation.
+                    // Curves and large compound outlines never pin memory.
+                    if let Some(last) = paths.last_mut()
+                        && last.ps.capacity() <= 32
+                    {
+                        spare = std::mem::take(&mut last.ps);
+                        spare.clear();
+                    }
                     paths.clear();
                 }
                 "d" => {
@@ -1488,17 +1735,16 @@ impl<'a> Draw<'a> {
                     if !stroke {
                         g.material_cell = None;
                     }
-                    let space = match code.to_ascii_lowercase().as_str() {
-                        "g" => b"DeviceGray".as_slice(),
-                        "rg" => b"DeviceRGB",
-                        "k" => b"DeviceCMYK",
-                        _ => {
-                            if stroke {
-                                &g.stroke_space
-                            } else {
-                                &g.fill_space
-                            }
-                        }
+                    let direct: Option<&'static [u8]> = match code {
+                        "g" | "G" => Some(b"DeviceGray"),
+                        "rg" | "RG" => Some(b"DeviceRGB"),
+                        "k" | "K" => Some(b"DeviceCMYK"),
+                        _ => None,
+                    };
+                    let space: &[u8] = match direct {
+                        Some(name) => name,
+                        None if stroke => &g.stroke_space,
+                        None => &g.fill_space,
                     };
                     let ink = match space {
                         b"DeviceGray" | b"G" => numbers(a).is_some_and(|[v]| v < 0.99999),
@@ -1556,6 +1802,18 @@ impl<'a> Draw<'a> {
                         g.stroke_device = selected;
                         g.stroke_ink =
                             selected.and_then(|d| visibility::NativeInk::from_operands(d, a));
+                        if direct.is_some() {
+                            g.panel_rgb_pen = false;
+                        }
+                        let panel_pen = g.stroke_ink.or_else(|| {
+                            if g.panel_rgb_pen {
+                                visibility::NativeInk::from_operands(strokes::Device::Rgb, a)
+                            } else {
+                                None
+                            }
+                        });
+                        g.panel_outline = panel_pen.is_some_and(visibility::NativeInk::panel_outline);
+                        g.panel_gray_pen = panel_pen.is_some_and(paired_stock::gray);
                         g.black_pen = black;
                         g.white_pen = match space {
                             b"DeviceGray" | b"G" => numbers(a) == Some([1.]),
@@ -1563,12 +1821,30 @@ impl<'a> Draw<'a> {
                             b"DeviceCMYK" | b"CMYK" => numbers(a) == Some([0., 0., 0., 0.]),
                             _ => false,
                         };
-                        g.stroke_space = space.to_vec();
+                        if let Some(space) = direct {
+                            g.stroke_space = Cow::Borrowed(space);
+                        }
                         g.stroke = ink
                     } else {
                         g.fill_device = selected;
                         g.fill_ink =
                             selected.and_then(|d| visibility::NativeInk::from_operands(d, a));
+                        if direct.is_some() {
+                            g.stock_rgb = false;
+                        }
+                        g.stock_dark = g
+                            .fill_ink
+                            .or_else(|| {
+                                g.stock_rgb
+                                    .then(|| {
+                                        visibility::NativeInk::from_operands(
+                                            strokes::Device::Rgb,
+                                            a,
+                                        )
+                                    })
+                                    .flatten()
+                            })
+                            .is_some_and(visibility::NativeInk::dark_tint);
                         g.black_fill = black;
                         // Only valid, bounded components in a device colour space authorize a solid receipt.
                         g.solid_fill_safe = matches!(
@@ -1577,14 +1853,16 @@ impl<'a> Draw<'a> {
                         ) && a
                             .iter()
                             .all(|v| num(v).is_some_and(|c| (0.0..=1.).contains(&c)));
-                        g.fill_space = space.to_vec();
+                        if let Some(space) = direct {
+                            g.fill_space = Cow::Borrowed(space);
+                        }
                         g.fill = ink
                     }
                 }
                 "cs" | "CS" => {
                     // PDF device spaces initialize to black. Calibrated, ICC,
                     // spot and pattern colors cannot establish the same ink.
-                    let device = if let [name] = a.as_slice() {
+                    let device = if let [name] = a {
                         name.as_name()
                             .ok()
                             .and_then(|n| strokes::Device::native(self.doc, res, n))
@@ -1594,10 +1872,15 @@ impl<'a> Draw<'a> {
                     if code == "CS" {
                         g.stroke_device = device;
                         g.stroke_ink = None;
+                        g.panel_rgb_pen = false;
+                        g.panel_outline = device.is_some();
+                        g.panel_gray_pen = false;
                         g.black_pen = device.is_some();
                     } else {
                         g.fill_device = device;
                         g.fill_ink = None;
+                        g.stock_dark = false;
+                        g.stock_rgb = false;
                         g.black_fill = device.is_some();
                     }
                     if code == "CS" {
@@ -1624,6 +1907,32 @@ impl<'a> Draw<'a> {
                                     .and_then(|o| obj(self.doc, o))
                                     .and_then(|o| o.as_stream().ok());
                                 self.warnings.add("PDF ICC color interpreted through its alternate device color space");
+                                {
+                                    // Keep the legacy fill profile budget independent of outlines.
+                                    let cache = if code == "cs" {
+                                        &mut self.stock_profiles
+                                    } else {
+                                        &mut self.panel_profiles
+                                    };
+                                    let rgb = profile.is_some_and(|profile| {
+                                        // Resolved streams live in the document throughout drawing.
+                                        let key = profile as *const _ as usize;
+                                        if let Some(value) = cache.get(&key) {
+                                            return *value;
+                                        }
+                                        if cache.len() >= 256 {
+                                            return false;
+                                        }
+                                        let valid = visibility::stock_srgb(profile);
+                                        cache.insert(key, valid);
+                                        valid
+                                    });
+                                    if code == "cs" {
+                                        g.stock_rgb = rgb;
+                                    } else {
+                                        g.panel_rgb_pen = rgb;
+                                    }
+                                }
                                 profile
                                     .and_then(|p| p.dict.get(b"Alternate").ok())
                                     .and_then(|o| o.as_name().ok())
@@ -1648,23 +1957,57 @@ impl<'a> Draw<'a> {
                             b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"G" | b"RGB" | b"CMYK"
                         );
                         if code == "CS" {
-                            g.stroke_space = space.into();
+                            g.stroke_space = Cow::Owned(space.to_vec());
                             g.stroke = known
                         } else {
-                            g.fill_space = space.into();
+                            g.fill_space = Cow::Owned(space.to_vec());
                             g.solid_fill_safe = known;
                             g.fill = known
                         }
                     }
                 }
                 // Color management can remap otherwise identical component values.
-                "ri" => g.default_rendering_intent = false,
+                "ri" => {
+                    g.default_rendering_intent = false;
+                    g.panel_intent = matches!(a, [v] if v.as_name().ok() == Some(b"RelativeColorimetric"));
+                }
                 "gs" => {
                     let ext = a
                         .first()
                         .and_then(|n| n.as_name().ok())
                         .and_then(|n| resource(self.doc, res, b"ExtGState", n))
                         .and_then(|o| dict(self.doc, o));
+                    // Stroke adjustment cannot alter a fill. Alpha-is-shape
+                    // and overprinting must both be off for this evidence.
+                    let known_state = a.len() == 1
+                        && ext.is_some_and(|state| {
+                            state.iter().all(|(key, v)| match key.as_slice() {
+                                b"Type" => v.as_name().ok() == Some(b"ExtGState"),
+                                b"ca" | b"CA" => num(v).is_some_and(|a| (0.0..=1.).contains(&a)),
+                                b"BM" => v.as_name().ok() == Some(b"Normal"),
+                                b"SMask" => v.as_name().ok() == Some(b"None"),
+                                b"SA" => v.as_bool().is_ok(),
+                                // Smoothness tolerance does not change straight fill geometry.
+                                b"SM" => num(v).is_some_and(|n| (0.0..=1.).contains(&n)),
+                                b"OPM" => matches!(v.as_i64().ok(), Some(0 | 1)),
+                                b"OP" | b"op" => v.as_bool().is_ok(),
+                                b"AIS" => v.as_bool().ok() == Some(false),
+                                _ => false,
+                            })
+                        });
+                    // Only an explicit reset of both overprint controls can
+                    // re-enable the optional panel inventory. Other unknown
+                    // graphics state retains its veto until graphics restore.
+                    g.panel_state_safe &= known_state;
+                    if let Some(state) = ext {
+                        let op = |name: &[u8]| state.get(name).ok().and_then(|v| v.as_bool().ok());
+                        match (op(b"OP"), op(b"op")) {
+                            (Some(false), Some(false)) => g.panel_overprint = false,
+                            (Some(true), _) | (_, Some(true)) => g.panel_overprint = true,
+                            _ => {}
+                        }
+                    }
+                    g.stock_state_safe &= known_state && !g.panel_overprint && ext.is_some_and(|d| !d.has(b"SM"));
                     g.material_state_safe &= a.len() == 1
                         && ext.is_some_and(|state| {
                             state.iter().all(|(key, value)| match key.as_slice() {
@@ -1687,6 +2030,10 @@ impl<'a> Draw<'a> {
                                 b"SMask" => value.as_name().ok() == Some(b"None"),
                                 b"BM" => value.as_name().ok() == Some(b"Normal"),
                                 // Overprint mode has no effect while overprinting itself is disabled.
+                                // Stroke adjustment only changes device snapping, not
+                                // the presence or color of ink in page coordinates.
+                                b"SA" => value.as_bool().is_ok(),
+                                b"AIS" => value.as_bool().ok() == Some(false),
                                 b"OPM" => matches!(value.as_i64().ok(), Some(0 | 1)),
                                 b"OP" | b"op" => value.as_bool().ok() == Some(false),
                                 b"LW" | b"LC" | b"LJ" | b"ML" => {
@@ -1729,6 +2076,7 @@ impl<'a> Draw<'a> {
                     }
                 }
                 "BT" => {
+                    positioned = true;
                     tm = Mat::ID;
                     line = Mat::ID;
                     text_active = true
@@ -1755,12 +2103,14 @@ impl<'a> Draw<'a> {
                     }
                 }
                 "Tm" => {
+                    positioned = numbers::<6>(a).is_some();
                     if let Some(m) = numbers(a) {
                         line = Mat(m);
                         tm = line
                     }
                 }
                 "Td" | "TD" => {
+                    positioned = numbers::<2>(a).is_some();
                     if let Some([x, y]) = numbers(a) {
                         if code == "TD" {
                             g.lead = -y
@@ -1770,6 +2120,7 @@ impl<'a> Draw<'a> {
                     }
                 }
                 "T*" => {
+                    positioned = true;
                     line = line.then(Mat::translate(0., -g.lead));
                     tm = line
                 }
@@ -1785,7 +2136,7 @@ impl<'a> Draw<'a> {
                         }
                         if let Some(o) = a.last() {
                             if let Ok(arr) = o.as_array() {
-                                self.text(res, &g, &mut tm, arr, visible, layer)?
+                                self.text(res, &g, &mut tm, arr, visible, layer, &mut positioned)?
                             } else {
                                 self.text(
                                     res,
@@ -1794,6 +2145,7 @@ impl<'a> Draw<'a> {
                                     std::slice::from_ref(o),
                                     visible,
                                     layer,
+                                    &mut positioned,
                                 )?
                             }
                             if (4..=7).contains(&g.tr)
@@ -1859,6 +2211,8 @@ impl<'a> Draw<'a> {
                                 let mut child = g.clone();
                                 if s.dict.has(b"Group") {
                                     child.material_state_safe = false;
+                                    child.stock_state_safe = false;
+                                    child.panel_state_safe = false;
                                     child.pen_state_safe = false;
                                 }
                                 if let Ok(o) = s.dict.get(b"Matrix") {
@@ -1902,9 +2256,21 @@ impl<'a> Draw<'a> {
                                     .ok()
                                     .and_then(|o| dict(self.doc, o))
                                     .or(res);
+                                let mut entered=false;
+                                if let Some(group) = s.dict.get(b"Group").ok() {
+                                    if let Some(existing) = &mut self.pen_overlay {
+                                        existing.veto();
+                                    } else if let Some(group)=dict(self.doc,group) {
+                                        self.pen_overlay=local_pen::Overlay::begin(group,&g,&self.finish_history);
+                                        entered=self.pen_overlay.is_some();
+                                    }
+                                }
                                 self.stack.push(id.unwrap_or((0, 0)));
                                 self.run(&bytes, child_res, child, layer)?;
                                 self.stack.pop();
+                                if entered && let Some(overlay) = self.pen_overlay.take() {
+                                    overlay.finish(&mut self.finish_history);
+                                }
                             }
                             _ => {
                                 self.cover(g.clip.or(g.uncertain_clip));
@@ -2049,14 +2415,18 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
         };
         let mut draw = Draw {
             finish_history: crate::finish_visibility::PaintHistory::default(),
+            pen_overlay: None,
             doc,
             page: number,
             items: vec![],
             material_tiles: vec![],
             normalized_tile_visibility: material::NormalizedTileVisibility::new(page_bounds),
             partition_batt_visibility: partition_batt_fragments::Tracker::default(),
+            partition_ends: partition_batt_fragments::Tracker::interior_ends(),
             placement_paint: visibility::VisibleFills::new(page_bounds),
             placement_polygon_paint: visibility::VisibleFills::new(page_bounds),
+            composite: composite::Tracker::new(page_bounds),
+            neutral_strips: composite::Tracker::strips(page_bounds),
             placement_remainders: rectangular_remainders::Tracker::new(page_bounds),
             placement_annotation_remainders: None,
             white_nested: white_nested::Tracker::new(number, page_bounds),
@@ -2064,6 +2434,8 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             terminal_stock: terminal_stock::Tracker::new(),
             pocket_stock: pocket_stock::Tracker::new(page_bounds),
             stroke_widths: strokes::StrokeWidths::new(page_bounds),
+            stock_profiles: HashMap::new(),
+            panel_profiles: HashMap::new(),
             material_cells: HashMap::new(),
             cell_budget: STREAM_LIMIT.min(DOC_BUDGET - decoded),
             material_strokes: 0,
@@ -2095,7 +2467,7 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
         if draw.placement_polygon_paint.exhausted() {
             draw.warnings.add("PDF polygon paint visibility budget exhausted; source-bounded material placement withheld on page");
         }
-        draw.stroke_widths.finish(&mut draw.items);
+        draw.finish_history.local = draw.stroke_widths.finish(&mut draw.items);
         draw.finish_history.last_order(draw.path_count * 2 + 1);
         let mut placement_paint_remainders = draw.placement_remainders.finish(&draw.items, number);
         if let Some(tracker) = draw.placement_annotation_remainders {
@@ -2106,6 +2478,8 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
         }
         draw.normalized_tile_visibility
             .finish(&mut draw.material_tiles);
+        draw.partition_ends
+            .append_visible_ends(&mut draw.material_tiles);
         let partition_batt_fragments =
             draw.partition_batt_visibility
                 .finish(number, &draw.material_tiles, &draw.items);
@@ -2113,6 +2487,8 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             .white_nested
             .finish_exterior(&draw.items, &draw.material_tiles);
         let white_nested_walls = draw.white_nested.finish(&draw.items);
+        draw.finish_history.composite_paint_ids = draw.composite.finish();
+        draw.finish_history.neutral_strip_ids = draw.neutral_strips.finish_strips();
         let polygon_paint = draw.placement_polygon_paint.ids();
         let placement_contact_paint =
             draw.contact_paint
@@ -2209,6 +2585,51 @@ mod tests {
         let mut b = vec![];
         d.save_to(&mut b).unwrap();
         b
+    }
+    #[test]
+    fn optional_wall_panels_require_reset_of_both_overprint_controls() {
+        let res = dictionary! {"ExtGState"=>dictionary!{
+            "Active"=>dictionary!{"OP"=>true, "op"=>true},
+            "Partial"=>dictionary!{"OP"=>false},
+            "Reset"=>dictionary!{"OP"=>false, "op"=>false},
+            "Unknown"=>dictionary!{"BM"=>"Multiply"},
+        }};
+        for (ops, expected) in [
+            ("/Active gs", 0),
+            ("/Active gs /Partial gs", 0),
+            ("/Active gs /Reset gs", 1),
+            ("/Active gs /Reset gs /Active gs", 0),
+            ("/Active gs q /Reset gs Q", 0),
+            ("/Unknown gs /Active gs /Reset gs", 0),
+        ] {
+            let body = format!("{ops} 0 g 30 50 40 3 re f");
+            let mut doc = read(&bytes(&body, 0, res.clone(), Pdf::with_version("1.6"))).unwrap();
+            let v = doc.pages[0].finish_history.take().unwrap()
+                .certify_with_optional(1, vec![], vec![]);
+            assert_eq!(v.visible_panels.len(), expected, "{ops}");
+            assert!(v.dark_stock_ids.is_empty(), "legacy receipt for {ops}");
+        }
+    }
+
+    #[test]
+    fn hatch_cap_contacts_and_dark_curves_preserve_only_supported_paired_stock() {
+        let res = dictionary! {"ExtGState"=>dictionary!{"State"=>dictionary!{"SM"=>0.02}}};
+        for (pen, expected) in [
+            ("0.66 G 0.5 w 50 54 m 50 53 l S", 1),
+            ("0.66 G 0.5 w 50 54 m 50 52 l S", 0),
+            ("0.66 G 0.5 w 30 53 m 70 53 l S", 0),
+            ("0.66 G 2 w 50 54 m 50 53 l S", 0),
+            ("1 G 0.5 w 50 54 m 50 53 l S", 0),
+            ("0.3 G 0.3 w 40 54 m 44 51 46 53 48 54 c S", 1),
+            ("1 G 0.3 w 40 54 m 44 51 46 53 48 54 c S", 0),
+            ("0.3 G 0.3 w 40 54 m 44 51 46 53 48 54 c S 1 g 50 50 2 3 re f", 0),
+        ] {
+            let body = format!("/State gs 0 g 30 50 m 70 50 l 70 53 l f 30 50 m 30 53 l 70 53 l f 1 J {pen}");
+            let mut doc = read(&bytes(&body, 0, res.clone(), Pdf::with_version("1.6"))).unwrap();
+            let v = doc.pages[0].finish_history.take().unwrap()
+                .certify_with_optional(1, vec![], vec![]);
+            assert_eq!(v.visible_panels.len(), expected, "{pen}");
+        }
     }
     fn simple(content: &str, rotate: i64) -> Document {
         read(&bytes(
@@ -2483,7 +2904,7 @@ mod tests {
             crate::pipeline::scan_document(doc, &Default::default(), None, true).unwrap();
         let bytes = serde_json::to_vec(&scan).unwrap();
         scan = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(scan.schema_version, "openplantrace.rust.scan.v55");
+        assert_eq!(scan.schema_version, crate::model::CURRENT_NATIVE_SCAN);
         crate::export::validate(&scan).unwrap();
         scan.schema_version = "openplantrace.rust.scan.v7".into();
         assert!(crate::export::validate(&scan).is_err());
@@ -2567,6 +2988,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(5.), Some(1.)]
         );
+    }
+
+    #[test]
+    fn a_single_native_black_dimension_slash_does_not_erase_a_long_rail() {
+        let tick = "51.3 41.6 m 51.6 41.3 l 48.4 38.7 l h 51.6 41.3 m 48.4 38.7 l 48.7 38.4 l h";
+        let source = "0 G 1 w 12 40 m 106 40 l S";
+        let mark = "0 0 0 rg /DeviceGray CS 0 w";
+        for (name, ink, op, next, keep) in [
+            ("dimension", mark, "b", "", true),
+            ("no matching pen", mark, "f", "", false),
+            ("white", "1 1 1 rg 0 G 0 w", "b", "", false),
+            ("white stroke", "0 0 0 rg 1 G 0 w", "b", "", false),
+            ("spot", "/Spot cs 0 sc 0 G 0 w", "b", "", false),
+            ("colored", "0 0.01 0 rg 0 G 0 w", "b", "", false),
+            ("later cut", mark, "b", "1 g 75 39 3 3 re f", false),
+            ("opaque mask", mark, "b", "0 0 0 rg 55 39 3 3 re f", false),
+        ] {
+            let doc = simple(&format!("{source} {ink} {tick} {op} {next}"), 90);
+            assert_eq!(
+                doc.pages[0].primitives[0].stroke_width,
+                keep.then_some(1.),
+                "{name}"
+            );
+        }
+        for content in [
+            format!("0 G 1 w 30 40 m 70 40 l S {mark} {tick} b"),
+            format!("{source} {mark} 1 0 0 1 -34 0 cm {tick} b"),
+            format!("{source} {mark} {tick} b 1 0 0 1 17 0 cm {tick} b"),
+            format!("{source} {mark} 48 39 4 2 re b"),
+            format!("{source} {mark} 2 0 0 2 -50 -40 cm {tick} b"),
+        ] {
+            assert_eq!(
+                simple(&content, 0).pages[0].primitives[0].stroke_width,
+                None,
+                "{content}"
+            );
+        }
     }
 
     #[test]
@@ -3019,6 +3477,34 @@ mod tests {
         .unwrap();
         assert!(d.pages[0].primitives.is_empty());
         assert!(d.warnings.iter().any(|x| x.contains("compound")));
+    }
+    #[test]
+    fn image_routing_uses_real_intersection_for_tilted_form_clips() {
+        let crop = Rect {
+            l: 0.,
+            t: 0.,
+            r: 100.,
+            b: 100.,
+        };
+        let mut g = Graphics::new(Mat::ID, crop);
+        let p = Point::new;
+        assert!(g.clip_to_polygon(&[p(10., 0.), p(100., 10.), p(90., 100.), p(0., 90.)]));
+        let r = g
+            .clipped_image(&rect_path(Mat::ID, [-15., -15., 130., 130.]))
+            .unwrap();
+        assert!(
+            [r.l, r.t, r.r - 100., r.b - 100.]
+                .into_iter()
+                .all(|x| x.abs() < 1e-7)
+        );
+        assert!(
+            g.clipped_image(&rect_path(Mat::ID, [0., 0., 5., 5.]))
+                .is_none()
+        );
+        let r = g
+            .clipped_image(&rect_path(Mat::ID, [0., 0., 15., 5.]))
+            .unwrap();
+        assert!((r.l - (10. - 5. / 9.)).abs() < 1e-7 && (r.r - 15.).abs() < 1e-7);
     }
     #[test]
     fn clips_strokes_to_a_convex_triangle_and_restores_the_outer_state() {

@@ -169,6 +169,16 @@ pub fn build(
     openings: &[Opening],
     o: &Options,
 ) -> Result<Topology, String> {
+    build_sources(page.number, &page.primitives, walls, openings, o)
+}
+
+pub(crate) fn build_sources(
+    number: u32,
+    primitives: &[Primitive],
+    walls: &[Wall],
+    openings: &[Opening],
+    o: &Options,
+) -> Result<Topology, String> {
     let mut segs = Vec::new();
     for (i, w) in walls.iter().enumerate() {
         if let Some(c) = w.curve {
@@ -197,7 +207,7 @@ pub fn build(
         }
     }
     for (i, p) in openings.iter().enumerate() {
-        if p.evidence == OpeningEvidence::WallGapSwing {
+        if matches!(p.evidence, OpeningEvidence::WallGapSwing | OpeningEvidence::PairedWallGap) {
             segs.push(Seg {
                 a: p.start,
                 b: p.end,
@@ -246,6 +256,7 @@ pub fn build(
     let tol = o.snap_tolerance;
     let mut pairs = 0usize;
     let mut cut_count: usize = cuts.iter().map(Vec::len).sum();
+    let measured_gaps = openings.iter().any(|o| o.evidence == OpeningEvidence::PairedWallGap);
     let half_width = |s: Seg| {
         s.wall
             .map(|i| &walls[i])
@@ -282,7 +293,8 @@ pub fn build(
                 // Connect graph axes only if these finite, near-perpendicular bodies meet.
                 let (av, bv) = (v.norm(), w.norm());
                 let (ah, bh) = (half_width(a), half_width(b));
-                let butt = ah > 0.
+                let butt = !measured_gaps
+                    && ah > 0.
                     && bh > 0.
                     && v.dot(w).abs() < 0.035 * av * bv
                     && t >= -bh / av
@@ -370,7 +382,7 @@ pub fn build(
         .zip(members)
         .enumerate()
         .map(|(i, (&p, ws))| Node {
-            id: format!("p{}:node:{}", page.number, i + 1),
+            id: format!("p{}:node:{}", number, i + 1),
             position: p,
             requires_review: ws.iter().any(|&j| walls[j].requires_review),
             wall_ids: ws.into_iter().map(|j| walls[j].id.clone()).collect(),
@@ -506,7 +518,7 @@ pub fn build(
         }
         rooms.push(Room {
             boundary_evidence: None,
-            id: format!("p{}:room:{}", page.number, rooms.len() + 1),
+            id: format!("p{}:room:{}", number, rooms.len() + 1),
             polygon: f.polygon,
             area: f.area,
             wall_ids: f.wall_ids,
@@ -515,7 +527,7 @@ pub fn build(
             requires_review: true,
         });
     }
-    assign_room_layer_labels(page, &mut rooms, &mut work)?;
+    assign_room_layer_labels(primitives, &mut rooms, &mut work)?;
     Ok(Topology {
         nodes,
         edges,
@@ -524,15 +536,14 @@ pub fn build(
 }
 
 fn assign_room_layer_labels(
-    page: &Page,
+    primitives: &[Primitive],
     rooms: &mut [Room],
     work: &mut usize,
 ) -> Result<(), String> {
     if rooms.is_empty() {
         return Ok(());
     }
-    let labels: Vec<_> = page
-        .primitives
+    let labels: Vec<_> = primitives
         .iter()
         .filter_map(|p| match &p.shape {
             Shape::Text { at, value, .. }

@@ -1,5 +1,5 @@
 //! Finite raster wall courses with measured solid, hatch and end evidence.
-use crate::input::raster::{PdfRoute, RasterBand, dense_material_tone};
+use crate::input::raster::{RasterBand, dense_material_tone};
 use crate::model::{PageScan, Point, Primitive, Shape, Wall};
 use crate::placement::{WallDecision, WallReason, WallStatus, effective_wall};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -199,11 +199,7 @@ fn witnessed_piece(frame: &Frame, w: &Wall, b: &RasterBand) -> bool {
 
 fn prove(page: &PageScan, decisions: &[WallDecision], work: &mut usize) -> Option<Vec<Course>> {
     let input = page.pdf_input.as_ref()?;
-    if input.route != PdfRoute::Raster
-        || input.analysis_revision != 1
-        || input.render_width == 0
-        || input.render_height == 0
-    {
+    if !input.allows_raster_recovery() || input.render_width == 0 || input.render_height == 0 {
         return Some(vec![]);
     }
     let pixel =

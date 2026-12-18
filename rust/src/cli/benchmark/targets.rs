@@ -1,6 +1,7 @@
 use super::check;
 use openplantrace_rs::model::Point;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 
 const TEXT_FIELDS: &[&str] = &[
     "label",
@@ -226,6 +227,133 @@ fn score(target: &Value, record: &Value) -> Option<f64> {
     }
     Some(if n == 0. { 0.1 } else { total / n })
 }
+
+#[derive(Clone, Copy)]
+struct Edge {
+    detection: usize,
+    score: f64,
+}
+impl Edge {
+    fn weight(self) -> i64 {
+        // More precise than the 1e-9 gate tolerance. Integral costs keep a
+        // zero-gain alternating cycle from acquiring floating point drift.
+        (self.score * 1e12).round() as i64
+    }
+}
+
+// Start with an optimal assignment for the rows already seen. A new row
+// can improve it only along an alternating path starting in that row.
+// Prefer an extra match, then the largest net gain in geometric score.
+// Equal gains retain the first path in stable target and detection ID order.
+// Only visit reachable candidates, and clear scratch space by visited row.
+fn assignment(rows: &[Vec<Edge>], count: usize) -> Result<Vec<Option<Edge>>, String> {
+    let mut matched: Vec<Option<Edge>> = vec![None; rows.len()];
+    let mut owner: Vec<Option<usize>> = vec![None; count];
+    let mut gain = vec![i64::MIN; rows.len()];
+    let mut previous: Vec<Option<(usize, Edge)>> = vec![None; rows.len()];
+    let mut queued = vec![false; rows.len()];
+    let mut queue = VecDeque::new();
+    let mut visited = Vec::new();
+    let mut budget = 100_000_000_usize;
+    for root in 0..rows.len() {
+        gain[root] = 0;
+        visited.push(root);
+        queue.push_back(root);
+        let mut free = None;
+        let mut end = root;
+        while let Some(row) = queue.pop_front() {
+            queued[row] = false;
+            budget = budget
+                .checked_sub(rows[row].len())
+                .ok_or("target assignment work limit exceeded")?;
+            for &edge in &rows[row] {
+                let value = gain[row] + edge.weight();
+                if let Some(other) = owner[edge.detection] {
+                    let delta = value - matched[other].unwrap().weight();
+                    if delta > gain[other] {
+                        if gain[other] == i64::MIN {
+                            visited.push(other);
+                        }
+                        gain[other] = delta;
+                        previous[other] = Some((row, edge));
+                        if delta > gain[end] {
+                            end = other;
+                        }
+                        if !queued[other] {
+                            queue.push_back(other);
+                            queued[other] = true;
+                        }
+                    }
+                } else if free.is_none_or(|(best, _, _)| value > best) {
+                    free = Some((value, row, edge));
+                }
+            }
+        }
+        let mut step = if let Some((_, row, edge)) = free {
+            Some((row, edge))
+        } else {
+            // The component is saturated. A stronger target may replace a
+            // weaker one without changing the number of matched detections.
+            matched[end] = None;
+            previous[end]
+        };
+        while let Some((row, edge)) = step {
+            matched[row] = Some(edge);
+            owner[edge.detection] = Some(row);
+            step = previous[row];
+        }
+        for row in visited.drain(..) {
+            gain[row] = i64::MIN;
+            previous[row] = None;
+        }
+    }
+    Ok(matched)
+}
+
+#[cfg(test)]
+#[test]
+fn weighted_assignment_matches_an_exhaustive_oracle_for_every_three_by_three_graph() {
+    // Unmatched, half strength or exact for each possible edge. Compare
+    // with independent enumeration of every one-to-one assignment.
+    fn oracle(rows: &[Vec<Edge>], used: u8) -> (usize, i64) {
+        let Some((row, rest)) = rows.split_first() else {
+            return (0, 0);
+        };
+        let mut best = oracle(rest, used);
+        for edge in row {
+            let bit = 1_u8 << edge.detection;
+            if used & bit == 0 {
+                let (n, w) = oracle(rest, used | bit);
+                best = best.max((n + 1, w + edge.weight()));
+            }
+        }
+        best
+    }
+    for mut graph in 0..3_usize.pow(9) {
+        let mut rows = vec![Vec::new(); 3];
+        for row in &mut rows {
+            for detection in 0..3 {
+                let score = (graph % 3) as f64 * 0.5;
+                graph /= 3;
+                if score > 0. {
+                    row.push(Edge { detection, score });
+                }
+            }
+        }
+        let matches = assignment(&rows, 3).unwrap();
+        let mut seen = 0_u8;
+        let mut actual = (0, 0);
+        for edge in matches.into_iter().flatten() {
+            let bit = 1_u8 << edge.detection;
+            assert_eq!(seen & bit, 0);
+            seen |= bit;
+            actual.0 += 1;
+            actual.1 += edge.weight();
+        }
+        assert_eq!(actual, oracle(&rows, 0));
+    }
+}
+
 pub(super) fn evaluate(
     kind: &str,
     spec: &Value,
@@ -247,21 +375,51 @@ pub(super) fn evaluate(
         }
     }
     let targets = spec["targets"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let mut used = vec![false; actual.len()];
-    let mut matches = Vec::new();
-    for (i, t) in targets.iter().enumerate() {
-        validate(t)?;
-        let mut best = None;
-        for (j, a) in actual.iter().enumerate().filter(|(j, _)| !used[*j]) {
-            if let Some(s) = score(t, a)
-                && best.is_none_or(|(_, x)| s > x)
-            {
-                best = Some((j, s));
+    for target in targets {
+        validate(target)?;
+    }
+    let mut order: Vec<_> = (0..targets.len()).collect();
+    order.sort_by_cached_key(|&i| {
+        (
+            targets[i]["id"].as_str().unwrap_or("").to_owned(),
+            targets[i].to_string(),
+        )
+    });
+    let mut indices: Vec<_> = (0..actual.len()).collect();
+    indices.sort_by(|&a, &b| {
+        actual[a]["id"]
+            .as_str()
+            .cmp(&actual[b]["id"].as_str())
+            .then_with(|| actual[a].to_string().cmp(&actual[b].to_string()))
+    });
+    let mut rows = Vec::with_capacity(targets.len());
+    let mut remaining = 2_000_000_usize;
+    for &i in &order {
+        let mut edges = Vec::new();
+        for &j in &indices {
+            if let Some(score) = score(&targets[i], &actual[j]) {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or("too many eligible target pairs; constrain the benchmark targets")?;
+                edges.push(Edge {
+                    detection: j,
+                    score,
+                });
             }
         }
-        if let Some((j, _)) = best {
-            used[j] = true;
+        rows.push(edges);
+    }
+    let mut selected = vec![None; targets.len()];
+    let mut used = vec![false; actual.len()];
+    for (&i, edge) in order.iter().zip(assignment(&rows, actual.len())?) {
+        if let Some(edge) = edge {
+            selected[i] = Some((edge.detection, edge.score));
+            used[edge.detection] = true;
         }
+    }
+    let mut matches = Vec::new();
+    for (i, t) in targets.iter().enumerate() {
+        let best = selected[i];
         matches.push(json!({"targetIndex":i,"targetId":t["id"].as_str().map(str::to_owned).unwrap_or_else(||format!("target-{}",i+1)),
             "matched":best.is_some(),"detectionId":best.map(|(j,_)|&actual[j]["id"]),"score":best.map_or(0.,|(_,s)|s)}));
     }
@@ -305,6 +463,7 @@ pub(super) fn evaluate(
         json!({"detector":kind,"expectedCount":targets.len(),"detectedCount":actual.len(),"matchedCount":hit,
         "missedCount":targets.len()-hit,"extraCount":scored-hit,"scoredDetectionCount":scored,"reviewOnlyDetectionCount":review,
         "recall":recall,"precision":precision,"precisionScoringEnabled":spec["completeTruthSet"]==true||spec["minPrecision"].is_number(),
+        "targetCriteria":order.iter().map(|&i| &targets[i]).collect::<Vec<_>>(),
         "f1":if precision+recall==0.{0.}else{2.*precision*recall/(precision+recall)},"matches":matches}),
     )
 }

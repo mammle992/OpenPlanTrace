@@ -2,7 +2,7 @@
 use super::isolated_course::{occupied, overlap, rect};
 use crate::{
     input::raster::{
-        PdfInput, PdfRoute, RasterBand, RasterCourseReceipt, VerifiedRasterCourse, verified_course,
+        PdfInput, RasterBand, RasterCourseReceipt, VerifiedRasterCourse, verified_course,
     },
     model::{PageScan, Point, Wall},
     placement::{PlacementExtent, WallDecision, WallReason, WallStatus},
@@ -311,7 +311,7 @@ pub(crate) fn select(page: &PageScan, decisions: &mut [WallDecision]) -> Result<
     let Some(input) = page.pdf_input.as_ref() else {
         return Ok(());
     };
-    if input.route != PdfRoute::Raster || input.raster_course_receipts.is_empty() {
+    if !input.allows_raster_recovery() || input.raster_course_receipts.is_empty() {
         return Ok(());
     }
     if decisions.len() != page.walls.len() {

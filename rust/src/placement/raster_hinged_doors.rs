@@ -1,4 +1,4 @@
-//! Export pixel-verified swings as review apertures until both hosts are ready.
+//! Export pixel-verified swings and window frames for review.
 use super::{WallStatus, effective_wall, exterior_piers};
 use crate::{
     input::raster,
@@ -8,13 +8,22 @@ use crate::{
 use std::{borrow::Cow, collections::HashSet};
 
 const EVIDENCE: OpeningEvidence = OpeningEvidence::RasterFiniteHingedDoor;
+const WINDOW: OpeningEvidence = OpeningEvidence::RasterWindowFrame;
 
 fn openings(page: &PageScan) -> Result<Vec<Opening>, String> {
     let Some(input) = page.pdf_input.as_ref() else {
         return Ok(vec![]);
     };
-    let measured = raster::verified_hinged_doors(input, &page.primitives, page.width, page.height)?;
-    if measured.is_empty() {
+    let mut measured =
+        raster::verified_hinged_doors(input, &page.primitives, page.width, page.height)?;
+    measured.extend(raster::verified_framed_doors(
+        input,
+        &page.primitives,
+        page.width,
+        page.height,
+    )?);
+    let windows = raster::verified_window_frames(input, &page.primitives, page.width, page.height)?;
+    if measured.is_empty() && windows.is_empty() {
         return Ok(vec![]);
     }
     let mut occupied = exterior_piers::aperture_guard(page);
@@ -46,11 +55,13 @@ fn openings(page: &PageScan) -> Result<Vec<Opening>, String> {
     let pixel =
         (page.width / input.render_width as f64).max(page.height / input.render_height as f64);
     let mut result = Vec::new();
+    let mut swings = vec![];
     for proof in measured {
         let Some(source) = proof.source_ids.first() else {
             return Err("raster swing has no covering image source".into());
         };
         let body = exterior_piers::corners(proof.start, proof.end, proof.wall_thickness);
+        swings.push(body);
         let eps = 64. * f64::EPSILON * proof.start.norm().max(proof.end.norm()).max(1.);
         if occupied
             .iter()
@@ -93,12 +104,43 @@ fn openings(page: &PageScan) -> Result<Vec<Opening>, String> {
             physical_jambs: None,
         });
     }
+    for (i, w) in windows.into_iter().enumerate() {
+        let body = exterior_piers::corners(w.start, w.end, w.wall_thickness);
+        let eps = 64. * f64::EPSILON * w.start.norm().max(w.end.norm()).max(1.);
+        if occupied
+            .iter()
+            .chain(&swings)
+            .any(|&other| exterior_piers::overlaps(body, other, eps))
+        {
+            continue;
+        }
+        result.push(Opening {
+            id: format!("p{}:raster-window-frame:{}", page.page_number, i + 1),
+            page: page.page_number,
+            kind: OpeningKind::Window,
+            operation: "Unknown".into(),
+            host_wall_id: String::new(),
+            host_wall_ids: vec![],
+            start: w.start,
+            end: w.end,
+            hinge: None,
+            swing_observations: vec![],
+            source_ids: w.source_ids,
+            evidence: WINDOW,
+            requires_review: true,
+            physical_jambs: None,
+        });
+    }
     Ok(result)
 }
 
 fn route(opening: &Opening) -> RoutingItem {
     RoutingItem {
-        kind: RoutingKind::DoorPassageCandidate,
+        kind: if opening.evidence == WINDOW {
+            RoutingKind::WindowCandidate
+        } else {
+            RoutingKind::DoorPassageCandidate
+        },
         entity_id: opening.id.clone(),
         source_ids: opening.source_ids.clone(),
         span: Some(Span {
@@ -119,7 +161,26 @@ pub(crate) fn append(page: &mut PageScan) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn before_replay(page: &PageScan, supported: bool) -> Result<Cow<'_, PageScan>, String> {
+pub(crate) fn before_replay(
+    page: &PageScan,
+    supported: bool,
+    framed_supported: bool,
+    windows_supported: bool,
+) -> Result<Cow<'_, PageScan>, String> {
+    let windows = page
+        .pdf_input
+        .as_ref()
+        .is_some_and(|i| !i.raster_window_frames.is_empty());
+    if !windows_supported && (windows || page.openings.iter().any(|o| o.evidence == WINDOW)) {
+        return Err("raster window frames require scan v63 or newer".into());
+    }
+    let framed = page
+        .pdf_input
+        .as_ref()
+        .is_some_and(|i| !i.raster_framed_doors.is_empty());
+    if framed && !framed_supported {
+        return Err("framed raster hinged doors require scan v62 or newer".into());
+    }
     let has_receipts = page
         .pdf_input
         .as_ref()
@@ -127,13 +188,13 @@ pub(crate) fn before_replay(page: &PageScan, supported: bool) -> Result<Cow<'_, 
     let first = page
         .openings
         .iter()
-        .position(|o| o.evidence == EVIDENCE)
+        .position(|o| matches!(o.evidence, EVIDENCE | WINDOW))
         .unwrap_or(page.openings.len());
     let has_pane = page
         .window_panes
         .iter()
-        .any(|p| p.observation.evidence == EVIDENCE);
-    if !has_receipts && first == page.openings.len() && !has_pane {
+        .any(|p| matches!(p.observation.evidence, EVIDENCE | WINDOW));
+    if !has_receipts && !framed && !windows && first == page.openings.len() && !has_pane {
         return Ok(Cow::Borrowed(page));
     }
     if !supported {
@@ -142,9 +203,9 @@ pub(crate) fn before_replay(page: &PageScan, supported: bool) -> Result<Cow<'_, 
     if has_pane
         || page.openings[first..]
             .iter()
-            .any(|o| o.evidence != EVIDENCE)
+            .any(|o| !matches!(o.evidence, EVIDENCE | WINDOW))
     {
-        return Err("invalid raster hinged door inventory".into());
+        return Err("invalid raster door or window inventory".into());
     }
     let ids: HashSet<_> = page.openings[first..]
         .iter()
@@ -168,7 +229,7 @@ pub(crate) fn before_replay(page: &PageScan, supported: bool) -> Result<Cow<'_, 
         .map(|o| serde_json::json!(route(o)))
         .collect();
     if measured != page.openings[first..] || routes != saved_routes {
-        return Err("raster hinged doors disagree with source evidence".into());
+        return Err("raster door or window records disagree with source evidence".into());
     }
     if measured.is_empty() {
         Ok(Cow::Borrowed(page))

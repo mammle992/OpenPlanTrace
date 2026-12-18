@@ -2,7 +2,7 @@
 //! Closed ink only supplies the missing facing beside certified batt material;
 //! neither a room outline nor borrowed furnishing strokes authorize wall material.
 use super::{PlacementExtent, WallDecision, WallReason, WallStatus, insulation, roundoff};
-use crate::finish_visibility::{ContourEdge, FinishRequirement, receipt_for};
+use crate::finish_visibility::{ContourEdge, FinishRequirement, FinishVisibility, receipt_for};
 use crate::model::{BodyEvidence, PageScan, Point, Primitive, Shape, Wall};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -180,15 +180,17 @@ fn structural(p: &Primitive) -> bool {
 
 fn ink<'a>(
     page: &'a PageScan,
-    layer: &Option<String>,
-    role: Option<crate::layers::LayerCategory>,
+    anchor: &Primitive,
     frame: Frame,
     work: &mut usize,
 ) -> Result<Vec<Raw<'a>>, String> {
+    // Structural classification depends only on the exact layer and its
+    // override. The source anchor was checked before entering this proof.
+    debug_assert!(structural(anchor) && anchor.layer.is_some());
     let mut out = vec![];
     for p in &page.primitives {
         charge(work, 1)?;
-        if p.layer != *layer || p.layer_category_override != role || !structural(p) {
+        if p.layer != anchor.layer || p.layer_category_override != anchor.layer_category_override {
             continue;
         }
         segments(p, work, |a, b| {
@@ -317,29 +319,23 @@ fn graph<'a>(raw: &[Raw<'a>], eps: f64, work: &mut usize) -> Result<Graph<'a>, S
         }
         cuts.push(set);
     }
-    let hs: Vec<_> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.h)
-        .map(|(i, _)| i)
-        .collect();
-    let vs: Vec<_> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.h)
-        .map(|(i, _)| i)
-        .collect();
-    for &h in &hs {
-        for &v in &vs {
+    // BTreeMap orders verticals first, by x. Skip disjoint x ranges but
+    // charge them in their original order relative to possible cut errors.
+    let verticals = &lines[..lines.partition_point(|s| !s.h)];
+    for (h, a) in lines.iter().enumerate().skip(verticals.len()) {
+        let first = verticals.partition_point(|b| b.c < a.lo);
+        let end = verticals.partition_point(|b| b.c <= a.hi);
+        charge(work, first)?;
+        for (v, b) in verticals.iter().enumerate().take(end).skip(first) {
             charge(work, 1)?;
-            let (a, b) = (&lines[h], &lines[v]);
-            if a.lo <= b.c && b.c <= a.hi && b.lo <= a.c && a.c <= b.hi {
+            if b.lo <= a.c && a.c <= b.hi {
                 count += usize::from(cuts[h].insert(b.c)) + usize::from(cuts[v].insert(a.c));
                 if count > MAX_CUTS {
                     return Err("outlined insulation graph intersection limit exceeded".into());
                 }
             }
         }
+        charge(work, verticals.len() - end)?;
     }
     let mut nodes = BTreeMap::<(usize, usize), usize>::new();
     let mut points = Vec::new();
@@ -643,8 +639,8 @@ struct AssemblyProof {
 fn proof(
     page: &PageScan,
     w: &Wall,
-    layer: &Option<String>,
-    role: Option<crate::layers::LayerCategory>,
+    anchor: &Primitive,
+    tile_proofs: &mut [Option<bool>],
     work: &mut usize,
 ) -> Result<Option<AssemblyProof>, String> {
     let Some(f) = Frame::new(w) else {
@@ -660,9 +656,9 @@ fn proof(
         }
     }
     let mut tiles = vec![];
-    for t in &page.material_tiles {
+    for (i, t) in page.material_tiles.iter().enumerate() {
         charge(work, 1)?;
-        if t.layer != *layer || !aligned_cell(w, t) {
+        if t.layer != anchor.layer || !aligned_cell(w, t) {
             continue;
         }
         charge(
@@ -672,7 +668,12 @@ fn proof(
                 .saturating_mul(t.strokes.len())
                 .saturating_add(16),
         )?;
-        if !insulation::rectangle(&t.outline) || !insulation::batting(&t.strokes) {
+        // The outline and batting motif are properties of the source tile.
+        // Keep the full charge above for every wall and recompute all
+        // wall-relative alignment and coverage checks independently.
+        if !*tile_proofs[i].get_or_insert_with(|| {
+            insulation::rectangle(&t.outline) && insulation::batting(&t.strokes)
+        }) {
             continue;
         }
         let points = t.outline.map(|p| f.local(p));
@@ -694,7 +695,7 @@ fn proof(
     if tiles.is_empty() {
         return Ok(None);
     }
-    let raw = ink(page, layer, role, f, work)?;
+    let raw = ink(page, anchor, f, work)?;
     let owned: HashSet<_> = w.source_ids.iter().map(String::as_str).collect();
     let mut faces = [vec![], vec![]];
     for s in &raw {
@@ -954,23 +955,38 @@ fn legacy_facings(
     Ok(out)
 }
 
-/// Geometric requirements are importer queries, never placement authority.
-/// Receipts may be shared by proposals; a missing receipt cannot be inferred
-/// from raw source ink or from the adjacent batt's independent visibility.
-pub(crate) fn requirements(
+/// Local to one pass. Inherited authority that fails visibility must not
+/// silently unblock a replacement that was absent from the importer's query.
+struct FinishPlan {
+    legacy: Vec<LegacyFacing>,
+    proposed: Vec<Proposal>,
+    remaining: usize,
+}
+
+fn plan(
     page: &PageScan,
     decisions: &[WallDecision],
-) -> Result<Vec<FinishRequirement>, String> {
-    let mut work = MAX_WORK;
-    let mut out: Vec<_> = legacy_facings(page, decisions, &mut work)?
-        .into_iter()
-        .flat_map(|p| p.finishes)
+    mut work: usize,
+) -> Result<FinishPlan, String> {
+    let legacy = legacy_facings(page, decisions, &mut work)?;
+    let proposed = geometric_proposals(page, decisions, &mut work)?;
+    Ok(FinishPlan {
+        legacy,
+        proposed,
+        remaining: work,
+    })
+}
+
+/// Sorting importer queries and applying receipts historically each pay for
+/// geometry once. Both start at the same remaining allowance, independently.
+fn queries(plan: &FinishPlan) -> Result<Vec<FinishRequirement>, String> {
+    let mut work = plan.remaining;
+    let mut out: Vec<_> = plan
+        .legacy
+        .iter()
+        .flat_map(|p| &p.finishes)
+        .chain(plan.proposed.iter().flat_map(|p| &p.finishes))
         .collect();
-    out.extend(
-        geometric_proposals(page, decisions, &mut work)?
-            .into_iter()
-            .flat_map(|p| p.finishes),
-    );
     let key_bytes = out
         .iter()
         .flat_map(|r| &r.source_ids)
@@ -997,9 +1013,34 @@ pub(crate) fn requirements(
             && a.source_ids == b.source_ids
             && a.contour_edges == b.contour_edges
     });
-    Ok(out)
+    Ok(out.into_iter().cloned().collect())
 }
 
+#[cfg(test)]
+fn requirements(
+    page: &PageScan,
+    decisions: &[WallDecision],
+) -> Result<Vec<FinishRequirement>, String> {
+    queries(&plan(page, decisions, MAX_WORK)?)
+}
+
+/// The importer can supply only visibility receipts between planning and
+/// applying. Neither the geometry nor the original decisions can change.
+pub(crate) fn certify_visible_finishes(
+    page: &mut PageScan,
+    decisions: &mut [WallDecision],
+    certify: impl FnOnce(u32, Vec<FinishRequirement>, Vec<FinishRequirement>) -> FinishVisibility,
+) -> Result<(), String> {
+    let plan = plan(page, decisions, MAX_WORK)?;
+    page.finish_visibility = Some(certify(
+        page.page_number,
+        queries(&plan)?,
+        super::native_sections::requests(page),
+    ));
+    apply(page, decisions, plan)
+}
+
+/// Saved scans are replayed from their own geometry, with no importer cache.
 pub(crate) fn select(page: &PageScan, decisions: &mut [WallDecision]) -> Result<(), String> {
     select_with_budget(page, decisions, MAX_WORK)
 }
@@ -1009,11 +1050,16 @@ fn select_with_budget(
     decisions: &mut [WallDecision],
     budget: usize,
 ) -> Result<(), String> {
-    let mut work = budget;
-    let legacy = legacy_facings(page, decisions, &mut work)?;
-    // Preserve the producer's candidate set: inherited authority that later
-    // fails visibility cannot silently unblock an uncaptured replacement.
-    let proposed = geometric_proposals(page, decisions, &mut work)?;
+    let plan = plan(page, decisions, budget)?;
+    apply(page, decisions, plan)
+}
+
+fn apply(page: &PageScan, decisions: &mut [WallDecision], plan: FinishPlan) -> Result<(), String> {
+    let FinishPlan {
+        legacy,
+        proposed,
+        remaining: mut work,
+    } = plan;
     let mut missing = vec![];
     for facing in legacy {
         let mut complete = true;
@@ -1250,6 +1296,7 @@ fn geometric_proposals(
             .then(page.walls[a].id.cmp(&page.walls[b].id))
     });
     let mut proposed = vec![];
+    let mut tile_proofs = vec![None; page.material_tiles.len()];
     for i in order {
         let w = &page.walls[i];
         let mut anchor = None;
@@ -1260,17 +1307,17 @@ fn geometric_proposals(
                 .copied()
                 .filter(|p| structural(p) && p.layer.is_some())
             {
-                anchor = Some((p.layer.clone(), p.layer_category_override));
+                anchor = Some(p);
                 break;
             }
         }
-        let Some((layer, role)) = anchor else {
+        let Some(anchor) = anchor else {
             continue;
         };
         let Some(context_ids) = local_context(page, w, &by, work)? else {
             continue;
         };
-        let Some(proof) = proof(page, w, &layer, role, work)? else {
+        let Some(proof) = proof(page, w, anchor, &mut tile_proofs, work)? else {
             continue;
         };
         let mut ids = proof.source_ids;
@@ -1399,6 +1446,8 @@ mod tests {
             withheld_walls: Some(vec![]),
             openings: vec![],
             window_panes: vec![],
+            pocket_glazing_observations: vec![],
+            frame_axis: vec![],
             nodes: vec![],
             edges: vec![],
             rooms: vec![],
@@ -1522,6 +1571,143 @@ mod tests {
         attach_visibility(&mut p, &ds);
         select(&p, &mut ds).unwrap();
         ds
+    }
+
+    #[test]
+    fn one_pass_finishes_match_independent_replay_with_missing_or_obscured_ink() {
+        for (page, baseline) in [fixture(), legacy_fixture(false), legacy_fixture(true)] {
+            let needs = requirements(&page, &baseline).unwrap();
+            for scenario in 0..3 {
+                let mut p = page.clone();
+                let mut history = crate::finish_visibility::PaintHistory::default();
+                for (i, primitive) in p.primitives.iter().enumerate() {
+                    history.record_ink(primitive.id.clone(), i as u64 + 1);
+                }
+                if scenario == 1 {
+                    history.record_bounds(
+                        p.primitives.len() as u64 + 1,
+                        Point::new(30., -7.),
+                        Point::new(40., 7.),
+                    );
+                }
+                let mut selected = baseline.clone();
+                certify_visible_finishes(&mut p, &mut selected, |number, queries, extra| {
+                    assert!(extra.is_empty());
+                    assert_eq!(queries, needs);
+                    if scenario == 2 {
+                        FinishVisibility::unavailable()
+                    } else {
+                        history.certify(number, queries)
+                    }
+                })
+                .unwrap();
+                let mut replay = baseline.clone();
+                select(&p, &mut replay).unwrap();
+                assert_eq!(selected, replay);
+                let ready = scenario == 0 || needs.is_empty();
+                assert_eq!(selected[0].status == WallStatus::Ready, ready);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_tile_proof_keeps_work_charges_and_each_walls_alignment() {
+        let (mut page, _) = fixture();
+        let mut invalid = page.material_tiles[0].clone();
+        invalid.strokes.clear();
+        invalid.id = "bad tile".into();
+        page.material_tiles.push(invalid);
+        let mut tiles = vec![None; page.material_tiles.len()];
+        let mut wall = page.walls[0].clone();
+        let anchor = &page.primitives[0];
+        let mut cold = MAX_WORK;
+        let first = proof(&page, &wall, anchor, &mut tiles, &mut cold)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tiles, [Some(true), Some(true), Some(false)]);
+        let mut warm = MAX_WORK;
+        let second = proof(&page, &wall, anchor, &mut tiles, &mut warm)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.finishes, second.finishes);
+        assert_eq!(first.source_ids, second.source_ids);
+        assert_eq!(cold, warm);
+        let mut short = MAX_WORK - cold - 1;
+        assert!(proof(&page, &wall, anchor, &mut tiles, &mut short).is_err());
+        wall.start.y += 5.;
+        wall.end.y += 5.;
+        assert!(
+            proof(&page, &wall, anchor, &mut tiles, &mut MAX_WORK.clone())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn nested_replay_restores_openings_and_rejects_unproven_wall_suffixes() {
+        let (mut page, _) = legacy_fixture(false);
+        let expected = super::super::select_preview24(&page).unwrap();
+        page.openings.push(Opening {
+            id: "later frame".into(),
+            page: 1,
+            kind: OpeningKind::Window,
+            operation: "Fixed".into(),
+            host_wall_id: "wall".into(),
+            host_wall_ids: vec!["wall".into()],
+            start: Point::new(10., 0.),
+            end: Point::new(20., 0.),
+            hinge: None,
+            swing_observations: vec![],
+            source_ids: vec!["upper face".into()],
+            evidence: OpeningEvidence::ExteriorFrameGap,
+            requires_review: true,
+            physical_jambs: None,
+        });
+        let original = serde_json::to_vec(&page).unwrap();
+        assert_eq!(super::super::replay_steps(&mut page).unwrap(), expected);
+        assert_eq!(serde_json::to_vec(&page).unwrap(), original);
+        for (prefix, error) in [
+            ("exterior-core:", "exterior core provenance"),
+            ("exterior-step:", "exterior step geometry"),
+        ] {
+            let mut copy = page.clone();
+            let mut fake = copy.walls[0].clone();
+            fake.id = format!("{prefix}unsupported");
+            copy.walls.push(fake);
+            assert!(
+                super::super::replay_steps(&mut copy)
+                    .unwrap_err()
+                    .contains(error)
+            );
+        }
+    }
+
+    #[test]
+    fn query_sort_and_receipt_checks_keep_independent_work_allowances() {
+        let (mut page, baseline) = fixture();
+        attach_visibility(&mut page, &baseline);
+        let mut prepared = plan(&page, &baseline, MAX_WORK).unwrap();
+        let needs = queries(&prepared).unwrap();
+        assert_eq!(needs.len(), 2);
+        let key_bytes = needs
+            .iter()
+            .flat_map(|q| &q.source_ids)
+            .map(|s| s.len() + 1)
+            .sum::<usize>();
+        let sort_cost = (key_bytes + needs.len() * 8) * (needs.len().ilog2() as usize + 2);
+        prepared.remaining = sort_cost - 1;
+        assert!(queries(&prepared).is_err());
+        prepared.remaining = sort_cost;
+        assert_eq!(queries(&prepared).unwrap(), needs);
+        let mut selected = baseline.clone();
+        apply(&page, &mut selected, prepared).unwrap();
+        assert_eq!(selected[0].status, WallStatus::Ready);
+
+        let mut prepared = plan(&page, &baseline, MAX_WORK).unwrap();
+        prepared.remaining = needs.iter().map(|q| q.source_ids.len() + 1).sum::<usize>() - 1;
+        let mut denied = baseline.clone();
+        assert!(apply(&page, &mut denied, prepared).is_err());
+        assert_eq!(denied, baseline);
     }
 
     fn legacy_fixture(core_only: bool) -> (PageScan, Vec<WallDecision>) {

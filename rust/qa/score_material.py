@@ -222,7 +222,9 @@ def span_polygons(span, thickness):
 def placed_material(placement):
     """Read physical barriers, layers and junction patches only."""
     solids, strips = [], []
-    for wall in placement["barriers"]:
+    ready = [w for w in placement["barriers"] if not w.get("requiresReview", False)]
+    owners = {w["wallId"] for w in ready}
+    for wall in ready:
         owner = wall["wallId"]
         if not wall["thicknessKnown"]:
             raise ValueError(f"ready barrier {owner} has unknown physical thickness")
@@ -236,6 +238,12 @@ def placed_material(placement):
                 strips.append((owner, pieces[0], (dx / length, dy / length)))
         for key in ("materialLayers", "junctionMaterial"):
             solids.extend((owner, polygon(piece["outline"])) for piece in wall.get(key, ()))
+    # Same eligibility as MaterialPage::append. Corner polygons belong to
+    # several ready walls but must contribute exactly once, never as a strip.
+    for corner in placement.get("cornerJunctions", ()):
+        if (not corner["requiresReview"] and corner.get("materialAdded") is not False
+                and corner["wallIds"] and owners.issuperset(corner["wallIds"])):
+            solids.append((corner["id"], polygon(corner["polygon"])))
     return solids, strips
 
 

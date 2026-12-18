@@ -7,6 +7,55 @@ use crate::model::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// Only source dimensions and the ordered vector primitives are needed for object
+/// detection. Sharing the view across both replay passes avoids cloning PDF
+/// paths, material layers and raster evidence when removing pixel faces.
+struct VectorPage<'a> {
+    number: u32,
+    width: f64,
+    height: f64,
+    primitives: Vec<&'a Primitive>,
+}
+
+impl<'a> VectorPage<'a> {
+    fn new(
+        number: u32,
+        width: f64,
+        height: f64,
+        primitives: &'a [Primitive],
+        pdf_input: Option<&crate::input::raster::PdfInput>,
+    ) -> Self {
+        let raster = pdf_input
+            .map(|p| p.raster_source_ids.as_slice())
+            .unwrap_or_default();
+        let primitives = if raster.is_empty() {
+            primitives.iter().collect()
+        } else {
+            let skip: HashSet<_> = raster.iter().map(String::as_str).collect();
+            primitives
+                .iter()
+                .filter(|p| !skip.contains(p.id.as_str()))
+                .collect()
+        };
+        Self {
+            number,
+            width,
+            height,
+            primitives,
+        }
+    }
+
+    fn from_page(page: &'a Page) -> Self {
+        Self::new(
+            page.number,
+            page.width,
+            page.height,
+            &page.primitives,
+            page.pdf_input.as_ref(),
+        )
+    }
+}
+
 const MAX_EDGES: usize = 250_000;
 const MAX_WORK: usize = 32_000_000;
 const MAX_OBJECTS: usize = 20_000;
@@ -153,7 +202,7 @@ impl Strokes {
     }
     fn candidates(
         &self,
-        page: &Page,
+        page: &VectorPage<'_>,
         rooms: &Rooms,
         labels: &[Bounds],
         objects: &mut Vec<Object>,
@@ -259,6 +308,19 @@ pub fn detect(
 
 pub(crate) fn detect_selected(
     page: &Page,
+    rooms: &[Room],
+    walls: &[Wall],
+    openings: &[Opening],
+    decisions: &[WithheldWall],
+    opts: &Options,
+) -> Result<(Vec<Object>, Vec<ObjectGroup>), String> {
+    // Pipeline calls this before adding raster faces to the vector inventory.
+    let source = VectorPage::from_page(page);
+    detect_vector(&source, rooms, walls, openings, decisions, opts)
+}
+
+fn detect_vector(
+    page: &VectorPage<'_>,
     rooms: &[Room],
     walls: &[Wall],
     openings: &[Opening],
@@ -446,7 +508,7 @@ pub(crate) fn detect_selected(
     Ok((objects, groups))
 }
 fn geometry_candidates(
-    page: &Page,
+    page: &VectorPage<'_>,
     walls: &[Wall],
     openings: &[Opening],
 ) -> Result<Vec<(Vec<Point>, ObjectGeometryEvidence, Vec<String>)>, String> {
@@ -488,23 +550,18 @@ pub(crate) fn append_geometry(
     openings: &[Opening],
     objects: &mut Vec<Object>,
 ) -> Result<(), String> {
-    let mut vector_page = Cow::Borrowed(page);
-    let raster: HashSet<_> = page
-        .pdf_input
-        .iter()
-        .flat_map(|p| &p.raster_source_ids)
-        .collect();
-    if !raster.is_empty() {
-        vector_page
-            .to_mut()
-            .primitives
-            .retain(|p| !raster.contains(&p.id));
-    }
-    let walls: Vec<_> = walls
-        .iter()
-        .filter(|w| !crate::placement::raster::is_raster(w))
-        .cloned()
-        .collect();
+    let source = VectorPage::from_page(page);
+    append_vector_geometry(&source, rooms, walls, openings, objects)
+}
+
+fn append_vector_geometry(
+    page: &VectorPage<'_>,
+    rooms: &[Room],
+    walls: &[Wall],
+    openings: &[Opening],
+    objects: &mut Vec<Object>,
+) -> Result<(), String> {
+    let walls = filtered_walls(walls, crate::placement::raster::is_raster);
     let mut bounds = Vec::new();
     for room in rooms {
         if let Some(b) = Bounds::of(&room.polygon) {
@@ -514,7 +571,7 @@ pub(crate) fn append_geometry(
     let rooms = Rooms(bounds);
     let mut work = MAX_WORK;
     let mut serial = 0;
-    for (polygon, evidence, source_ids) in geometry_candidates(&vector_page, &walls, openings)? {
+    for (polygon, evidence, source_ids) in geometry_candidates(page, &walls, openings)? {
         charge(&mut work, objects.len().saturating_mul(source_ids.len()))?;
         if objects
             .iter()
@@ -548,10 +605,24 @@ pub(crate) fn append_geometry(
     Ok(())
 }
 
-pub(crate) fn validate_geometry(page: &PageScan, current: bool) -> Result<(), String> {
-    if page.objects.iter().any(|o| {
-        o.id.starts_with(&format!("p{}:geometry-object:", page.page_number)) && o.geometry.is_none()
-    }) {
+fn filtered_walls(walls: &[Wall], omit: impl Fn(&Wall) -> bool) -> Cow<'_, [Wall]> {
+    if !walls.iter().any(&omit) {
+        return Cow::Borrowed(walls);
+    }
+    Cow::Owned(walls.iter().filter(|w| !omit(w)).cloned().collect())
+}
+
+pub(crate) fn validate_geometry(
+    page: &PageScan,
+    current: bool,
+    check_default_groups: bool,
+) -> Result<(), String> {
+    let geom_prefix = format!("p{}:geometry-object:", page.page_number);
+    if page
+        .objects
+        .iter()
+        .any(|o| o.id.starts_with(&geom_prefix) && o.geometry.is_none())
+    {
         return Err("measured object lacks source geometry".into());
     }
     let detected: Vec<_> = page
@@ -566,67 +637,33 @@ pub(crate) fn validate_geometry(page: &PageScan, current: bool) -> Result<(), St
             Err("object geometry requires native scan v11".into())
         };
     }
-    let source = Page {
-        finish_history: None,
-        placement_polygon_paint_ids: page.placement_polygon_paint_ids.clone(),
-        placement_paint_remainders: vec![],
-        white_nested_walls: vec![],
-        exterior_white_stock: vec![],
-        partition_batt_fragments: vec![],
-        terminal_stock: vec![],
-        local_stock: vec![],
-        stepped_stock: vec![],
-        capped_stock: vec![],
-        recessed_stock: vec![],
-        masked_junction_stock: vec![],
-        masked_facade_ends: vec![],
-        masked_facade_corners: vec![],
-        pocket_door_cuts: vec![],
-        short_pocket_cuts: vec![],
-        pocket_stock: vec![],
-        placement_contact_paint: vec![],
-        number: page.page_number,
-        width: page.width,
-        height: page.height,
-        units_to_mm: page.units_to_millimeters,
-        primitives: page.primitives.clone(),
-        material_tiles: page.material_tiles.clone(),
-        placement_paint_ids: page.placement_paint_ids.clone(),
-        pdf_input: page.pdf_input.clone(),
-    };
+    let source = VectorPage::new(
+        page.page_number,
+        page.width,
+        page.height,
+        &page.primitives,
+        page.pdf_input.as_ref(),
+    );
     let saved_base: Vec<_> = page
         .objects
         .iter()
         .filter(|o| o.geometry.is_none())
         .collect();
-    let raster: HashSet<_> = source
-        .pdf_input
-        .iter()
-        .flat_map(|p| &p.raster_source_ids)
-        .collect();
-    let mut original = Cow::Borrowed(&source);
-    if !raster.is_empty() {
-        original
-            .to_mut()
-            .primitives
-            .retain(|p| !raster.contains(&p.id));
-    }
-    let original_walls: Vec<_> = page
-        .walls
-        .iter()
-        .filter(|w| {
-            !crate::placement::raster::is_raster(w) && !crate::placement::stroked::is_recovered(w)
-        })
-        .cloned()
-        .collect();
-    let (mut expected, _) = detect_selected(
-        &original,
+    let original_walls = filtered_walls(&page.walls, |w| {
+        crate::placement::raster::is_raster(w) || crate::placement::stroked::is_recovered(w)
+    });
+    let (mut expected, groups) = detect_vector(
+        &source,
         &page.rooms,
         &original_walls,
         &page.openings,
         page.withheld_walls.as_deref().unwrap_or_default(),
         &Options::default(),
     )?;
+    // Profiled groups are separately reconstructed by object_labels::validate.
+    if check_default_groups && page.object_groups != groups {
+        return Err("object groups differ from repeated source blocks".into());
+    }
     if saved_base.len() != expected.len() {
         return Err("object baseline differs from source candidates".into());
     }
@@ -635,8 +672,7 @@ pub(crate) fn validate_geometry(page: &PageScan, current: bool) -> Result<(), St
             || a.at != b.at
             || a.source_ids != b.source_ids
             || a.room_id != b.room_id
-            || serde_json::to_value(&a.footprint).unwrap()
-                != serde_json::to_value(&b.footprint).unwrap()
+            || a.footprint != b.footprint
             || (b.profile_signature.is_none()
                 && (a.name != b.name
                     || a.category != b.category
@@ -645,7 +681,7 @@ pub(crate) fn validate_geometry(page: &PageScan, current: bool) -> Result<(), St
             return Err("object candidate differs from retained source geometry".into());
         }
     }
-    if let Err(error) = append_geometry(
+    if let Err(error) = append_vector_geometry(
         &source,
         &page.rooms,
         &page.walls,

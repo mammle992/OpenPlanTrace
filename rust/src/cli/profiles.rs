@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -123,7 +123,7 @@ impl Options {
                     .ok_or_else(|| format!("missing value for {arg}"))
             };
             match arg.as_str() {
-                "--json" => options.output = Some(next()?.into()),
+                "--json" if options.output.is_none() => options.output = Some(next()?.into()),
                 "--name" => options.name = cleaned(&next()?).map(str::to_owned),
                 "--version" => options.version = cleaned(&next()?).map(str::to_owned),
                 "--compact-json" => options.compact = true,
@@ -209,50 +209,6 @@ pub(super) fn crop_lines(
     Ok(())
 }
 
-fn output(path: &Path, input: &Path, value: &Value, compact: bool) -> Result<(), String> {
-    if let Ok(existing) = path.canonicalize()
-        && Some(existing) == input.canonicalize().ok()
-    {
-        return Err("profile output would replace the input".into());
-    }
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let (tmp, mut file) = (0..)
-        .find_map(|n| {
-            let temp = dir.join(format!(
-                ".openplantrace-profile-{}-{n}.tmp",
-                std::process::id()
-            ));
-            match fs::File::create_new(&temp) {
-                Ok(file) => Some(Ok((temp, file))),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
-                Err(e) => Some(Err(e)),
-            }
-        })
-        .unwrap()
-        .map_err(|e| e.to_string())?;
-    let published = (|| {
-        let mut writer = io::BufWriter::new(&mut file);
-        if compact {
-            serde_json::to_writer(&mut writer, value)
-        } else {
-            serde_json::to_writer_pretty(&mut writer, value)
-        }?;
-        writer.flush()?;
-        drop(writer);
-        drop(file);
-        fs::rename(&tmp, path)
-    })();
-    if let Err(e) = published {
-        let _ = fs::remove_file(tmp);
-        return Err(e.to_string());
-    }
-    Ok(())
-}
-
 pub fn run(cmd: &str, args: Vec<String>) -> Result<ExitCode, String> {
     let crops = cmd.starts_with("kvemo-");
     if args.is_empty()
@@ -292,7 +248,13 @@ pub fn run(cmd: &str, args: Vec<String>) -> Result<ExitCode, String> {
         eprintln!("No reusable object label rules were produced.")
     }
     if let Some(path) = &options.output {
-        output(path, &options.input, &profile, options.compact)?;
+        let bytes = if options.compact {
+            serde_json::to_vec(&profile)
+        } else {
+            serde_json::to_vec_pretty(&profile)
+        }
+        .map_err(|e| e.to_string())?;
+        super::batch::write_report(path, &bytes)?;
         println!("Object label profile: {}\nRules: {n}", path.display());
         if crops {
             println!("Skipped entries: {skipped}");

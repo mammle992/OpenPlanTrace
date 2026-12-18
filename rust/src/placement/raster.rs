@@ -1,19 +1,97 @@
 //! Pixel-derived strips require material contrast and a building-scale connected network.
+pub(crate) mod anchored;
 mod bounded_course;
 mod companion;
+mod intact_piers;
 mod isolated_course;
 mod offset_pair;
 mod preview10;
+pub(crate) mod supported;
+mod views;
 pub(crate) use bounded_course::select as select_bounded_courses;
 pub(super) use companion::select as select_companion;
+pub(crate) use intact_piers::select as select_intact_piers;
 pub(crate) use isolated_course::select as select_isolated_courses;
 pub(super) use offset_pair::select as select_offset_pair;
+pub(super) use views::separate as separate_views;
 
 use super::{WallDecision, WallReason, WallStatus, overlap};
 use crate::{input::raster::RasterBand, model::*};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const PREFIX: &str = "pixel-band:";
+pub(super) fn select_tinted_partitions(page: &PageScan, decisions: &mut [WallDecision]) {
+    let Some(info) = page
+        .pdf_input
+        .as_ref()
+        .filter(|p| p.allows_raster_recovery())
+    else {
+        return;
+    };
+    if page.walls.len() > 2048 {
+        return;
+    }
+    for (i, w) in page.walls.iter().enumerate() {
+        if !w
+            .source_ids
+            .iter()
+            .any(|id| id.starts_with("raster:tinted:"))
+            || decisions[i].reason != WallReason::RasterFacesNeedReview
+            || page
+                .openings
+                .iter()
+                .any(|o| overlap::aperture_crosses(w, o))
+            || page.walls.iter().enumerate().any(|(j, x)| {
+                decisions[j].status == WallStatus::Ready && overlap::parallel_bodies_overlap(w, x)
+            })
+        {
+            continue;
+        }
+        let Some(band) = info.bands.iter().find(|b| {
+            b.start == w.start
+                && b.end == w.end
+                && b.thickness == w.thickness
+                && b.face_source_ids.iter().all(|s| w.source_ids.contains(s))
+        }) else {
+            continue;
+        };
+        if !band.hatch.as_ref().is_some_and(|h| {
+            h.crossing_count >= 16
+                && h.stationary_correlation <= -0.65
+                && h.diagonal_support >= 0.55
+                && h.pitch_cv <= 0.25
+                && h.longitudinal_coverage >= 0.90
+        }) || band.boundary_coverage.iter().any(|&v| v < 0.9)
+        {
+            continue;
+        }
+        let axis = (w.end - w.start).unit();
+        let Some(support) = info.bands.iter().find(|b| {
+            let u = (b.end - b.start).unit();
+            axis.dot(u).abs() < 0.01
+                && corroborated_hatch(b)
+                && [w.start, w.end].into_iter().any(|tip| {
+                    let dt = tip - b.start;
+                    dt.cross(u).abs() <= b.thickness * 0.5 + w.thickness * 1.25
+                        && dt.dot(u) >= -w.thickness * 0.5
+                        && dt.dot(u) <= b.start.distance(b.end) + w.thickness * 0.5
+                })
+        }) else {
+            continue;
+        };
+        let d = &mut decisions[i];
+        d.status = WallStatus::Ready;
+        d.reason = WallReason::SourceBoundedRasterPartition;
+        d.support_source_ids = band
+            .face_source_ids
+            .iter()
+            .chain(&support.face_source_ids)
+            .cloned()
+            .collect();
+        d.support_source_ids.sort();
+        d.support_source_ids.dedup();
+    }
+}
 pub(crate) fn is_raster(w: &Wall) -> bool {
     w.id.starts_with(PREFIX)
 }
@@ -226,6 +304,14 @@ fn corroborated_hatch(band: &RasterBand) -> bool {
 }
 
 fn material(b: &RasterBand) -> bool {
+    // A fallback trace supplies a review observation only. In particular it
+    // cannot own pixels in observe(), or participate in a Ready network.
+    if b.face_source_ids
+        .iter()
+        .any(|id| id.starts_with("raster:trace:"))
+    {
+        return false;
+    }
     hatch_material(b)
         || b.width_pixels >= 3.
             && b.boundary_coverage.iter().all(|v| *v >= 0.8)
@@ -567,12 +653,11 @@ pub(crate) fn select(page: &PageScan, out: &mut [WallDecision]) {
 /// measured face, plus a distinct solid wall physically meeting a flank.
 /// The gap between the flanks is never part of the placed material or graph.
 pub(super) fn select_local_partitions(page: &PageScan, decisions: &mut [WallDecision]) {
-    let Some(info) = page.pdf_input.as_ref().filter(|p| {
-        p.route == crate::input::raster::PdfRoute::Raster
-            && p.analysis_revision == 1
-            && p.render_width > 0
-            && p.render_height > 0
-    }) else {
+    let Some(info) = page
+        .pdf_input
+        .as_ref()
+        .filter(|p| p.allows_raster_recovery() && p.render_width > 0 && p.render_height > 0)
+    else {
         return;
     };
     if !page.walls.iter().any(is_raster) {
@@ -752,6 +837,7 @@ pub(crate) fn corner_joints(page: &PageScan) -> Vec<super::stroked::CornerJoint>
                 WallReason::SourceBoundedRasterPartition
                     | WallReason::SourceBoundedRasterCompanion
                     | WallReason::SourceBoundedRasterOffsetPair
+                    | WallReason::SourceBoundedRasterAnchors
             )
         })
         .map(|d| d.wall_id.as_str())
@@ -935,6 +1021,7 @@ mod tests {
             pocket_stock: vec![],
             placement_contact_paint: vec![],
             pdf_input: Some(PdfInput {
+                mask_quarter_turns: 0,
                 analysis_revision: 1,
                 route: PdfRoute::Raster,
                 vector_primitive_count: 0,
@@ -947,6 +1034,14 @@ mod tests {
                 raster_course_receipts: vec![],
                 raster_face_continuations: vec![],
                 raster_hinged_doors: vec![],
+                raster_framed_doors: vec![],
+                raster_window_frames: vec![],
+                raster_parallel_strips: vec![],
+                raster_solid_strips: vec![],
+                raster_faint_strips: vec![],
+                raster_glazing: vec![],
+                pixel_swings: vec![],
+                raster_cased_windows: vec![],
                 raster_jamb_stocks: vec![],
                 raster_narrow_courses: vec![],
                 raster_section_courses: vec![],
@@ -957,6 +1052,56 @@ mod tests {
                 raster_interrupted_courses: vec![],
                 bands,
             }),
+        }
+    }
+
+    #[test]
+    fn fallback_trace_is_visible_but_cannot_own_a_measured_strip() {
+        let trace = band(Point::new(30., 40.), Point::new(210., 40.), 16., "trace:1");
+        let measured = band(Point::new(60., 40.), Point::new(140., 40.), 10., "face:1");
+        assert!(!material(&trace));
+        assert!(material(&measured));
+        let input = page(vec![trace, measured.clone()]);
+        let mut walls = vec![];
+        observe(&input, &mut walls, &Options::default());
+        assert_eq!(walls.len(), 2);
+        assert!(
+            walls
+                .iter()
+                .any(|w| w.start == measured.start && w.end == measured.end)
+        );
+    }
+
+    #[test]
+    fn fallback_trace_cannot_complete_a_material_enclosure() {
+        let p = Point::new;
+        let input = page(vec![
+            band(p(20., 20.), p(220., 20.), 8., "face:1"),
+            band(p(20., 20.), p(20., 160.), 8., "face:2"),
+            band(p(220., 20.), p(220., 160.), 8., "face:3"),
+            band(p(20., 160.), p(220., 160.), 8., "trace:1"),
+        ]);
+        let mut walls = vec![];
+        observe(&input, &mut walls, &Options::default());
+        let page: PageScan = serde_json::from_value(serde_json::json!({
+            "pageNumber":1,"width":240.,"height":180.,"calibrationSourceIds":[],
+            "primitives":[],"walls":walls,"openings":[],"nodes":[],"edges":[],"rooms":[],
+            "objects":[],"objectGroups":[],"roomConnections":[],"drawingFeatures":[],
+            "roomAnnotations":[],"semantics":crate::semantics::PageSemantics::default(),
+            "warnings":[],"pdfInput":input.pdf_input
+        }))
+        .unwrap();
+        let decisions = crate::placement::select(&page).unwrap();
+        assert_eq!(decisions.len(), 4);
+        for (wall, decision) in page.walls.iter().zip(decisions) {
+            if wall.source_ids[0].starts_with("raster:trace:") {
+                assert_eq!(decision.status, WallStatus::Review);
+                assert_eq!(decision.reason, WallReason::RasterFacesNeedReview);
+                assert!(decision.support_wall_ids.is_empty());
+            } else {
+                assert_eq!(decision.status, WallStatus::Ready);
+                assert_eq!(decision.component_wall_count, 3);
+            }
         }
     }
 

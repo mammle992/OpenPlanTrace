@@ -1,5 +1,6 @@
 //! Finite vector stair flights. A repeated ladder alone is deliberately not a
 //! staircase: the measured flight must contain its own drawn travel arrow.
+use super::VectorPage;
 use crate::model::*;
 use std::collections::{BTreeSet, HashMap};
 
@@ -28,7 +29,7 @@ struct Edge {
 /// Collinear painted dashes can describe one finite object stroke. Keep the
 /// original pieces as provenance; this never manufactures wall material.
 fn dashed_strokes(
-    page: &Page,
+    page: &VectorPage<'_>,
     edges: &mut Vec<Edge>,
     eps: f64,
     work: &mut usize,
@@ -434,7 +435,7 @@ fn interior_segment(
 }
 
 fn flight(
-    page: &Page,
+    page: &VectorPage<'_>,
     edges: &[Edge],
     arrow: &Arrow,
     dashed: &HashMap<usize, Vec<usize>>,
@@ -663,7 +664,7 @@ fn flight(
 }
 
 pub(super) fn detect(
-    page: &Page,
+    page: &VectorPage<'_>,
     walls: &[Wall],
     openings: &[Opening],
     opts: &Options,
@@ -837,7 +838,7 @@ mod tests {
     fn measured_flight_is_rotation_and_scale_independent() {
         for (angle, scale) in [(0., 1.), (0.42, 0.1), (1.6, 12.)] {
             let p = fixture(angle, scale, true);
-            let d = detect(&p, &[], &[], &Options::default()).unwrap();
+            let d = detect(&VectorPage::from_page(&p), &[], &[], &Options::default()).unwrap();
             assert_eq!(d.len(), 1);
             assert_eq!(d[0].tread_count, 13);
             assert!(d[0].source_ids.len() >= 18);
@@ -854,7 +855,7 @@ mod tests {
     fn shelves_and_treads_without_a_travel_arrow_are_unclassified() {
         let p = fixture(0., 1., false);
         assert!(
-            detect(&p, &[], &[], &Options::default())
+            detect(&VectorPage::from_page(&p), &[], &[], &Options::default())
                 .unwrap()
                 .is_empty()
         );
@@ -862,7 +863,7 @@ mod tests {
         // A single slash or T junction is not an arrow head.
         p.primitives.pop();
         assert!(
-            detect(&p, &[], &[], &Options::default())
+            detect(&VectorPage::from_page(&p), &[], &[], &Options::default())
                 .unwrap()
                 .is_empty()
         );
@@ -887,7 +888,7 @@ mod tests {
                 filled: true,
             },
         });
-        let found = detect(&p, &[], &[], &Options::default()).unwrap();
+        let found = detect(&VectorPage::from_page(&p), &[], &[], &Options::default()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].axis_end, Point::new(120., 205.));
         assert!(found[0].source_ids.iter().any(|id| id == "filled-head"));
@@ -898,7 +899,7 @@ mod tests {
             point.x += 2.;
         }
         assert!(
-            detect(&p, &[], &[], &Options::default())
+            detect(&VectorPage::from_page(&p), &[], &[], &Options::default())
                 .unwrap()
                 .is_empty()
         );
@@ -908,7 +909,7 @@ mod tests {
         let mut p = fixture(0., 1., true);
         p.primitives.remove(0);
         assert!(
-            detect(&p, &[], &[], &Options::default())
+            detect(&VectorPage::from_page(&p), &[], &[], &Options::default())
                 .unwrap()
                 .is_empty()
         );
@@ -921,7 +922,7 @@ mod tests {
             }
         }
         assert!(
-            detect(&p, &[], &[], &Options::default())
+            detect(&VectorPage::from_page(&p), &[], &[], &Options::default())
                 .unwrap()
                 .is_empty()
         );
@@ -941,9 +942,14 @@ mod tests {
             requires_review: false,
         };
         assert!(
-            detect(&p, &[wall], &[], &Options::default())
-                .unwrap()
-                .is_empty()
+            detect(
+                &VectorPage::from_page(&p),
+                &[wall],
+                &[],
+                &Options::default()
+            )
+            .unwrap()
+            .is_empty()
         );
         let door = Opening {
             physical_jambs: None,
@@ -962,9 +968,14 @@ mod tests {
             requires_review: true,
         };
         assert!(
-            detect(&p, &[], &[door], &Options::default())
-                .unwrap()
-                .is_empty()
+            detect(
+                &VectorPage::from_page(&p),
+                &[],
+                &[door],
+                &Options::default()
+            )
+            .unwrap()
+            .is_empty()
         );
     }
     #[test]
@@ -972,7 +983,7 @@ mod tests {
         let mut p = fixture(0., 1., false);
         p.primitives.truncate(2);
         assert!(
-            detect(&p, &[], &[], &Options::default())
+            detect(&VectorPage::from_page(&p), &[], &[], &Options::default())
                 .unwrap()
                 .is_empty()
         );
@@ -997,7 +1008,7 @@ mod tests {
                 p.primitives.push(part);
             }
         }
-        let found = detect(&p, &[], &[], &Options::default()).unwrap();
+        let found = detect(&VectorPage::from_page(&p), &[], &[], &Options::default()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].tread_count, 13);
         assert_eq!(found[0].source_ids.len(), 54);
@@ -1005,7 +1016,7 @@ mod tests {
         // fragments cannot establish a regular dashed arrow by themselves.
         p.primitives.retain(|s| s.id != "source-15:paint:1");
         assert!(
-            detect(&p, &[], &[], &Options::default())
+            detect(&VectorPage::from_page(&p), &[], &[], &Options::default())
                 .unwrap()
                 .is_empty()
         );
@@ -1024,7 +1035,7 @@ mod tests {
                 end: Point::new(140., 70.),
             },
         });
-        let found = detect(&p, &[], &[], &Options::default()).unwrap();
+        let found = detect(&VectorPage::from_page(&p), &[], &[], &Options::default()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].tread_count, 13);
         assert!(found[0].polygon.iter().all(|p| p.y >= 80.));
@@ -1069,7 +1080,8 @@ mod tests {
             });
         }
         let mut work = MAX_WORK;
-        let sources = dashed_strokes(&p, &mut edges, 0.01, &mut work).unwrap();
+        let sources =
+            dashed_strokes(&VectorPage::from_page(&p), &mut edges, 0.01, &mut work).unwrap();
         assert_eq!(sources.len(), 2);
         assert!(sources.values().any(|parts| parts.len() == 4));
         assert!(sources.values().any(|parts| parts.len() == 3));

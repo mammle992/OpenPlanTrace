@@ -446,9 +446,13 @@ fn routing(page: &PageScan) -> Result<(), String> {
     Ok(())
 }
 
-pub fn check(page: &PageScan) -> Result<(), String> {
-    let s = &page.semantics;
+#[cfg(test)]
+fn check(page: &PageScan) -> Result<(), String> {
     let sources: Sources<'_> = page.primitives.iter().map(|p| (p.id.as_str(), p)).collect();
+    check_with_sources(page, &sources)
+}
+pub(crate) fn check_with_sources(page: &PageScan, sources: &Sources<'_>) -> Result<(), String> {
+    let s = &page.semantics;
     let mut region_ids = HashSet::new();
     let mut sheets = 0;
     for r in &s.regions {
@@ -475,7 +479,7 @@ pub fn check(page: &PageScan) -> Result<(), String> {
             )?;
         } else {
             require(
-                r.requires_review && references(&r.source_ids, &sources),
+                r.requires_review && references(&r.source_ids, sources),
                 "invalid region sources or review",
                 &r.id,
             )?;
@@ -501,14 +505,14 @@ pub fn check(page: &PageScan) -> Result<(), String> {
         }
     }
     require(sheets == 1, "expected one sheet region", "page")?;
-    dimensions(page, &sources)?;
-    grids(page, &sources)?;
+    dimensions(page, sources)?;
+    grids(page, sources)?;
     for f in &s.title_fields {
         require(
             f.requires_review
                 && !f.value.is_empty()
                 && !f.source_ids.is_empty()
-                && f.source_ids.iter().all(|id| is_text(id, &sources)),
+                && f.source_ids.iter().all(|id| is_text(id, sources)),
             "invalid title field",
             &f.value,
         )?;
@@ -645,6 +649,8 @@ mod tests {
             semantics,
             openings: vec![],
             window_panes: vec![],
+            pocket_glazing_observations: vec![],
+            frame_axis: vec![],
             nodes: vec![],
             edges: vec![],
             objects: vec![],

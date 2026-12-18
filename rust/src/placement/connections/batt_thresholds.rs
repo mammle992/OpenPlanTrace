@@ -10,8 +10,8 @@ use crate::placement::exterior_piers::{corners, overlaps};
 use crate::placement::insulation::MaterialTile;
 use std::collections::{HashMap, HashSet};
 
-const EVIDENCE: &str = "authored_batt_rough_opening_threshold_no_material";
-const MASKED_SEAM: &str = "source_bounded_partition_batt_seam_no_material";
+pub(super) const EVIDENCE: &str = "authored_batt_rough_opening_threshold_no_material";
+pub(super) const MASKED_SEAM: &str = "source_bounded_partition_batt_seam_no_material";
 const MAX_WORK: usize = 500_000;
 
 struct Stock<'a> {

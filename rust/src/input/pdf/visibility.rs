@@ -15,6 +15,38 @@ pub(super) enum NativeInk {
 }
 
 impl NativeInk {
+    /// An outline can preserve contrast without qualifying as a wall fill.
+    pub(super) fn panel_outline(self) -> bool {
+        self.dark_tint() || self.process_dark() || match self {
+            Self::Rgb(channels) => channels.map(f64::from_bits).iter().all(|v| *v <= 0.35),
+            Self::Gray([g]) => f64::from_bits(g) <= 0.35,
+            _ => false,
+        }
+    }
+    // Device CMYK is a contrast hint for independently supported sections.
+    // Keep calibrated inks and the earlier neutral-stock rules separate.
+    pub(super) fn process_dark(self) -> bool {
+        let Self::Cmyk(channels) = self else { return false };
+        let [c,m,y,k] = channels.map(f64::from_bits);
+        let [r,g,b] = [c,m,y].map(|v| (1.-v)*(1.-k));
+        r.max(g).max(b) <= 0.45 && 0.2126*r + 0.7152*g + 0.0722*b <= 0.20
+    }
+    pub(super) fn dark_tint(self) -> bool {
+        if let Self::Rgb(rgb) = self {
+            let [r, g, b] = rgb.map(f64::from_bits);
+            r.max(g).max(b) <= 0.45 && 0.2126 * r + 0.7152 * g + 0.0722 * b <= 0.25
+        } else {
+            self.dark()
+        }
+    }
+    pub(super) fn dark(self) -> bool {
+        match self {
+            Self::Gray([g]) => f64::from_bits(g) <= 0.25,
+            Self::Rgb([r, g, b]) => r == g && g == b && f64::from_bits(r) <= 0.25,
+            Self::Cmyk([0, 0, 0, k]) => f64::from_bits(k) >= 0.75,
+            _ => false,
+        }
+    }
     pub(super) fn from_operands(device: Device, operands: &[Object]) -> Option<Self> {
         fn components<const N: usize>(operands: &[Object]) -> Option<[u64; N]> {
             let values = numbers::<N>(operands)?;
@@ -29,6 +61,46 @@ impl NativeInk {
             Device::Cmyk => components(operands).map(Self::Cmyk),
         }
     }
+}
+
+#[test]
+fn panel_pens_preserve_contrast_but_do_not_upgrade_stock_or_whiteouts() {
+    let mid = NativeInk::Rgb([0.3f64.to_bits(); 3]);
+    assert!(mid.panel_outline());
+    assert!(!mid.dark_tint());
+    assert!(!NativeInk::Gray([0.8f64.to_bits()]).panel_outline());
+    assert!(!NativeInk::Rgb([1.0f64.to_bits(); 3]).panel_outline());
+    assert!(!NativeInk::Cmyk([0; 4]).panel_outline());
+    assert!(NativeInk::Cmyk([1.0f64.to_bits(); 4]).panel_outline());
+}
+
+/// Read only the fixed ICC header. An sRGB device description is a contrast
+/// hint for visible wall stock, never an exact color conversion.
+pub(super) fn stock_srgb(stream: &lopdf::Stream) -> bool {
+    use std::io::Read;
+    let d = &stream.dict;
+    if d.get(b"N").and_then(Object::as_i64).ok() != Some(3)
+        || d.has(b"Range")
+        || d.has(b"DecodeParms")
+        || (d.has(b"Alternate")
+            && d.get(b"Alternate").and_then(Object::as_name).ok() != Some(b"DeviceRGB"))
+        || stream.content.len() > 65536
+    {
+        return false;
+    }
+    let mut header = [0u8; 128];
+    let mut data = stream.content.as_slice();
+    let result = if !d.has(b"Filter") {
+        data.read_exact(&mut header)
+    } else if d.get(b"Filter").and_then(Object::as_name).ok() == Some(b"FlateDecode") {
+        flate2::read::ZlibDecoder::new(data).read_exact(&mut header)
+    } else {
+        return false;
+    };
+    result.is_ok()
+        && &header[16..20] == b"RGB "
+        && &header[36..40] == b"acsp"
+        && &header[52..56] == b"sRGB"
 }
 
 pub(super) type RectangularFills = VisibleFills<(String, Option<NativeInk>)>;
@@ -156,12 +228,12 @@ impl<T> VisibleFills<T> {
         self.paint_clipped_where(paths, graphics, even_odd, |id, _, _| obscures(id));
     }
 
-    fn paint_clipped_where(
+    pub(super) fn paint_clipped_where(
         &mut self,
         paths: &[Subpath],
         graphics: &Graphics,
         even_odd: bool,
-        obscures: impl Fn(&T, &[Point; 4], Option<&[Point; 4]>) -> bool,
+        obscures: impl FnMut(&T, &[Point; 4], Option<&[Point; 4]>) -> bool,
     ) {
         self.paint_where(
             paths,
@@ -183,7 +255,7 @@ impl<T> VisibleFills<T> {
         paths: &[Subpath],
         clip: Option<Rect>,
         even_odd: bool,
-        obscures: impl Fn(&T, &[Point; 4], Option<&[Point; 4]>) -> bool,
+        mut obscures: impl FnMut(&T, &[Point; 4], Option<&[Point; 4]>) -> bool,
         clip_work: usize,
         may_clip: impl Fn(&[Point; 4]) -> bool,
     ) {
@@ -330,10 +402,19 @@ impl<T> VisibleFills<T> {
     where
         T: Ord,
     {
+        self.into_sorted_ids(std::convert::identity)
+    }
+
+    pub(super) fn into_sorted_ids<U: Ord>(self, project: impl FnMut(T) -> U) -> Vec<U> {
         if self.budget == 0 {
             return Vec::new();
         }
-        let mut ids: Vec<_> = self.fills.into_iter().filter_map(|f| f.id).collect();
+        let mut ids: Vec<_> = self
+            .fills
+            .into_iter()
+            .filter_map(|f| f.id)
+            .map(project)
+            .collect();
         ids.sort_unstable();
         ids
     }
@@ -393,7 +474,7 @@ pub(super) fn exterior_footprint(path: &Subpath) -> Option<ExactFootprint> {
         .then_some(ExactFootprint::Stock(ring))
 }
 
-fn convex_overlap(a: &[Point], b: &[Point]) -> bool {
+pub(super) fn convex_overlap(a: &[Point], b: &[Point]) -> bool {
     // A shared edge has zero interior overlap even if both bounding
     // rectangles intersect. Test both sets of actual edge normals.
     let origin = a[0];

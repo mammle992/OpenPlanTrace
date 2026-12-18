@@ -1,33 +1,57 @@
+mod apertures;
 mod bearing_junctions;
+pub(crate) mod composite_portals;
+mod frame_contacts;
 mod graph;
+pub(crate) mod insulated_returns;
+mod net_areas;
+mod rooms;
 use super::wall_coverage;
 use crate::{
     input::white_nested::Receipt,
     model::{Opening, PageScan, Wall},
     placement::{
         WallDecision, WallReason, WallStatus, cavity_material,
-        connections::{ConnectionKind, FRAMED_DOOR_THRESHOLD, STEPPED_APERTURE_THRESHOLD},
+        connections::{
+            CORNER_GLAZING_THRESHOLD, ConnectionKind, FRAMED_DOOR_THRESHOLD,
+            STEPPED_APERTURE_THRESHOLD,
+        },
         finish_attachments, wall_layers,
     },
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Projection {
+    Complete,
+    MaterialOnly,
+}
+
 pub(super) fn overlays(page: &PageScan) -> Value {
     let view = crate::placement::effective_page(page);
-    overlays_with_joints(&view, &crate::placement::corner_joints(&view))
+    let mut joints = crate::placement::corner_joints(&view);
+    joints.extend(crate::placement::native_sections::turn_joints(&view));
+    overlays_with_joints(&view, &joints)
 }
 
 fn overlays_with_joints(
     page: &PageScan,
     measured: &[crate::placement::stroked::CornerJoint],
 ) -> Value {
-    let joints: Vec<_> = measured
+    json!({"cornerJunctions": corner_records(page.page_number, measured), "exteriorEnclosures": page.exterior_enclosures.as_deref().unwrap_or_default()})
+}
+
+fn corner_records(
+    page_number: u32,
+    measured: &[crate::placement::stroked::CornerJoint],
+) -> Vec<Value> {
+    measured
         .iter()
         .enumerate()
         .map(|(i, j)| {
             let mut record = json!({
-                "id": format!("p{}:corner:{}", page.page_number, i + 1),
+                "id": format!("p{}:corner:{}", page_number, i + 1),
                 "wallIds": j.wall_ids, "sourceIds": j.source_ids,
                 "polygon": j.polygon, "requiresReview": false
             });
@@ -35,15 +59,21 @@ fn overlays_with_joints(
                 record["polygon"] = json!([]);
                 record["position"] = json!((j.polygon[0] + j.polygon[2]) * 0.5);
                 record["materialAdded"] = json!(false);
-                record["evidence"] = json!("MeasuredBodyOverlap");
+                record["evidence"] =
+                    json!(
+                        if j.wall_ids.iter().all(|s| s.starts_with("native-section:")) {
+                            "VisibleInsulationTurn"
+                        } else {
+                            "MeasuredBodyOverlap"
+                        }
+                    );
                 if let Some(points) = j.contact_points {
                     record["axisPoints"] = json!(points);
                 }
             }
             record
         })
-        .collect();
-    json!({"cornerJunctions": joints, "exteriorEnclosures": page.exterior_enclosures.as_deref().unwrap_or_default()})
+        .collect()
 }
 
 pub(super) fn legacy_page(page: &PageScan) -> Value {
@@ -113,20 +143,40 @@ fn white_facings(
 
 pub(super) fn page(
     page: &PageScan,
+    projection: Projection,
     with_enclosures: bool,
     with_source_finishes: bool,
     with_cavity_material: bool,
     with_bearing_junction_material: bool,
     with_white_mitres: bool,
+    final_geometry: bool,
+    painted_contacts: bool,
+    structural_recovery: bool,
+    extended_apertures: bool,
+    connected_cores: bool,
+    structural_contacts: bool,
+    adaptive: bool,
+    verified_contacts: bool,
+    native_contacts: bool,
+    closure_contacts: bool,
+    v70: bool,
+    v72: bool,
 ) -> Value {
+    let complete = projection == Projection::Complete;
+    let mut profile = crate::stage_profile::scope("placement_export_effective_page");
     let observed = page;
     let view = crate::placement::effective_page(page);
     let page = &*view;
-    let joints = if with_enclosures {
+    profile.next("placement_export_corner_material");
+    let mut joints = if with_enclosures {
         crate::placement::corner_joints(page)
     } else {
         vec![]
     };
+    if adaptive {
+        joints.extend(crate::placement::native_sections::turn_joints(page));
+    }
+    profile.next("placement_export_layer_inventory");
     let decisions: HashMap<_, _> = page
         .placement_decisions
         .iter()
@@ -142,7 +192,7 @@ pub(super) fn page(
     let mut ready_ids = Vec::new();
     let mut review_ids = Vec::new();
     let mut evidence_ids = Vec::new();
-    let mut walls = Vec::with_capacity(page.walls.len());
+    let mut walls = Vec::with_capacity(if complete { page.walls.len() } else { 0 });
     let mut barriers = Vec::new();
     let mut layers: HashMap<&str, Vec<_>> = HashMap::new();
     for layer in wall_layers::layers(page) {
@@ -153,6 +203,7 @@ pub(super) fn page(
     if with_source_finishes {
         occupied.extend(joints.iter().filter(|j| j.adds_material).map(|j| j.polygon));
     }
+    profile.next("placement_export_layer_contacts");
     for junction in wall_layers::contacts(page) {
         if with_source_finishes {
             occupied.push(junction.outline);
@@ -166,6 +217,7 @@ pub(super) fn page(
                 "sourceIds": junction.source_ids,
             }));
     }
+    profile.next("placement_export_coextensive_material");
     let coextensive = cavity_material::coextensive::assemblies(page);
     for a in &coextensive {
         for &(id, outline) in &a.cap_cells {
@@ -177,6 +229,7 @@ pub(super) fn page(
             }));
         }
     }
+    profile.next("placement_export_white_mitres");
     if with_white_mitres {
         for mitre in crate::placement::white_mitres::placements(page, &occupied) {
             occupied.push(mitre.outline);
@@ -199,11 +252,14 @@ pub(super) fn page(
                 .and_modify(|entry| *entry = None)
                 .or_insert(Some(frame));
         }
+        profile.next("placement_export_finish_attachments");
         let mut finishes = finish_attachments::attachments(page, &occupied);
         if with_cavity_material {
+            profile.next("placement_export_cavity_material");
             occupied.extend(finishes.iter().map(|finish| finish.outline));
             finishes.extend(cavity_material::attachments(page, &occupied));
         }
+        profile.next("placement_export_finish_records");
         for finish in finishes {
             source_finishes
                 .entry(finish.owner_id)
@@ -243,6 +299,7 @@ pub(super) fn page(
                 }));
             }
         }
+        profile.next("placement_export_exterior_lining");
         for a in cavity_material::exterior_lining::linings(page) {
             for ((source, outline), id) in a.materials.into_iter().zip([a.leaf, a.owner]) {
                 source_finishes.entry(a.owner).or_default().push(json!({
@@ -254,10 +311,18 @@ pub(super) fn page(
             }
         }
     }
+    profile.next("placement_export_wall_records");
     for (wall, original) in page.walls.iter().zip(&observed.walls) {
         let id = wall.id.as_str();
         let decision = decisions.get(id).copied();
-        let (intervals, spans) = wall_coverage(wall, hosted.get(id).into_iter().flatten().copied());
+        // Review/evidence wall rows are absent from material presentation. Their
+        // cuts cannot contribute a barrier; ready walls take the identical path.
+        let (intervals, spans) =
+            if complete || decision.is_some_and(|d| d.status == WallStatus::Ready) {
+                wall_coverage(wall, hosted.get(id).into_iter().flatten().copied())
+            } else {
+                (Vec::new(), Vec::new())
+            };
         match decision.map(|d| &d.status) {
             Some(WallStatus::Ready) => {
                 ready_ids.push(id);
@@ -267,6 +332,10 @@ pub(super) fn page(
                             d.reason,
                             WallReason::SourceBoundedRasterCourse
                                 | WallReason::SourceBoundedOverheadGateStock
+                                | WallReason::SourceBoundedGroupedFrame
+                                | WallReason::SourceBoundedSlidingFrame
+                                | WallReason::SourceBoundedInsulatedPartition
+                                | WallReason::SourceBoundedMeasuredFlank
                         )
                     })
                     .and_then(|d| d.placement_extent.as_ref())
@@ -302,27 +371,31 @@ pub(super) fn page(
                     shapes.extend(facings);
                 }
                 if !shapes.is_empty() {
-                    barrier["materialLayers"] = json!(shapes);
+                    barrier["materialLayers"] = Value::Array(shapes);
                 }
-                if let Some(junctions) = junction_material.get(id) {
-                    barrier["junctionMaterial"] = json!(junctions);
+                if let Some(junctions) = junction_material.remove(id) {
+                    barrier["junctionMaterial"] = Value::Array(junctions);
                 }
                 barriers.push(barrier);
             }
-            Some(WallStatus::EvidenceOnly) => evidence_ids.push(id),
-            Some(WallStatus::Review) | None => review_ids.push(id),
+            Some(WallStatus::EvidenceOnly) if complete => evidence_ids.push(id),
+            Some(WallStatus::Review) | None if complete => review_ids.push(id),
+            _ => {}
         }
-        let mut row = json!({
-            "wallId": id, "centerLine": {"start": wall.start, "end": wall.end},
-            "curve": wall.curve, "body": wall.body, "thickness": wall.thickness, "thicknessKnown": wall.thickness > 0.,
-            "sourceIds": wall.source_ids, "openingIntervals": intervals, "spans": spans, "decision": decision
-        });
-        if wall.start != original.start || wall.end != original.end {
-            row["observedCenterLine"] = json!({"start":original.start,"end":original.end});
+        if complete {
+            let mut row = json!({
+                "wallId": id, "centerLine": {"start": wall.start, "end": wall.end},
+                "curve": wall.curve, "body": wall.body, "thickness": wall.thickness, "thicknessKnown": wall.thickness > 0.,
+                "sourceIds": wall.source_ids, "openingIntervals": intervals, "spans": spans, "decision": decision
+            });
+            if wall.start != original.start || wall.end != original.end {
+                row["observedCenterLine"] = json!({"start":original.start,"end":original.end});
+            }
+            walls.push(row);
         }
-        walls.push(row);
     }
 
+    profile.next("placement_export_opening_records");
     let ready: HashSet<_> = ready_ids.iter().copied().collect();
     let mut derived_hosts: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut stepped_openings = HashSet::new();
@@ -334,7 +407,10 @@ pub(super) fn page(
             .map(|n| (n.id.as_str(), n.position))
             .collect();
         for edge in &graph.edges {
-            let stepped = edge.evidence == STEPPED_APERTURE_THRESHOLD;
+            let stepped = matches!(
+                edge.evidence.as_str(),
+                STEPPED_APERTURE_THRESHOLD | CORNER_GLAZING_THRESHOLD
+            );
             if edge.kind != ConnectionKind::DoorThreshold
                 && !(stepped && edge.kind == ConnectionKind::WindowThreshold)
             {
@@ -364,12 +440,20 @@ pub(super) fn page(
             }
         }
     }
-    let openings: Vec<_> = page
+    let mut openings: Vec<_> = page
         .openings
         .iter()
         .map(|o| {
             let mut row = json!(o);
-            if o.evidence == crate::model::OpeningEvidence::AuthoredShortSwingDoor {
+            if matches!(
+                o.evidence,
+                crate::model::OpeningEvidence::AuthoredShortSwingDoor
+                    | crate::model::OpeningEvidence::CompositeJambSwing
+                    | crate::model::OpeningEvidence::RasterPixelSwing
+                    | crate::model::OpeningEvidence::RasterCasedWindow
+                    | crate::model::OpeningEvidence::CappedLayeredSwing
+                    | crate::model::OpeningEvidence::CappedBypassDoor
+            ) {
                 row["placementHostWallIds"] = json!([]);
                 return row;
             }
@@ -394,21 +478,142 @@ pub(super) fn page(
             row
         })
         .collect();
+    profile.next("placement_export_bearing_material");
     if with_bearing_junction_material {
         bearing_junctions::append(page, &mut barriers, &joints);
     }
+    let mut insulated_passages = Vec::new();
+    if final_geometry {
+        profile.next("placement_export_stock_thresholds");
+        apertures::attach(
+            page,
+            &barriers,
+            &joints,
+            &mut openings,
+            structural_recovery,
+            extended_apertures,
+        );
+        if extended_apertures {
+            crate::placement::grouped_hosts::short::attach(page, &barriers, &mut openings);
+        }
+        if connected_cores {
+            crate::placement::slider::attach(page, &barriers, &mut openings);
+            insulated_passages = insulated_returns::attach(
+                page,
+                &barriers,
+                &joints,
+                &mut openings,
+                structural_contacts,
+            );
+        }
+    }
+    if final_geometry && !page.frame_axis.is_empty() {
+        insulated_passages.extend(crate::placement::frame_axis::attach(
+            page,
+            &barriers,
+            &mut openings,
+            verified_contacts,
+        ));
+    }
+    if native_contacts {
+        insulated_passages.extend(frame_contacts::attach(
+            page,
+            closure_contacts,
+            v70,
+            &barriers,
+            &joints,
+            &mut openings,
+        ));
+    }
+    if closure_contacts {
+        insulated_passages.extend(composite_portals::attach(
+            page,
+            &barriers,
+            &joints,
+            &mut openings,
+        ));
+    }
+    if verified_contacts && complete {
+        for o in page
+            .openings
+            .iter()
+            .filter(|o| crate::placement::pixel_glazing::is_glazing(o))
+        {
+            if let [a, b] = o.host_wall_ids.as_slice() {
+                insulated_passages.push(insulated_returns::Passage {
+                    id: &o.id,
+                    hosts: [a, b],
+                    ends: [o.start, o.end],
+                });
+            }
+        }
+    }
+    profile.next("placement_export_graph_and_packet");
+    if !complete {
+        // The material consumer reads only these fields. Geometry, source
+        // finishes, bearing material and opening thresholds above are shared
+        // with the complete placement projection, without a second algorithm.
+        let mut packet = json!({"pageNumber": page.page_number});
+        packet["barriers"] = Value::Array(barriers);
+        packet["openings"] = Value::Array(openings);
+        if with_enclosures {
+            packet["cornerJunctions"] = Value::Array(corner_records(page.page_number, &joints));
+        }
+        return packet;
+    }
+    let graph = if final_geometry {
+        graph::measured_with_returns(
+            page,
+            &ready,
+            &joints,
+            &hosted,
+            painted_contacts,
+            structural_recovery,
+            extended_apertures,
+            connected_cores,
+            &insulated_passages,
+            structural_contacts,
+            verified_contacts,
+            native_contacts,
+            closure_contacts,
+            v70,
+            v72,
+        )
+    } else {
+        graph::selected(page, &ready, &decisions, &joints)
+    };
     let mut packet = json!({
         "pageNumber": page.page_number, "width": page.width, "height": page.height,
         "unitsToMillimeters": page.units_to_millimeters, "scaleSource": page.scale_source,
-        "walls": walls, "wallSets": {"readyWallIds": ready_ids, "reviewWallIds": review_ids, "evidenceOnlyWallIds": evidence_ids},
-        "barriers": barriers, "wallGraph": graph::selected(page, &ready, &decisions, &joints), "openings": openings,
+        "wallSets": {"readyWallIds": ready_ids, "reviewWallIds": review_ids, "evidenceOnlyWallIds": evidence_ids},
         "roomConnections": page.room_connections, "rooms": page.rooms, "objects": page.objects,
         "objectGroups": page.object_groups, "readyForUnattendedPlacement": false
     });
+    if final_geometry {
+        profile.next("placement_export_room_reconstruction");
+        packet["placementRoomReconstruction"] = if structural_recovery {
+            rooms::reconstruct_current(page, &graph, &openings, closure_contacts, v70)
+        } else {
+            rooms::reconstruct(page, &graph, &openings)
+        };
+    }
+    if connected_cores {
+        profile.next("placement_export_source_floor_areas");
+        net_areas::attach(
+            page,
+            &mut packet["placementRoomReconstruction"],
+            &barriers,
+            structural_contacts,
+        );
+    }
+    packet["wallGraph"] = graph;
+    packet["walls"] = Value::Array(walls);
+    packet["barriers"] = Value::Array(barriers);
+    packet["openings"] = Value::Array(openings);
     if with_enclosures {
-        let overlay = overlays_with_joints(page, &joints);
-        packet["cornerJunctions"] = overlay["cornerJunctions"].clone();
-        packet["exteriorEnclosures"] = overlay["exteriorEnclosures"].clone();
+        packet["cornerJunctions"] = Value::Array(corner_records(page.page_number, &joints));
+        packet["exteriorEnclosures"] =
+            json!(page.exterior_enclosures.as_deref().unwrap_or_default());
     }
     if let Some(connections) = &page.exterior_connections {
         packet["exteriorConnections"] = json!(connections);
@@ -433,6 +638,10 @@ pub(super) fn page(
         if !tiles.is_empty() {
             packet["materialTiles"] = json!(tiles);
         }
+    }
+    if verified_contacts {
+        graph::perimeter::attach(&mut packet, v70);
+        rooms::shafts::attach(page, &mut packet);
     }
     packet
 }

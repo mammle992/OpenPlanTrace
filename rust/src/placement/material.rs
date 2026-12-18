@@ -90,17 +90,7 @@ pub(super) struct WallSource<'a> {
 
 pub(super) type Sources<'a> = HashMap<&'a str, WallSource<'a>>;
 
-pub(super) fn wall_name(name: &str) -> (bool, bool) {
-    let named = crate::layers::is_named_wall(name);
-    let exclusive = named
-        && name.split(|c: char| !c.is_alphanumeric()).all(|token| {
-            matches!(
-                crate::model::layer_kind(Some(token)),
-                LayerKind::Wall | LayerKind::Unknown
-            )
-        });
-    (named, exclusive)
-}
+pub(super) use crate::layers::wall_name_roles as wall_name;
 
 pub(super) fn sources(page: &PageScan) -> Sources<'_> {
     let needed: HashSet<_> = page

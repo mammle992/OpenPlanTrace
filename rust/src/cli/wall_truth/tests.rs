@@ -46,7 +46,41 @@ fn signed_not_wall_bounds_and_one_to_one_importance_win() {
     assert_eq!(r["misses"][0]["truthId"], "t2");
     assert_eq!(r["falsePositives"][0]["wallRunId"], "w2");
     assert_eq!(r["notWallViolations"][0]["truthId"], "excluded-line");
-    assert_eq!(r["notWallViolations"][1]["overlapRatio"], 0.76);
+    assert_eq!(r["notWallViolations"][1]["overlapRatio"], 0.75);
+}
+
+#[test]
+fn forbidden_box_uses_exact_length_under_translation_and_rotation() {
+    for x in [0., 0.1, 6.25, 24.9, 25.] {
+        let mut t = truth();
+        t["entries"].as_array_mut().unwrap().push(
+            json!({"id":"clear","pageNumber":1,"labelKind":"NotWall","bounds":{"x":x,"y":29.,"width":75.,"height":2.}}));
+        let r = report(&t, &native());
+        assert_eq!(r["notWallViolations"][0]["overlapRatio"], 0.75);
+        t["entries"][2]["bounds"]["width"] = json!(74.999);
+        assert_eq!(report(&t, &native())["notWallViolations"], json!([]));
+    }
+    let line: Line =
+        serde_json::from_value(json!({"start":{"x":10.,"y":10.},"end":{"x":0.,"y":0.}})).unwrap();
+    assert!((line_in_box(line, [2., 1., 5., 6.]) - 0.5).abs() < 1e-12);
+    assert_eq!(line_in_box(line, [5., 0., 5., 5.]), 0.);
+}
+
+#[test]
+fn clipped_arc_integrates_clockwise_wraps_and_excludes_tangencies() {
+    use openplantrace_rs::model::Point;
+    use std::f64::consts::{PI, TAU};
+    for sweep in [PI, -PI, TAU, -TAU, 3. * PI] {
+        let arc = ArcGeometry {
+            center: Point::new(0., 0.),
+            radius: 1.,
+            start_angle: TAU,
+            sweep,
+        };
+        assert!((arc_in_box(arc, [0., -1., 1., 2.]) - 0.5).abs() < 1e-12);
+        assert_eq!(arc_in_box(arc, [1., -1., 1., 2.]), 0.);
+        assert!((arc_in_box(arc, [-1., -0.5, 2., 1.]) - 1. / 3.).abs() < 1e-12);
+    }
 }
 #[test]
 fn unverified_native_frame_and_document_fail_their_individual_gates() {

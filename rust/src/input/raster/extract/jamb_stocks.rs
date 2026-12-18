@@ -5,7 +5,7 @@ use super::{
     residual_hatch::Pixels,
 };
 use crate::{
-    input::raster::{PdfInput, PdfRoute, RasterHingedDoorReceipt, RasterJambStockReceipt},
+    input::raster::{PdfInput, RasterHingedDoorReceipt, RasterJambStockReceipt},
     model::{Point, Primitive, Shape},
 };
 
@@ -484,7 +484,9 @@ fn collect_bounded(
                     }
                     continue;
                 }
-                let patch = p.capture(f.patch()?)?;
+                let Some(patch) = p.capture(f.patch()?) else {
+                    continue;
+                };
                 chosen = Some(RasterJambStockReceipt {
                     door_index,
                     at_high_end,
@@ -546,8 +548,7 @@ pub(crate) fn verified_jamb_stocks(
     if records.is_empty() {
         return Ok(vec![]);
     }
-    if info.route != PdfRoute::Raster
-        || info.analysis_revision != 1
+    if !info.allows_raster_recovery()
         || info.threshold != THRESHOLD
         || records.len() > MAX_POSTS
         || info.render_width == 0

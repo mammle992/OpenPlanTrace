@@ -60,6 +60,25 @@ fn page(primitives: Vec<Primitive>) -> Page {
 fn scan(items: Vec<Primitive>) -> Vec<Wall> {
     detect(&page(items), &Options::default()).unwrap()
 }
+#[test]
+fn filtered_detection_matches_retained_page_and_source_ids() {
+    let mut drawing = page(vec![
+        line("detail", None, p(100., 102.), p(500., 102.)),
+        line("inner", None, p(100., 110.), p(500., 110.)),
+        line("detail", None, p(100., 109.), p(500., 109.)),
+        line("outer", None, p(500., 100.), p(100., 100.)),
+        line("repaint", None, p(100., 100.), p(500., 100.)),
+        arc("inner-arc", p(200., 300.), 90., 0., PI),
+        arc("detail", p(200., 300.), 94., 0., PI),
+        arc("outer-arc", p(200., 300.), 100., 0., PI),
+    ]);
+    let keep = |p: &Primitive| p.id != "detail";
+    let options = Options::default();
+    let filtered = detect_filtered(&drawing, &options, keep).unwrap();
+    drawing.primitives.retain(keep);
+    assert!(!filtered.is_empty());
+    assert_eq!(filtered, detect(&drawing, &options).unwrap());
+}
 fn close(actual: f64, expected: f64) {
     assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
 }

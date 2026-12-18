@@ -248,6 +248,8 @@ fn fixture() -> Scan {
         withheld_walls: Some(vec![]),
         openings: vec![door],
         window_panes: vec![],
+        pocket_glazing_observations: vec![],
+        frame_axis: vec![],
         nodes: graph.nodes,
         edges: graph.edges,
         rooms: graph.rooms,

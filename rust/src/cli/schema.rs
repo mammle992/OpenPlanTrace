@@ -1,5 +1,4 @@
 use std::{
-    fs,
     io::{self, Write},
     path::Path,
 };
@@ -122,10 +121,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     let name = name.ok_or("supply a schema name")?;
     let bytes = published(name).ok_or_else(|| format!("unknown published schema: {name}"))?;
     if let Some(path) = output {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(path, bytes).map_err(|e| e.to_string())
+        super::batch::write_report(path, bytes)
     } else {
         io::stdout()
             .lock()

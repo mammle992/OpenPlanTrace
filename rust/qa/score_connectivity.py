@@ -237,6 +237,28 @@ def _opening_candidate(mark, a, b):
     return errors, alignment >= ALIGNMENT and max(errors) <= tolerance
 
 
+def _corresponds(observation, a, b, mark):
+    """Bind a native leaf or inner frame to this rough aperture.
+
+    Native geometry may be reversed, inset and offset to the other wall
+    face. This is an identity check, separate from the measured jamb test.
+    """
+    if "start" not in observation or "end" not in observation:
+        return False
+    p, q = _point(observation["start"]), _point(observation["end"])
+    axis = _unit(a, b)
+    if dist(p, q) <= EPS or abs(_dot(axis, _unit(p, q))) < ALIGNMENT:
+        return False
+    _, _, _, tolerance, low, high, _ = mark
+    # A narrow guard describes clearance, not the full host wall. Allow
+    # a face offset of one audited lane width, while rejecting remote cuts.
+    if max(abs(_cross(axis, _minus(x, a))) for x in (p, q)) > max(high-low, tolerance) + EPS:
+        return False
+    lo, hi = sorted(_dot(axis, _minus(x, a)) for x in (p, q))
+    overlap = min(hi, dist(a, b)) - max(lo, 0.)
+    return overlap + EPS >= .5 * max(hi-lo, dist(a, b))
+
+
 def _thresholds(marks, edges, points, false_connection, observed):
     guards = {key: _guard(mark) for key, mark in marks.items()}
     decoded = {key: _opening(mark, guards[key]) for key, mark in marks.items() if "start" in mark}
@@ -280,14 +302,20 @@ def _thresholds(marks, edges, points, false_connection, observed):
         reason = None
         if _material(edge):
             reason = "threshold_adds_or_contributes_material"
-        elif len(set(edge.get("openingIds", ()))) != 1:
+        elif len(edge.get("openingIds", ())) != 1:
             reason = "threshold_missing_unique_opening"
-        elif observed is not None and not observed.intersection(edge["openingIds"]):
+        elif observed is not None and edge["openingIds"][0] not in observed:
             reason = "threshold_missing_native_opening"
         elif best is None:
             reason = "wrong_threshold_type" if edge["kind"] != marks[key]["kind"] + "Threshold" else "threshold_misses_jamb"
         elif len(valid) > 1:
             reason = "ambiguous_threshold"
+        elif observed is not None:
+            native = observed[edge["openingIds"][0]]
+            if native.get("kind") != marks[key]["kind"]:
+                reason = "threshold_native_type_mismatch"
+            elif not _corresponds(native, a, b, decoded[key]):
+                reason = "threshold_native_geometry_mismatch"
         if reason:
             issues[key].append(eid)
             blocked_edge_ids.add(eid)
@@ -563,7 +591,8 @@ def score_connectivity(graph, *, joins=(), perimeters=(), openings=(), opening_o
             row["ringId"] = ring_id
         false.append(row)
 
-    observed = None if opening_observations is None else {row["id"] for row in opening_observations}
+    observed = (None if opening_observations is None
+                else _stable_rows(opening_observations, "native opening"))
     thresholds, matched, bad, unscored = _thresholds(openings, edges, points, note, observed)
     observed_joins = {key: _join(mark, edges, points, bad, note) for key, mark in joins.items()}
     observed_perimeters = {key: _perimeter(mark, rings, nodes, edges, points, matched, bad, thresholds, note)

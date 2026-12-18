@@ -9,6 +9,55 @@ use std::collections::HashMap;
 mod inboard;
 pub(crate) use inboard::contacts;
 
+/// A separately painted opaque seam and a drawn cap establish incidence
+/// only. Require exact return strokes, the receiving face and both slopes
+/// of the same insulation lattice across at least 80% of the cap width.
+pub(crate) fn lined_cap_contact<'a>(
+    page: &'a PageScan,
+    cap: &Wall,
+    tile: &MaterialTile,
+    lining_layer: &str,
+) -> Option<Vec<&'a str>> {
+    let frame = Frame::new(cap)?;
+    let offset = Point::new(-frame.axis.y, frame.axis.x) * frame.half;
+    let [a, b] = [cap.start, cap.end];
+    let rails = inboard::outline_rails(
+        page,
+        lining_layer,
+        [a + offset, b + offset, b - offset, a - offset],
+        roundoff(cap),
+    )?;
+    let mut proof = inboard::matched_batt(page, tile, &frame, 1.6)?;
+    proof.extend(rails);
+    Some(proof)
+}
+
+/// Independent, matching continuation of both authored batt patterns
+/// across a proposed graph contact. This is evidence only, never a solid.
+pub(crate) fn partition_batt_contact<'a>(
+    page: &'a PageScan,
+    span: &Wall,
+    tiles: [&MaterialTile; 2],
+) -> Option<Vec<&'a str>> {
+    let [a, b] = tiles;
+    let strokes = single_partition_batt(page, span, a)?;
+    (strokes == single_partition_batt(page, span, b)?).then_some(strokes)
+}
+pub(crate) fn single_partition_batt<'a>(
+    page: &'a PageScan,
+    span: &Wall,
+    tile: &MaterialTile,
+) -> Option<Vec<&'a str>> {
+    let frame = Frame::new(span)?;
+    if page
+        .opening_evidence()
+        .any(|o| overlap::aperture_crosses(span, o))
+    {
+        return None;
+    }
+    inboard::continuing_batt(page, tile, &frame)
+}
+
 pub(crate) struct WallLayer<'a> {
     pub owner_id: &'a str,
     pub wall: &'a Wall,

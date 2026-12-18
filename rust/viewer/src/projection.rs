@@ -20,7 +20,17 @@ fn bounds(points: &[Point]) -> Value {
     json!({"x":low.x,"y":low.y,"width":high.x-low.x,"height":high.y-low.y})
 }
 
-pub fn view(scan: &Scan, name: &str) -> Value {
+pub fn view(scan: &Scan, name: &str) -> Result<Value, String> {
+    // Observation hosts can be evidence-only. For scans with final placement
+    // geometry use the same rough openings as the review SVG and download.
+    let measured = if openplantrace_rs::model::native_scan_revision(&scan.schema_version)
+        .is_some_and(|v| v >= 57)
+        && scan.pages.iter().any(|p| !p.openings.is_empty())
+    {
+        Some(openplantrace_rs::export::material_view::project(scan)?)
+    } else {
+        None
+    };
     let mut predictions = HashMap::new();
     if let Some(model) = &scan.visual_classification {
         for entry in model.predictions.iter().filter(|p| p.accepted) {
@@ -68,7 +78,7 @@ pub fn view(scan: &Scan, name: &str) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    for p in &scan.pages {
+    for (page_index, p) in scan.pages.iter().enumerate() {
         let n = p.page_number;
         messages.extend(p.warnings.iter().map(|w| {
             json!({
@@ -126,57 +136,9 @@ pub fn view(scan: &Scan, name: &str) -> Value {
             groups.push(row);
         }
         let mut page = json!({"number":n,"pageNumber":n,"width":p.width,"height":p.height,"bounds":{"x":0.,"y":0.,"width":p.width,"height":p.height},"unitsToMillimeters":p.units_to_millimeters});
-        if matches!(
-            scan.schema_version.as_str(),
-            "openplantrace.rust.scan.v8"
-                | "openplantrace.rust.scan.v9"
-                | "openplantrace.rust.scan.v10"
-                | "openplantrace.rust.scan.v11"
-                | "openplantrace.rust.scan.v12"
-                | "openplantrace.rust.scan.v13"
-                | "openplantrace.rust.scan.v14"
-                | "openplantrace.rust.scan.v15"
-                | "openplantrace.rust.scan.v16"
-                | "openplantrace.rust.scan.v17"
-                | "openplantrace.rust.scan.v18"
-                | "openplantrace.rust.scan.v19"
-                | "openplantrace.rust.scan.v20"
-                | "openplantrace.rust.scan.v21"
-                | "openplantrace.rust.scan.v22"
-                | "openplantrace.rust.scan.v23"
-                | "openplantrace.rust.scan.v24"
-                | "openplantrace.rust.scan.v25"
-                | "openplantrace.rust.scan.v26"
-                | "openplantrace.rust.scan.v27"
-                | "openplantrace.rust.scan.v28"
-                | "openplantrace.rust.scan.v29"
-                | "openplantrace.rust.scan.v30"
-                | "openplantrace.rust.scan.v31"
-                | "openplantrace.rust.scan.v32"
-                | "openplantrace.rust.scan.v33"
-                | "openplantrace.rust.scan.v34"
-                | "openplantrace.rust.scan.v35"
-                | "openplantrace.rust.scan.v36"
-                | "openplantrace.rust.scan.v37"
-                | "openplantrace.rust.scan.v38"
-                | "openplantrace.rust.scan.v39"
-                | "openplantrace.rust.scan.v40"
-                | "openplantrace.rust.scan.v41"
-                | "openplantrace.rust.scan.v42"
-                | "openplantrace.rust.scan.v43"
-                | "openplantrace.rust.scan.v44"
-                | "openplantrace.rust.scan.v45"
-                | "openplantrace.rust.scan.v46"
-                | "openplantrace.rust.scan.v47"
-                | "openplantrace.rust.scan.v48"
-                | "openplantrace.rust.scan.v49"
-                | "openplantrace.rust.scan.v50"
-                | "openplantrace.rust.scan.v51"
-                | "openplantrace.rust.scan.v52"
-                | "openplantrace.rust.scan.v53"
-                | "openplantrace.rust.scan.v54"
-                | "openplantrace.rust.scan.v55"
-        ) {
+        if openplantrace_rs::model::native_scan_revision(&scan.schema_version)
+            .is_some_and(|v| v >= 8)
+        {
             if let Value::Object(fields) = openplantrace_rs::export::placement_overlays(p) {
                 page.as_object_mut().unwrap().extend(fields);
             }
@@ -210,21 +172,34 @@ pub fn view(scan: &Scan, name: &str) -> Value {
             rooms.push(json!({"id":r.id,"pageNumber":n,"label":r.label,"area":r.area,"bounds":bounds(&r.polygon),
             "boundary":r.polygon,"wallIds":r.wall_ids,"requiresReview":r.requires_review}));
         }
-        for o in &p.openings {
-            let ready_hosts = p.placement_decisions.as_ref().map(|_| {
-                o.host_wall_ids
-                    .iter()
-                    .filter(|id| {
-                        decisions.get(id.as_str()).is_some_and(|d| {
-                            d.status == openplantrace_rs::placement::WallStatus::Ready
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            });
+        for (index, o) in p.openings.iter().enumerate() {
             let mut row = json!({"id":o.id,"pageNumber":n,"type":o.kind,"operation":o.operation,"hinge":o.hinge,
             "centerLine":{"start":o.start,"end":o.end},"bounds":bounds(&[o.start,o.end]),"hostWallId":o.host_wall_id,
-                "hostWallIds":o.host_wall_ids,"placementHostWallIds":ready_hosts,"swingObservations":o.swing_observations,
+                "hostWallIds":o.host_wall_ids,"swingObservations":o.swing_observations,
             "sourcePrimitiveIds":o.source_ids,"sourceLayers":names(&o.source_ids),"requiresReview":o.requires_review});
+            if let Some(view) = &measured {
+                let opening = view.pages[page_index]
+                    .openings
+                    .get(index)
+                    .filter(|v| v.id == o.id)
+                    .ok_or("placement opening inventory differs from scan")?;
+                row["placementHostWallIds"] = json!(opening.placement_host_wall_ids);
+                if let Some(cut) = &opening.placement_threshold {
+                    row["placementThreshold"] = json!(cut);
+                }
+            } else {
+                let ready_hosts = p.placement_decisions.as_ref().map(|_| {
+                    o.host_wall_ids
+                        .iter()
+                        .filter(|id| {
+                            decisions.get(id.as_str()).is_some_and(|d| {
+                                d.status == openplantrace_rs::placement::WallStatus::Ready
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                row["placementHostWallIds"] = json!(ready_hosts);
+            }
             if let Some(proof) = &o.physical_jambs {
                 row["physicalJambs"] = json!(proof);
             }
@@ -307,8 +282,10 @@ pub fn view(scan: &Scan, name: &str) -> Value {
         .into_iter().map(|layer| json!({"name":layer.name,"sourceFormat":layer.source_format,
             "entityCount":layer.primitive_count,"confidence":layer.confidence,"likelyCategory":layer.likely_category,
             "pageNumbers":layer.page_numbers,"overridePattern":layer.override_pattern})).collect();
-    json!({"schemaVersion":"openplantrace.rust.viewer.v1","documentId":name,"engineVersion":scan.engine_version,"pages":pages,"walls":walls,
+    Ok(
+        json!({"schemaVersion":"openplantrace.rust.viewer.v1","documentId":name,"engineVersion":scan.engine_version,"pages":pages,"walls":walls,
         "layers":layers,"objectGroups":groups,"calibration":calibration,
         "diagnostics":{"warningCount":messages.len(),"messages":messages},
-        "rooms":rooms,"openings":openings,"objects":objects,"nodes":nodes,"regions":regions,"dimensions":dimensions,"gridAxes":axes,"warnings":scan.warnings})
+        "rooms":rooms,"openings":openings,"objects":objects,"nodes":nodes,"regions":regions,"dimensions":dimensions,"gridAxes":axes,"warnings":scan.warnings}),
+    )
 }

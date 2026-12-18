@@ -364,7 +364,6 @@ impl Tracker {
             && g.fill_alpha == 1.)
             .then(|| g.fill_ink.and_then(tone))
             .flatten();
-        let area = subs.iter().filter_map(Subpath::bounds).reduce(Rect::union);
         let clip = g.clip.or(g.uncertain_clip);
         let clipped = |r: Rect| clip.and_then(|c| r.intersect(c));
         if self.tracking() && fill && (g.fill_alpha != 0. || !safe(g)) {
@@ -415,6 +414,7 @@ impl Tracker {
                         self.add(path * 2, clipped(r), cover);
                     }
                 } else {
+                    let area = subs.iter().filter_map(Subpath::bounds).reduce(Rect::union);
                     self.add(path * 2, area.and_then(clipped), Cover::Other);
                 }
             }

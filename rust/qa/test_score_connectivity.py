@@ -72,9 +72,26 @@ class ConnectivityTests(unittest.TestCase):
         score = score_connectivity(export, openings=[self.opening], opening_observations=[])
         self.assertEqual(score["thresholds"]["cut"]["status"], "false")
         self.assertEqual(score["falseConnections"][0]["reason"], "threshold_missing_native_opening")
-        score = score_connectivity(export, openings=[self.opening],
-                                   opening_observations=[dict(id="opening-1")])
+        leaf = dict(id="opening-1", kind="Door", start=[5.8, .6], end=[3.2, .6])
+        score = score_connectivity(export, openings=[self.opening], opening_observations=[leaf])
         self.assertEqual(score["thresholds"]["cut"]["status"], "matched")
+
+    def test_same_native_id_does_not_certify_an_unrelated_cut_or_a_ring(self):
+        native = dict(id="opening-1", kind="Door", start=[3, 0], end=[6, 0])
+        export = graph(self.vertices, self.segments, ring=True)
+        for patch in (dict(kind="Window"), dict(start=[30, 20], end=[36, 20]),
+                      dict(start=[3, 20], end=[6, 20]), dict(start=[4, -1], end=[4, 1]),
+                      dict(start=[3, 0], end=[3, 0]), dict(start=[3, 0], end=[3.1, 0])):
+            with self.subTest(patch=patch):
+                score = score_connectivity(export, openings=[self.opening], perimeters=[self.outline],
+                                           opening_observations=[native | patch])
+                self.assertEqual(score["thresholds"]["cut"]["status"], "false")
+                self.assertEqual(score["perimeters"]["audit"]["status"], "unsupported")
+        with self.assertRaisesRegex(ValueError, "native opening"):
+            score_connectivity(export, openings=[self.opening], opening_observations=[native, native])
+        export["edges"][1]["openingIds"] *= 2
+        score = score_connectivity(export, openings=[self.opening], opening_observations=[native])
+        self.assertEqual(score["falseConnections"][0]["reason"], "threshold_missing_unique_opening")
 
     def test_ring_with_correct_extents_cannot_cut_through_interior(self):
         points = self.vertices[:4] + [(10, 8), (5, 4), (0, 8)]

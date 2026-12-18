@@ -32,6 +32,12 @@ struct Section<'a> {
     across: [f64; 2],
 }
 
+fn bounds(values: impl Iterator<Item = f64>) -> [f64; 2] {
+    values.fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], p| {
+        [lo.min(p), hi.max(p)]
+    })
+}
+
 impl Frame {
     fn from(p: &Primitive) -> Option<Self> {
         let Shape::Line { start, end } = p.shape else {
@@ -53,16 +59,8 @@ impl Frame {
             let v = p - self.origin;
             Point::new(v.dot(self.axis), self.axis.cross(v) * side)
         });
-        let bounds = |get: fn(Point) -> f64| {
-            points
-                .into_iter()
-                .map(get)
-                .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], p| {
-                    [lo.min(p), hi.max(p)]
-                })
-        };
-        let along = bounds(|p| p.x);
-        let across = bounds(|p| p.y);
+        let along = bounds(points.into_iter().map(|p| p.x));
+        let across = bounds(points.into_iter().map(|p| p.y));
         if along[1] - along[0] <= self.eps || across[1] - across[0] <= self.eps {
             return None;
         }
@@ -70,9 +68,15 @@ impl Frame {
             .into_iter()
             .all(|x| {
                 across.into_iter().all(|y| {
-                    points
-                        .iter()
-                        .any(|&p| p.distance(Point::new(x, y)) <= self.eps)
+                    points.iter().any(|&p| {
+                        // Exact corners need no hypot. Retain the original
+                        // distance test for all near-corner roundoff.
+                        let d = p - Point::new(x, y);
+                        (d.x == 0. && d.y == 0.)
+                            || (d.x.abs() <= 2. * self.eps
+                                && d.y.abs() <= 2. * self.eps
+                                && d.norm() <= self.eps)
+                    })
                 })
             })
             .then_some(Section {
@@ -90,6 +94,43 @@ impl Frame {
 
     fn equal(&self, a: f64, b: f64) -> bool {
         (a - b).abs() <= self.eps
+    }
+
+    /// Strip candidates span both ends. Cap candidates meet one end from
+    /// outside. Other paint cannot participate in either search, but still
+    /// counts toward the historical section budget on both sides.
+    fn end_sections<'a>(&self, paint: &[Paint<'a>], out: &mut [Vec<Section<'a>>; 2]) -> usize {
+        out[0].clear();
+        out[1].clear();
+        let mut count = 0;
+        for &p in paint {
+            let Some(mut section) = self.section(p, -1.) else {
+                continue;
+            };
+            count += 1;
+            let [a, b] = section.along;
+            if (self.equal(a, 0.) && self.equal(b, self.length))
+                || self.equal(b, 0.)
+                || self.equal(a, self.length)
+            {
+                out[0].push(section);
+                // Reflection preserves distances and the along interval.
+                // Recompute zero ties in source order to keep the original
+                // sign bit even when both +0 and -0 occur on the same edge.
+                let [lo, hi] = section.across;
+                section.across = if lo == 0. || hi == 0. {
+                    bounds(
+                        p.outline
+                            .into_iter()
+                            .map(|v| self.axis.cross(v - self.origin)),
+                    )
+                } else {
+                    [-hi, -lo]
+                };
+                out[1].push(section);
+            }
+        }
+        count
     }
 }
 
@@ -138,13 +179,14 @@ fn cap<'a>(
 fn stack<'a>(
     f: &Frame,
     sections: &[Section<'a>],
+    section_count: usize,
     rail: &str,
     work: &mut usize,
 ) -> Option<Vec<Finish<'a>>> {
     let mut stack = Vec::new();
     let mut edge = 0.;
     for _ in 0..5 {
-        *work = work.checked_sub(sections.len().saturating_mul(3))?;
+        *work = work.checked_sub(section_count.saturating_mul(3))?;
         let mut strips = sections.iter().copied().filter(|s| {
             f.equal(s.along[0], 0.)
                 && f.equal(s.along[1], f.length)
@@ -358,7 +400,11 @@ fn propose<'a>(
     }
     occupied.extend(apertures.iter().copied());
     let mut proposals = Vec::new();
+    let mut ends = [Vec::new(), Vec::new()];
     for rail in &page.primitives {
+        if !matches!(rail.shape, Shape::Line { .. }) || rail.stroke_width.is_none() {
+            continue;
+        }
         let Some(layer) = crate::layers::named_exterior_wall(rail) else {
             continue;
         };
@@ -366,13 +412,13 @@ fn propose<'a>(
         let (Some(paint), Some(owners)) = (by_layer.get(layer), owners.get(layer)) else {
             continue;
         };
-        for side in [-1., 1.] {
-            *work = work.checked_sub(paint.len())?;
-            let sections = paint
-                .iter()
-                .filter_map(|&p| f.section(p, side))
-                .collect::<Vec<_>>();
-            let strips = stack(&f, &sections, &rail.id, work)?;
+        *work = work.checked_sub(paint.len())?;
+        let section_count = f.end_sections(paint, &mut ends);
+        for (side, sections) in [-1., 1.].into_iter().zip(&ends) {
+            if side > 0. {
+                *work = work.checked_sub(paint.len())?;
+            }
+            let strips = stack(&f, sections, section_count, &rail.id, work)?;
             if strips.len() < 2 {
                 continue;
             }
@@ -534,4 +580,138 @@ pub(crate) fn attachments<'a>(
 ) -> Vec<Attachment<'a>> {
     let mut work = MAX_WORK;
     propose(page, extra_occupied, &mut work).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Independently project every paint on each side, retaining the original
+    // exhaustive corner-distance check before any strip or cap filtering.
+    fn reference<'a>(f: &Frame, paint: Paint<'a>, side: f64) -> Option<Section<'a>> {
+        let points = paint.outline.map(|p| {
+            let v = p - f.origin;
+            Point::new(v.dot(f.axis), f.axis.cross(v) * side)
+        });
+        let range = |values: [f64; 4]| {
+            [
+                values.into_iter().fold(f64::INFINITY, f64::min),
+                values.into_iter().fold(f64::NEG_INFINITY, f64::max),
+            ]
+        };
+        let along = range(points.map(|p| p.x));
+        let across = range(points.map(|p| p.y));
+        if along[1] - along[0] <= f.eps || across[1] - across[0] <= f.eps {
+            return None;
+        }
+        for x in along {
+            for y in across {
+                if !points.iter().any(|p| p.distance(Point::new(x, y)) <= f.eps) {
+                    return None;
+                }
+            }
+        }
+        Some(Section {
+            id: paint.id,
+            along,
+            across,
+        })
+    }
+
+    #[test]
+    fn rail_search_matches_full_projection_on_both_sides_including_caps_and_budget() {
+        for axis in [
+            Point::new(1., 0.),
+            Point::new(0., -1.),
+            Point::new(0.6, 0.8),
+            Point::new(-0.6, -0.8),
+        ] {
+            let f = Frame {
+                origin: Point::new(12., -4.),
+                axis,
+                length: 100.,
+                eps: 1e-10,
+            };
+            for normal in [-1., 1.] {
+                let mut paint = Vec::new();
+                for (id, along, across) in [
+                    ("one", [0., 100.], [0., 2.]),
+                    ("one-a", [-3., 0.], [0., 2.]),
+                    ("one-b", [100., 103.], [0., 2.]),
+                    ("two", [0., 100.], [2., 4.]),
+                    ("two-a", [-3., 0.], [2., 4.]),
+                    ("two-b", [100., 103.], [2., 4.]),
+                    ("unrelated", [-99., -81.], [1., 3.]),
+                    ("internal", [10., 97.], [2., 4.]),
+                    ("thin", [0., 100.], [0., 1e-12]),
+                    ("skew", [0., 100.], [0., 2.]),
+                ] {
+                    let mut outline = f.outline(along, across, normal);
+                    if id == "skew" {
+                        outline[0].x += 1e-5;
+                    }
+                    paint.push(Paint { id, outline });
+                }
+                let mut sides = [Vec::new(), Vec::new()];
+                let count = f.end_sections(&paint, &mut sides);
+                assert_eq!(count, 8);
+                for (side, ends) in [-1., 1.].into_iter().zip(&sides) {
+                    assert_eq!(ends.len(), 6);
+                    let all = paint
+                        .iter()
+                        .filter_map(|&p| reference(&f, p, side))
+                        .collect::<Vec<_>>();
+                    assert_eq!(count, all.len());
+                    let (mut old_budget, mut new_budget) = (MAX_WORK, MAX_WORK);
+                    let old = stack(&f, &all, all.len(), "rail", &mut old_budget).unwrap();
+                    let new = stack(&f, ends, count, "rail", &mut new_budget).unwrap();
+                    assert_eq!(old_budget, new_budget);
+                    assert_eq!(new.len(), if side == normal { 2 } else { 0 });
+                    assert_eq!(new.len(), old.len());
+                    for (a, b) in new.iter().zip(old) {
+                        assert_eq!(a.strip.id, b.strip.id);
+                        assert_eq!(a.strip.along, b.strip.along);
+                        assert_eq!(
+                            a.strip.across.map(f64::to_bits),
+                            b.strip.across.map(f64::to_bits)
+                        );
+                        assert_eq!(a.cap_ids, b.cap_ids);
+                    }
+                    let mut too_little = MAX_WORK - new_budget - 1;
+                    assert!(stack(&f, ends, count, "rail", &mut too_little).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mirrored_sections_preserve_signed_zero_in_source_order() {
+        let f = Frame {
+            origin: Point::default(),
+            axis: Point::new(1., 0.),
+            length: 10.,
+            eps: 1e-10,
+        };
+        let mut paint = Paint {
+            id: "zero",
+            outline: [
+                Point::new(0., 0.),
+                Point::new(10., -0.),
+                Point::new(10., 1.),
+                Point::new(0., 1.),
+            ],
+        };
+        for _ in 0..4 {
+            let mut sides = [Vec::new(), Vec::new()];
+            assert_eq!(f.end_sections(&[paint], &mut sides), 1);
+            for (side, ends) in [-1., 1.].into_iter().zip(&sides) {
+                let old = reference(&f, paint, side).unwrap();
+                assert_eq!(
+                    ends[0].across.map(f64::to_bits),
+                    old.across.map(f64::to_bits)
+                );
+            }
+            paint.outline.rotate_left(1);
+        }
+    }
 }

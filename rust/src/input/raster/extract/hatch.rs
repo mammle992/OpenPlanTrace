@@ -77,6 +77,7 @@ fn profiles(
     cross_lo: usize,
     cross_hi: usize,
     region_mask: Option<&[bool]>,
+    tinted_low_side: Option<bool>,
 ) -> Option<Profiles> {
     let pixels = width.checked_mul(height)?;
     let (major, minor) = if vertical {
@@ -95,19 +96,30 @@ fn profiles(
     {
         return None;
     }
-    let (cross_lo, cross_hi) = varying_core(
-        luma,
-        width,
-        vertical,
-        lo,
-        hi,
-        cross_lo,
-        cross_hi,
-        region_mask,
-    )?;
+    let (cross_lo, cross_hi) = if tinted_low_side.is_some() {
+        (cross_lo, cross_hi)
+    } else {
+        varying_core(
+            luma,
+            width,
+            vertical,
+            lo,
+            hi,
+            cross_lo,
+            cross_hi,
+            region_mask,
+        )?
+    };
     let mut channels: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(hi - lo));
     for (channel, fraction) in [0.2, 0.5, 0.8].into_iter().enumerate() {
-        let at = cross_lo + ((cross_hi - cross_lo - 1) as f64 * fraction).round() as usize;
+        // Keep the centre sample on the same physical side of an even
+        // core after reflection. The normal neutral-ink path is unchanged.
+        let offset = ((cross_hi - cross_lo - 1) as f64 * fraction).round() as usize;
+        let at = if tinted_low_side == Some(true) {
+            cross_hi - 1 - offset
+        } else {
+            cross_lo + offset
+        };
         let from = at.saturating_sub(1).max(cross_lo);
         let to = (at + 2).min(cross_hi);
         for along in lo..hi {
@@ -205,7 +217,43 @@ pub(super) fn measure(
         cross_lo,
         cross_hi,
         region_mask,
+        None,
     )?;
+    witness(p, cross_hi - cross_lo, face_ink_half_widths, 0.65)
+}
+
+/// A pair of dark pens and a measured cap fix the core independently. A
+/// tinted centre column may have lower contrast than its two neighbours.
+/// Keep all three channel contrast and repetition tests, allowing either
+/// diagonal peak to land half a period from the opposing channel.
+pub(super) fn capped_core(
+    pixels: &super::residual_hatch::Pixels<'_>,
+    vertical: bool,
+    [a, b]: [usize; 2],
+    [x, y]: [usize; 2],
+    pens: [f64; 2],
+) -> Option<RasterHatch> {
+    let p = profiles(
+        pixels.luma,
+        pixels.width,
+        pixels.height,
+        vertical,
+        a,
+        b,
+        x,
+        y,
+        pixels.mask,
+        Some(pens[0] > pens[1]),
+    )?;
+    witness(p, y - x, pens, 0.5)
+}
+
+fn witness(
+    p: Profiles,
+    width: usize,
+    face_ink_half_widths: [f64; 2],
+    minimum_shift: f64,
+) -> Option<RasterHatch> {
     let center = &p.channels[1];
     let mut crossings = Vec::new();
     let mut i = 0;
@@ -226,7 +274,7 @@ pub(super) fn measure(
     }
     let pitch: Vec<_> = crossings.windows(2).map(|w| w[1] - w[0]).collect();
     let mean = pitch.iter().sum::<f64>() / pitch.len() as f64;
-    if mean < 2. || mean > (cross_hi - cross_lo) as f64 * 2.5 {
+    if mean < 2. || mean > width as f64 * 2.5 {
         return None;
     }
     let cv =
@@ -244,7 +292,7 @@ pub(super) fn measure(
         return None;
     }
     let stationary = correlation(&p.channels[0], &p.channels[2], 0);
-    let first = (mean * 0.65).ceil().max(1.) as usize;
+    let first = (mean * minimum_shift).ceil().max(1.) as usize;
     let last = ((mean * 1.35).floor() as usize).min(center.len() / 4);
     if first > last {
         return None;
@@ -308,6 +356,7 @@ pub(super) fn segments(
         cross_lo,
         cross_hi,
         region_mask,
+        None,
     ) else {
         return vec![];
     };
@@ -389,6 +438,17 @@ mod tests {
         assert!(proof.diagonal_support > 0.8 && proof.stationary_correlation < 0.);
         let lighter: Vec<_> = p.iter().map(|v| (*v as u16 + 40).min(255) as u8).collect();
         assert!(measure(&lighter, w, h, false, 0, w, 0, h, [1., 2.], None).is_some());
+    }
+
+    #[test]
+    fn reflected_tinted_even_core_preserves_the_same_profile_samples() {
+        let (w, h) = (240, 8);
+        let pixels = zigzag(w, h);
+        let flipped: Vec<_> = pixels.chunks_exact(w).rev().flatten().copied().collect();
+        let a = profiles(&pixels, w, h, false, 0, w, 0, h, None, Some(false)).unwrap();
+        let b = profiles(&flipped, w, h, false, 0, w, 0, h, None, Some(true)).unwrap();
+        assert_eq!(a.channels, b.channels);
+        assert_eq!(a.thresholds, b.thresholds);
     }
     #[test]
     fn gray_slabs_treads_and_parallel_diagonals_do_not_supply_zigzag_authority() {

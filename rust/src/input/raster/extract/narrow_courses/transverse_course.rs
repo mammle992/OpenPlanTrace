@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     input::raster::{
-        PdfInput, PdfRoute, RasterCornerCourseReceipt, RasterCoursePatch, RasterHingedDoorReceipt,
+        PdfInput, RasterCornerCourseReceipt, RasterCoursePatch, RasterHingedDoorReceipt,
         RasterJambReturnReceipt, RasterJambStockReceipt, RasterTransverseCourseReceipt,
     },
     model::{Point, Primitive},
@@ -545,15 +545,25 @@ fn collect(
                             .sum::<i32>() as usize
                             * 12,
                     )?;
+                    let [
+                        Some(head),
+                        Some(first),
+                        Some(second),
+                        Some(short_seat),
+                        Some(corner_seat),
+                    ] = boxes.map(|rect| s.capture(rect))
+                    else {
+                        continue;
+                    };
                     let r = RasterTransverseCourseReceipt {
                         jamb_return_index: i,
                         corner_course_index: j,
                         middle_band_index: m,
                         far_band_index: f,
-                        head: s.capture(boxes[0])?,
-                        body: [s.capture(a)?, s.capture(b)?],
-                        short_seat: s.capture(boxes[3])?,
-                        corner_seat: s.capture(boxes[4])?,
+                        head,
+                        body: [first, second],
+                        short_seat,
+                        corner_seat,
                     };
                     if frame.verify(&r, w, e, image, doors).is_none() {
                         continue;
@@ -604,8 +614,7 @@ pub(crate) fn verified_transverse_courses(
     if records.is_empty() {
         return Ok(vec![]);
     }
-    if info.route != PdfRoute::Raster
-        || info.analysis_revision != 1
+    if !info.allows_raster_recovery()
         || info.threshold != THRESHOLD
         || info.render_width == 0
         || info.render_height == 0

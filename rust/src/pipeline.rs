@@ -1,4 +1,5 @@
 //! The scanner owns interpretation. Export is a projection of this result.
+use crate::placement::panel_layout::Layout;
 use crate::{input, model::*, openings, stage_profile, topology, walls};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -78,14 +79,28 @@ pub(crate) fn validate_sources(
     tiles: &[crate::placement::insulation::MaterialTile],
     placement_paint_ids: Option<&[String]>,
 ) -> Result<(), String> {
+    // Only membership is observed: source order still determines the first error.
+    // Do not sort or iterate this set when validating or producing scan output.
+    let mut ids = HashSet::with_capacity(primitives.len() + tiles.len());
+    validate_sources_with_ids(number, primitives, tiles, placement_paint_ids, |id| {
+        ids.insert(id)
+    })
+}
+
+fn validate_sources_with_ids<'a>(
+    number: u32,
+    primitives: &'a [Primitive],
+    tiles: &'a [crate::placement::insulation::MaterialTile],
+    placement_paint_ids: Option<&[String]>,
+    mut insert_id: impl FnMut(&'a String) -> bool,
+) -> Result<(), String> {
     let paint = placement_paint_ids.unwrap_or_default();
     if paint.len() > primitives.len() || paint.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err("invalid ordered PDF placement paint sources".into());
     }
     let mut unseen: std::collections::HashSet<_> = paint.iter().map(String::as_str).collect();
-    let mut ids = BTreeSet::new();
     for p in primitives {
-        if p.id.is_empty() || !ids.insert(&p.id) {
+        if p.id.is_empty() || !insert_id(&p.id) {
             return Err(format!("duplicate or empty source ID on page {number}"));
         }
         if let Some(width) = p.stroke_width
@@ -150,7 +165,7 @@ pub(crate) fn validate_sources(
         return Err("missing PDF placement paint source".into());
     }
     for tile in tiles {
-        if tile.id.is_empty() || !ids.insert(&tile.id) {
+        if tile.id.is_empty() || !insert_id(&tile.id) {
             return Err(format!(
                 "duplicate or empty material source ID on page {number}"
             ));
@@ -159,6 +174,10 @@ pub(crate) fn validate_sources(
     crate::placement::insulation::validate(tiles)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "pipeline/source_validation_tests.rs"]
+mod source_validation_tests;
 
 /// The native inventory certifies visibility; validate its finite convex source
 /// geometry independently before it can support bounded placement material.
@@ -258,7 +277,7 @@ fn paper_scale(page: &Page) -> Option<f64> {
         None
     }
 }
-fn belongs(open: &Opening, room: &Room, tol: f64) -> bool {
+pub(crate) fn belongs(open: &Opening, room: &Room, tol: f64) -> bool {
     if !room.wall_ids.iter().any(|w| open.host_wall_ids.contains(w)) {
         return false;
     }
@@ -375,7 +394,7 @@ pub fn scan_document_with_layers(
     };
     let mut scan = Scan {
         visual_classification: None,
-        schema_version: "openplantrace.rust.scan.v55".into(),
+        schema_version: crate::model::CURRENT_NATIVE_SCAN.into(),
         object_label_profile: None,
         layer_profile: (!rules.is_empty()).then(|| AppliedLayerProfile {
             source_format: format.to_owned(),
@@ -387,6 +406,7 @@ pub fn scan_document_with_layers(
     };
     let mut numbers = BTreeSet::new();
     for mut page in doc.pages {
+        let _layer_cache = crate::layers::cache_wall_names();
         let _profile = stage_profile::page("scan_page", page.number);
         let mut stage = stage_profile::scope("source_setup_and_layer_assignment");
         if !numbers.insert(page.number) {
@@ -424,48 +444,72 @@ pub fn scan_document_with_layers(
         } else {
             (None, None)
         };
-        stage.next("room_label_observation");
-        let mut printed_areas = crate::room_labels::observe(&page.primitives)?;
-        stage.next("vector_wall_observation");
-        let mut observations = walls::detect(&page, opts)?;
-        stage.next("painted_floor_and_vector_wall_selection");
-        let painted_floors =
-            crate::room_fill::measured_floors(&page.primitives, &printed_areas.records, units)?;
-        let floor_fills = crate::room_fill::separate(&painted_floors, &mut observations);
-        let (mut walls, mut withheld_walls) = walls::select(&page, observations, opts)?;
-        withheld_walls.extend(floor_fills);
-        stage.next("opening_detection");
-        let openings = openings::detect(&page, &walls, opts)?;
-        // An accepted swing can identify a narrow panel that also produced a paired-face wall.
-        // The doorway stage protects every selected opening host before returning its witnesses.
-        stage.next("door_leaf_filter_and_jamb_recovery");
-        let mut leaves = openings::door_leaf_walls(&page, &walls, &openings, opts)?;
-        walls.retain(|wall| {
-            if let Some(witness_source_ids) = leaves.remove(&wall.id) {
-                withheld_walls.push(WithheldWall {
-                    furniture_outline: None,
-                    wall: wall.clone(),
-                    reason: WallSelectionReason::DoorLeaf,
-                    witness_source_ids,
-                });
-                return false;
-            }
-            true
-        });
-        crate::placement::jamb::recover(&page, &mut walls, &openings, opts)?;
-        stage.next("topology");
-        let mut graph = topology::build(&page, &walls, &openings, opts)?;
-        stage.next("room_boundaries_and_labels");
-        topology::perimeters::append(
-            &page,
-            &painted_floors,
-            &mut printed_areas.records,
-            &walls,
-            &openings,
-            &mut graph.rooms,
-            opts,
-        )?;
-        let room_annotations = printed_areas.bind(&mut graph.rooms)?;
+        stage.next("authored_precast_layout");
+        if let Some(layout) = Layout::derive(
+            page.number,
+            &page.primitives,
+            page.width,
+            page.height,
+            page.pdf_input.as_ref(),
+        ) {
+            scan.pages
+                .push(scan_panel_layout(page, layout, units, scale_source)?);
+            continue;
+        }
+        stage.next("paired_face_network");
+        let network = crate::placement::courses::Network::derive(
+            page.number, &page.primitives, page.width, page.height, page.pdf_input.as_ref(),
+        );
+        let mut paired_selection = None;
+        let (mut walls, withheld_walls, openings, graph, room_annotations) = if let Some(n) = network {
+            paired_selection = Some((n.decisions, n.incidence));
+            (n.walls, vec![], n.openings, n.graph, n.annotations)
+        } else {
+            stage.next("room_label_observation");
+            let mut printed_areas = crate::room_labels::observe(&page.primitives)?;
+            stage.next("vector_wall_observation");
+            let mut observations = walls::detect(&page, opts)?;
+            stage.next("painted_floor_and_vector_wall_selection");
+            let painted_floors =
+                crate::room_fill::measured_floors(&page.primitives, &printed_areas.records, units)?;
+            let floor_fills = crate::room_fill::separate(&painted_floors, &mut observations);
+            let (mut walls, mut withheld_walls) = walls::select(&page, observations, opts)?;
+            withheld_walls.extend(floor_fills);
+            stage.next("opening_detection");
+            let mut openings = openings::detect(&page, &walls, opts)?;
+            openings::layered_swing::append(&page, &mut walls, &mut openings, opts);
+            // An accepted swing can identify a narrow panel that also produced a paired-face wall.
+            // The doorway stage protects every selected opening host before returning its witnesses.
+            stage.next("door_leaf_filter_and_jamb_recovery");
+            let mut leaves = openings::door_leaf_walls(&page, &walls, &openings, opts)?;
+            walls.retain(|wall| {
+                if let Some(witness_source_ids) = leaves.remove(&wall.id) {
+                    withheld_walls.push(WithheldWall {
+                        furniture_outline: None,
+                        wall: wall.clone(),
+                        reason: WallSelectionReason::DoorLeaf,
+                        witness_source_ids,
+                    });
+                    return false;
+                }
+                true
+            });
+            crate::placement::jamb::recover(&page, &mut walls, &openings, opts)?;
+            stage.next("topology");
+            let mut graph = topology::build(&page, &walls, &openings, opts)?;
+            stage.next("room_boundaries_and_labels");
+            topology::perimeters::append(
+                &page,
+                &painted_floors,
+                &mut printed_areas.records,
+                &walls,
+                &openings,
+                &mut graph.rooms,
+                opts,
+            )?;
+            let room_annotations = printed_areas.bind(&mut graph.rooms)?;
+            (walls, withheld_walls, openings, graph, room_annotations)
+        };
         stage.next("object_detection");
         let (mut objects, object_groups) = crate::objects::detect_selected(
             &page,
@@ -475,24 +519,29 @@ pub fn scan_document_with_layers(
             &withheld_walls,
             &Options::default(),
         )?;
-        stage.next("room_door_incidence");
-        let room_connections: Vec<_> = openings
-            .iter()
-            .filter(|p| p.kind == OpeningKind::Door)
-            .map(|p| Connection {
-                opening_id: p.id.clone(),
-                room_ids: graph
-                    .rooms
-                    .iter()
-                    .filter(|r| belongs(p, r, opts.snap_tolerance))
-                    .map(|r| r.id.clone())
-                    .collect(),
-            })
-            .collect();
-        // Re-paired source ink is placed through its measured graph. The existing
-        // room topology and opening hosts retain their original interpretation.
-        stage.next("stroke_wall_recovery");
-        crate::placement::stroked::recover(&page, &mut walls, &openings, &withheld_walls, opts)?;
+        let (paired_decisions, room_connections) = if let Some((decisions, incidence)) = paired_selection {
+            (Some(decisions), incidence)
+        } else {
+            stage.next("room_door_incidence");
+            let room_connections: Vec<_> = openings
+                .iter()
+                .filter(|p| p.kind == OpeningKind::Door)
+                .map(|p| Connection {
+                    opening_id: p.id.clone(),
+                    room_ids: graph
+                        .rooms
+                        .iter()
+                        .filter(|r| belongs(p, r, opts.snap_tolerance))
+                        .map(|r| r.id.clone())
+                        .collect(),
+                })
+                .collect();
+            // Re-paired source ink is placed through its measured graph. The existing
+            // room topology and opening hosts retain their original interpretation.
+            stage.next("stroke_wall_recovery");
+            crate::placement::stroked::recover(&page, &mut walls, &openings, &withheld_walls, opts)?;
+            (None, room_connections)
+        };
         stage.next("raster_wall_observation");
         page.primitives.extend(raster_sources);
         crate::placement::raster::observe(&page, &mut walls, opts);
@@ -616,6 +665,8 @@ pub fn scan_document_with_layers(
             withheld_walls: Some(withheld_walls),
             openings,
             window_panes: vec![],
+            pocket_glazing_observations: vec![],
+            frame_axis: vec![],
             nodes: graph.nodes,
             edges: graph.edges,
             rooms: graph.rooms,
@@ -627,19 +678,32 @@ pub fn scan_document_with_layers(
             room_annotations,
             warnings,
         };
+        if let Some(decisions) = paired_decisions {
+            scanned.placement_decisions = Some(decisions);
+            scanned.finish_visibility = Some(crate::finish_visibility::FinishVisibility::unavailable());
+            scanned.exterior_enclosures = Some(crate::placement::enclosures::build(&scanned));
+            scanned.exterior_connections = Some(crate::placement::connections::build_paired_runs(&scanned)?);
+            scan.pages.push(scanned);
+            continue;
+        }
         stage.next("physical_jamb_refinement");
         crate::openings::refine_physical_jambs(&mut scanned)?;
         stage.next("placement_base_selection");
         let mut decisions = crate::placement::select_preview19(&scanned)?;
         stage.next("finish_evidence_requests");
-        let requirements = crate::placement::finish_requirements(&scanned, &decisions)?;
-        stage.next("finish_visibility_replay");
-        scanned.finish_visibility = Some(page.finish_history.map_or_else(
-            crate::finish_visibility::FinishVisibility::unavailable,
-            |history| history.certify(scanned.page_number, requirements),
-        ));
-        stage.next("finish_material_selection");
-        crate::placement::select_visible_finishes(&scanned, &mut decisions)?;
+        crate::placement::certify_visible_finishes(
+            &mut scanned,
+            &mut decisions,
+            |number, requirements, optional| {
+                stage.next("finish_visibility_replay");
+                let visibility = page.finish_history.map_or_else(
+                    crate::finish_visibility::FinishVisibility::unavailable,
+                    |history| history.certify_with_optional(number, requirements, optional),
+                );
+                stage.next("finish_material_selection");
+                visibility
+            },
+        )?;
         stage.next("local_raster_placement");
         crate::placement::select_additional_material(&scanned, &mut decisions);
         stage.next("raster_companion_placement");
@@ -680,6 +744,12 @@ pub fn scan_document_with_layers(
         crate::placement::select_interior_mitre(&scanned, &mut decisions);
         stage.next("painted_wall_remainders");
         crate::placement::select_remainders(&scanned, &mut decisions);
+        stage.next("annotation_and_frame_review");
+        crate::placement::review_drafting_and_returns(&scanned, &mut decisions);
+        stage.next("raster_supported_returns");
+        crate::placement::raster::supported::select(&scanned, &mut decisions, true);
+        crate::placement::raster::anchored::select(&scanned, &mut decisions, true);
+        crate::placement::shelving::demote(&scanned, &mut decisions);
         scanned.placement_decisions = Some(decisions);
         stage.next("exterior_enclosures");
         scanned.exterior_enclosures = Some(crate::placement::enclosures::build(&scanned));
@@ -690,7 +760,7 @@ pub fn scan_document_with_layers(
         stage.next("authored_exterior_swing_casings");
         crate::openings::exterior_swing::append(&mut scanned)?;
         stage.next("source_bounded_wall_context");
-        crate::placement::apply_bounded_wall_context(&mut scanned)?;
+        crate::placement::apply_bounded_wall_context(&mut scanned, true)?;
         stage.next("authored_exterior_overhead_frames");
         crate::openings::overhead_frame::append(&mut scanned)?;
         stage.next("authored_exterior_rough_glazing");
@@ -699,6 +769,8 @@ pub fn scan_document_with_layers(
         crate::placement::apply_double_inset_wall_cores(&mut scanned)?;
         stage.next("bounded_raster_courses");
         crate::placement::apply_bounded_raster_courses(&mut scanned)?;
+        stage.next("tinted_raster_partitions");
+        crate::placement::apply_tinted_raster_partitions(&mut scanned);
         stage.next("layerless_overhead_projection");
         crate::openings::layerless_overhead::append(&mut scanned)?;
         stage.next("partly_visible_overhead_stock");
@@ -736,10 +808,18 @@ pub fn scan_document_with_layers(
         stage.next("white_stock_overhead_doors");
         crate::placement::append_white_overhead(&mut scanned)?;
         stage.next("outlined_batt_windows");
-        crate::openings::batt_window_frames::append(&mut scanned)?;
+        crate::openings::batt_window_frames::append(&mut scanned, true)?;
+        stage.next("structural_partition_faces");
+        crate::placement::structural_faces::apply(&mut scanned)?;
+        stage.next("measured_door_flanks");
+        crate::placement::measured_flanks::append(&mut scanned)?;
+        stage.next("split_insulated_partitions");
+        crate::placement::structural_faces::split::append(&mut scanned)?;
+        stage.next("grouped_door_hosts");
+        crate::placement::grouped_hosts::apply(&mut scanned)?;
         stage.next("exterior_connections");
         scanned.exterior_connections =
-            Some(crate::placement::connections::build_scan_v55(&scanned)?);
+            Some(crate::placement::connections::build_scan_v61(&scanned)?);
         stage.next("raster_hinged_doors");
         crate::placement::raster_hinged_doors::append(&mut scanned)?;
         stage.next("raster_jamb_stocks");
@@ -771,7 +851,7 @@ pub fn scan_document_with_layers(
             || placed_interrupted_courses
         {
             scanned.exterior_connections =
-                Some(crate::placement::connections::build_scan_v55(&scanned)?);
+                Some(crate::placement::connections::build_scan_v61(&scanned)?);
         }
         stage.next("exterior_jamb_backing");
         scanned.exterior_jamb_backings =
@@ -784,7 +864,138 @@ pub fn scan_document_with_layers(
         crate::openings::signed_short_swing::append_v51(&mut scanned)?;
         stage.next("short_pocket_sliding_doors");
         crate::openings::pocket_sliding::short_chase::append(&mut scanned)?;
+        stage.next("pocket_frame_classification");
+        crate::openings::batt_window_frames::pocket::apply(&mut scanned)?;
+        stage.next("sliding_frame_stock");
+        crate::placement::slider::append(&mut scanned)?;
+        stage.next("short_swing_wall_hosts");
+        crate::placement::grouped_hosts::short::append(&mut scanned)?;
+        stage.next("sliding_wall_hosts");
+        crate::placement::grouped_hosts::sliding::append(&mut scanned)?;
+        stage.next("painted_core_continuations");
+        crate::placement::painted_continuations::append(&mut scanned)?;
+        stage.next("interior_returns");
+        crate::placement::interior_returns::append(&mut scanned)?;
+        stage.next("native_sections");
+        crate::placement::native_sections::append(&mut scanned)?;
+        stage.next("mixed_parallel_strips");
+        crate::placement::raster_parallel::append(&mut scanned)?;
+        stage.next("adaptive_vector_faces");
+        crate::placement::dark_stock::append(&mut scanned)?;
+        stage.next("visible_unlayered_stock");
+        crate::placement::visible_stock::append(&mut scanned)?;
+        stage.next("visible_framed_stock");
+        crate::placement::framed_stock::append(&mut scanned)?;
+        stage.next("stud_returns");
+        crate::placement::stud_returns::append(&mut scanned)?;
+        stage.next("rail_stock");
+        crate::placement::rail_stock::append(&mut scanned)?;
+        stage.next("composite_stock");
+        crate::placement::composite_stock::append(&mut scanned)?;
+        stage.next("adaptive_wall_faces");
+        crate::placement::adaptive_faces::append(&mut scanned)?;
+        crate::placement::outline_stock::append(&mut scanned)?;
+        stage.next("adaptive_pixel_walls");
+        crate::placement::raster_adaptive::append(&mut scanned)?;
+        stage.next("raster_glazing");
+        crate::placement::pixel_glazing::append(&mut scanned)?;
+        stage.next("opening_frame_axis");
+        crate::placement::frame_axis::apply(&mut scanned)?;
+        stage.next("composite_swing");
+        crate::openings::composite_swing::append(&mut scanned)?;
+        stage.next("capped_layered_swings");
+        crate::openings::capped_layered::append(&mut scanned)?;
+        stage.next("capped_bypass_doors");
+        crate::openings::bypass::append(&mut scanned)?;
+        stage.next("verified_frame_piers");
+        crate::placement::frame_piers::append(&mut scanned, true)?;
+        stage.next("framed_wall_turns");
+        crate::placement::frame_turns::append(&mut scanned)?;
+        stage.next("composite_shell");
+        crate::placement::composite_stock::closure::append(&mut scanned)?;
+        stage.next("resolve_wall_axes");
+        crate::placement::axis_resolution::append(&mut scanned)?;
+        stage.next("raster_openings");
+        crate::openings::pixel_swings::append(&mut scanned)?;
+        crate::openings::pixel_windows::append(&mut scanned)?;
+        stage.next("source_supported_wall_recovery");
+        crate::placement::recovery::append(&mut scanned)?;
         scan.pages.push(scanned);
     }
     Ok(scan)
+}
+
+fn scan_panel_layout(
+    page: Page,
+    layout: Layout,
+    units_to_millimeters: Option<f64>,
+    scale_source: Option<String>,
+) -> Result<PageScan, String> {
+    let semantics = crate::semantics::interpret(
+        &page,
+        &layout.walls,
+        &[],
+        &[],
+        &[],
+        &[],
+        units_to_millimeters,
+    );
+    let mut warnings = vec![
+        "Precast panel layout: placement includes only supported finite panel bodies. Detached details and sheet annotations remain source evidence.".into(),
+    ];
+    if units_to_millimeters.is_none() {
+        warnings.push("No whole-sheet calibration for this multi-scale layout; geometry remains in drawing units.".into());
+    }
+    let mut scanned = PageScan {
+        finish_visibility: None,
+        pdf_input: page.pdf_input,
+        page_number: page.number,
+        exterior_enclosures: None,
+        exterior_connections: None,
+        exterior_jamb_backings: vec![],
+        placement_paint_ids: Some(page.placement_paint_ids.unwrap_or_default()),
+        placement_polygon_paint_ids: Some(page.placement_polygon_paint_ids.unwrap_or_default()),
+        placement_paint_remainders: page.placement_paint_remainders,
+        white_nested_walls: page.white_nested_walls,
+        exterior_white_stock: page.exterior_white_stock,
+        partition_batt_fragments: page.partition_batt_fragments,
+        terminal_stock: page.terminal_stock,
+        local_stock: page.local_stock,
+        stepped_stock: page.stepped_stock,
+        capped_stock: page.capped_stock,
+        recessed_stock: page.recessed_stock,
+        masked_junction_stock: page.masked_junction_stock,
+        masked_facade_ends: page.masked_facade_ends,
+        masked_facade_corners: page.masked_facade_corners,
+        pocket_stock: page.pocket_stock,
+        pocket_door_cuts: page.pocket_door_cuts,
+        short_pocket_cuts: page.short_pocket_cuts,
+        placement_contact_paint: page.placement_contact_paint,
+        material_tiles: page.material_tiles,
+        width: page.width,
+        height: page.height,
+        units_to_millimeters,
+        scale_source,
+        calibration_source_ids: vec![],
+        primitives: page.primitives,
+        walls: layout.walls,
+        placement_decisions: None,
+        withheld_walls: Some(vec![]),
+        openings: vec![],
+        window_panes: vec![],
+        pocket_glazing_observations: vec![],
+        frame_axis: vec![],
+        nodes: layout.nodes,
+        edges: layout.edges,
+        rooms: vec![],
+        objects: vec![],
+        object_groups: vec![],
+        room_connections: vec![],
+        drawing_features: vec![],
+        semantics,
+        room_annotations: vec![],
+        warnings,
+    };
+    Layout::finish(layout.decisions, &mut scanned)?;
+    Ok(scanned)
 }

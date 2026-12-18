@@ -1,4 +1,4 @@
-//! Keep the two visible parts of a patterned exterior course at a drawn T.
+//! Keep visible parts of patterned walls at transverse wall junctions.
 use super::{Graphics, Point, Rect, Subpath, material, visibility};
 use crate::{
     layers::{is_named_exterior_wall, is_named_wall},
@@ -7,6 +7,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+mod partition_crossing;
 
 const MAX_SEEDS: usize = 192;
 const MAX_MASKS: usize = 3;
@@ -62,6 +64,10 @@ struct Stock {
 
 impl Stock {
     fn new(tile: &MaterialTile, short_piers: bool) -> Option<Self> {
+        Self::oriented(tile, short_piers, false)
+    }
+
+    fn oriented(tile: &MaterialTile, short_piers: bool, interior_end: bool) -> Option<Self> {
         let [mut a, mut b, c, mut d] = tile.outline;
         let axis = tile.repeat.unit();
         if (b - a).unit().cross(axis).abs() > 1e-6 {
@@ -70,6 +76,14 @@ impl Stock {
         if (b - a).dot(axis) < 0. {
             (a, b, d) = (b, a, c);
         }
+        // Pattern matrices can carry tiny rotation noise even on rectilinear
+        // clips. Only the authored outline defines the cut. The complete
+        // row still needs to agree with the independently encoded lattice.
+        let axis = if interior_end && (b - a).unit().cross(axis).abs() <= 1e-6 {
+            (b - a).unit()
+        } else {
+            axis
+        };
         let depth = (d - a).cross(axis).abs();
         let length = (b - a).dot(axis);
         let eps = tile.outline.iter().map(|p| p.norm()).fold(1., f64::max) * 128. * f64::EPSILON;
@@ -113,6 +127,59 @@ impl Stock {
         [a, b, b + n, a + n]
     }
 
+    /// An exterior lining can cover the last few millimetres of a partition.
+    /// Each finish must run fully across the stock and continue substantially
+    /// beyond it. Interior masks, diagonal crossings and shallow nicks fail.
+    fn lining(&self, outline: [Point; 4]) -> Option<[f64; 2]> {
+        let points = outline.map(|p| self.local(p));
+        let mut lo = self.length;
+        let mut hi: f64 = 0.;
+        let mut near = self.depth;
+        let mut far: f64 = 0.;
+        for (a, b) in points.into_iter().zip(points.into_iter().cycle().skip(1)) {
+            let v = b - a;
+            if v.x.abs().min(v.y.abs()) > self.eps {
+                return None;
+            }
+            lo = lo.min(a.x);
+            hi = hi.max(a.x);
+            near = near.min(a.y);
+            far = far.max(a.y);
+        }
+        (lo >= -self.eps
+            && hi <= self.length + self.eps
+            && hi - lo > self.eps
+            && hi - lo <= 0.3 * self.depth
+            && near <= self.eps
+            && far >= self.depth - self.eps
+            && far - near >= 5. * self.depth)
+            .then_some([lo, hi])
+    }
+
+    fn visible_end(&self, masks: &[PartitionMask]) -> Option<[Point; 4]> {
+        let mut cuts = masks
+            .iter()
+            .map(|m| self.lining(m.outline))
+            .collect::<Option<Vec<_>>>()?;
+        cuts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let lo = cuts.first()?[0];
+        let hi = cuts.last()?[1];
+        if hi - lo > self.depth * 0.3
+            || cuts
+                .windows(2)
+                .any(|w| (w[0][1] - w[1][0]).abs() > self.eps)
+        {
+            return None;
+        }
+        if lo.abs() <= self.eps {
+            Some(self.piece(hi, self.length))
+        } else if (self.length - hi).abs() <= self.eps {
+            Some(self.piece(0., lo))
+        } else {
+            None
+        }
+    }
+
     fn station(&self, outline: [Point; 4]) -> Option<[f64; 4]> {
         let points = outline.map(|p| self.local(p));
         let [a, b, c, d] = points;
@@ -153,6 +220,7 @@ struct Seed {
     partition: Option<String>,
     masks: Vec<PartitionMask>,
     valid: bool,
+    arrows: usize,
 }
 
 #[derive(Default)]
@@ -160,9 +228,54 @@ pub(super) struct Tracker {
     seeds: Vec<Seed>,
     work: usize,
     exhausted: bool,
+    interior_ends: bool,
 }
 
 impl Tracker {
+    pub(super) fn interior_ends() -> Self {
+        Self {
+            interior_ends: true,
+            ..Self::default()
+        }
+    }
+
+    /// Publish a clipped paint outline only. Neither the original length nor
+    /// the material under the perpendicular finish may be placed.
+    pub(super) fn append_visible_ends(self, tiles: &mut Vec<MaterialTile>) {
+        if self.exhausted
+            || !self.interior_ends
+            || self.seeds.is_empty()
+            || self
+                .seeds
+                .len()
+                .saturating_mul(tiles.len() + self.seeds.len())
+                > MAX_WORK
+        {
+            return;
+        }
+        for mut seed in self.seeds {
+            if !seed.valid || seed.masks.is_empty() || tiles.iter().any(|t| t.id == seed.tile.id) {
+                continue;
+            }
+            if seed.tile.layer == seed.partition {
+                partition_crossing::append(seed, tiles);
+                continue;
+            }
+            let Some(outline) = seed.stock.visible_end(&seed.masks) else {
+                continue;
+            };
+            if tiles
+                .iter()
+                .any(|t| material::overlaps(&t.outline, &outline))
+            {
+                continue;
+            }
+            seed.tile.outline = outline;
+            seed.tile.id.push_str(":visible-end");
+            tiles.push(seed.tile);
+        }
+    }
+
     fn charge(&mut self, amount: usize) -> bool {
         self.work = self.work.saturating_add(amount);
         self.exhausted |= self.work > MAX_WORK;
@@ -170,10 +283,15 @@ impl Tracker {
     }
 
     pub(super) fn add(&mut self, tile: &MaterialTile) {
-        if self.exhausted || !tile.layer.as_deref().is_some_and(is_named_exterior_wall) {
+        let accept = if self.interior_ends {
+            partition_layer
+        } else {
+            is_named_exterior_wall
+        };
+        if self.exhausted || !tile.layer.as_deref().is_some_and(accept) {
             return;
         }
-        let Some(stock) = Stock::new(tile, true) else {
+        let Some(stock) = Stock::oriented(tile, !self.interior_ends, self.interior_ends) else {
             return;
         };
         let Some(bounds) = Rect::points(&tile.outline) else {
@@ -190,6 +308,7 @@ impl Tracker {
             partition: None,
             masks: Vec::new(),
             valid: true,
+            arrows: 0,
         });
     }
 
@@ -264,7 +383,13 @@ impl Tracker {
         if !self.charge(nearby.len().saturating_mul(vertices.min(65).max(1))) {
             return;
         }
-        let partition = layer.filter(|s| partition_layer(s));
+        let partition = layer.filter(|s| {
+            if self.interior_ends {
+                is_named_exterior_wall(s) || partition_layer(s)
+            } else {
+                partition_layer(s)
+            }
+        });
         let mask = partition
             .filter(|_| {
                 !stroke
@@ -275,7 +400,9 @@ impl Tracker {
                     && !g.finish_clip_unsafe
                     && g.uncertain_clip.is_none()
                     && g.default_rendering_intent
-                    && (g.material_cell.is_some() || super::white_nested::white(g))
+                    && ((!self.interior_ends || partition.is_some_and(partition_layer))
+                        && g.material_cell.is_some()
+                        || super::white_nested::white(g))
             })
             .and_then(|layer| {
                 let outline = material::tile_footprint_rectangle(paths)?;
@@ -286,9 +413,22 @@ impl Tracker {
             if simple && !visibility::polygon_overlaps(&seed.stock.outline, paths, even_odd) {
                 continue;
             }
+            if self.interior_ends
+                && !stroke
+                && partition_crossing::dimension_arrow(seed, layer, paths, g)
+            {
+                seed.arrows += 1;
+                continue;
+            }
             let Some((layer, outline)) = mask.filter(|(layer, outline)| {
                 seed.partition.as_deref().is_none_or(|old| old == *layer)
-                    && seed.stock.station(*outline).is_some()
+                    && if self.interior_ends && seed.tile.layer.as_deref() == Some(*layer) {
+                        partition_crossing::station(&seed.stock, *outline).is_some()
+                    } else if self.interior_ends {
+                        seed.stock.lining(*outline).is_some()
+                    } else {
+                        seed.stock.station(*outline).is_some()
+                    }
             }) else {
                 seed.valid = false;
                 continue;
@@ -531,6 +671,48 @@ pub(crate) fn validate(page: &PageScan, short_piers: bool) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perpendicular_lining_only_trims_exactly_covered_terminal() {
+        let p = Point::new;
+        let rect = |a, b, c, d| [p(a, c), p(b, c), p(b, d), p(a, d)];
+        let tile = MaterialTile {
+            id: "partition".into(),
+            layer: Some("Interior wall".into()),
+            outline: rect(10., 110., 30., 38.),
+            origin: p(10., 30.),
+            repeat: p(8., 0.),
+            across: p(0., 8.),
+            strokes: vec![],
+        };
+        let stock = Stock::new(&tile, false).unwrap();
+        let mask = |a, b, c, d| PartitionMask {
+            source_id: "lining".into(),
+            outline: rect(a, b, c, d),
+        };
+        let covers = [mask(108., 109., 0., 65.), mask(109., 110., 0., 65.)];
+        assert_eq!(stock.visible_end(&covers), Some(rect(10., 108., 30., 38.)));
+        assert_eq!(
+            stock.visible_end(&[mask(10., 11., 0., 65.)]),
+            Some(rect(11., 110., 30., 38.))
+        );
+        for bad in [
+            vec![mask(40., 41., 0., 65.)],
+            vec![mask(109., 110., 0., 37.9)],
+            vec![mask(107., 110., 0., 65.)],
+            vec![mask(108., 108.9, 0., 65.), covers[1].clone()],
+            vec![mask(108., 110., 27., 39.)],
+        ] {
+            assert!(stock.visible_end(&bad).is_none());
+        }
+        let mut tracker = Tracker::interior_ends();
+        tracker.add(&tile);
+        tracker.seeds[0].masks = covers.into();
+        tracker.unknown(Rect::points(&rect(40., 41., 30., 31.)));
+        let mut out = vec![];
+        tracker.append_visible_ends(&mut out);
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn split_keeps_exact_visible_stock_after_a_contiguous_transverse_mask() {

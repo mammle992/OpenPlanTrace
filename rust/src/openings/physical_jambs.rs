@@ -34,15 +34,7 @@ pub(crate) fn structural(p: &Primitive) -> bool {
     if p.layer_category_override.is_some() {
         return p.layer_kind() == LayerKind::Wall;
     }
-    crate::layers::is_named_wall(p.layer_name())
-        && p.layer_name()
-            .split(|c: char| !c.is_alphanumeric())
-            .all(|token| {
-                matches!(
-                    crate::model::layer_kind(Some(token)),
-                    LayerKind::Wall | LayerKind::Unknown
-                )
-            })
+    crate::layers::wall_name_roles(p.layer_name()).1
 }
 
 fn charge(work: &mut usize, amount: usize) -> Result<(), String> {

@@ -1,11 +1,8 @@
 //! Opt-in wall-clock spans for a single CLI scan. Timings never enter scan artifacts.
 use serde::Serialize;
-use std::{
-    cell::RefCell, fs::OpenOptions, io::BufWriter, marker::PhantomData, path::Path, rc::Rc,
-    time::Instant,
-};
+use std::{cell::RefCell, fs, io::Write, marker::PhantomData, path::Path, rc::Rc, time::Instant};
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Timing {
     stage: &'static str,
@@ -31,12 +28,8 @@ impl Trace {
     }
 }
 
-/// Start and write an explicit local timing sidecar. The single-threaded scan
-/// records inclusive spans; subtract direct child durations for exclusive time.
-pub fn capture(path: &Path, scan: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    if path.exists() {
-        return Err("stage profile already exists; choose a fresh file".into());
-    }
+/// Run a profiled scan whose output transaction includes a timing snapshot.
+pub fn capture_staged(scan: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     TRACE.with_borrow_mut(|state| {
         if state.is_some() {
             return Err("a stage profile is already active on this thread".to_string());
@@ -55,10 +48,12 @@ pub fn capture(path: &Path, scan: impl FnOnce() -> Result<(), String>) -> Result
         }
     }
     let _reset = Reset;
-    scan()?;
-    let trace = TRACE
-        .with_borrow_mut(Option::take)
-        .expect("active timing trace");
+    scan()
+}
+
+/// Snapshot the trace before the enclosing output directory is committed.
+/// Close pending spans at the same timestamp without mutating the live trace.
+pub fn snapshot() -> Result<Vec<u8>, String> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Profile {
@@ -66,20 +61,43 @@ pub fn capture(path: &Path, scan: impl FnOnce() -> Result<(), String>) -> Result
         wall_ns: u64,
         spans: Vec<Timing>,
     }
-    let profile = Profile {
-        schema_version: "openplantrace.rust.stage-profile.v1",
-        wall_ns: trace.now(),
-        spans: trace.spans,
-    };
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| format!("could not create stage profile: {e}"))?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(&mut writer, &profile).map_err(|e| e.to_string())?;
-    std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
-    Ok(())
+    TRACE.with_borrow(|state| {
+        let trace = state.as_ref().ok_or("no active stage profile")?;
+        let wall_ns = trace.now();
+        let mut spans = trace.spans.clone();
+        let mut active = trace.active;
+        while let Some(i) = active {
+            spans[i].end_ns = wall_ns;
+            active = spans[i].parent;
+        }
+        serde_json::to_vec(&Profile {
+            schema_version: "openplantrace.rust.stage-profile.v1",
+            wall_ns,
+            spans,
+        })
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// Reserve an external timing file before scanning so a conflict cannot
+/// turn a successfully published bundle into a failed command.
+pub fn capture(path: &Path, scan: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("stage profile directory: {e}"))?;
+    }
+    let mut file = fs::File::create_new(path)
+        .map_err(|e| format!("could not reserve stage profile {}: {e}", path.display()))?;
+    let result = capture_staged(|| {
+        scan()?;
+        file.write_all(&snapshot()?)
+            .and_then(|_| file.flush())
+            .map_err(|e| format!("scan outputs were written, but the stage profile failed: {e}"))
+    });
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
 }
 
 pub struct Span {

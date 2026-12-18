@@ -1,8 +1,11 @@
 //! Choose coordinate-ready walls from observations. Opening hosts and measured wall extents
 //! remain in the source scan regardless of their placement status.
+pub(crate) mod authored_panel;
 pub(crate) mod authored_scope;
 pub(crate) mod bearing_spine_stock;
 pub mod connections;
+pub(crate) mod courses;
+pub(crate) mod shelving;
 mod effective;
 pub mod enclosures;
 mod exterior;
@@ -12,17 +15,45 @@ pub(crate) use exterior_cores::{append_finite_batts, rewind_finite_batts};
 pub(crate) use exterior_cores::{append_white_stock, rewind_white_stock};
 mod exterior_piers;
 pub(crate) mod finish_attachments;
+pub(crate) mod grouped_hosts;
 mod inner_mitre_stock;
 mod inner_painted_runs;
+pub(crate) mod interior_returns;
+pub(crate) mod measured_flanks;
+pub(crate) mod native_sections;
 mod one_mitre_stock;
 mod opening_flanks;
 mod outlined_insulation;
+pub(crate) mod painted_continuations;
 mod painted_junctions;
+pub(crate) mod paired_fill;
+mod repeated_hatch;
+mod sandwich;
+mod semantic_faces;
+pub(crate) mod slabs;
+pub(crate) mod recovery;
+pub(crate) mod panel_layout;
+mod panel_sheet_scope;
+pub(crate) mod seams;
+pub(crate) mod slider;
+pub(crate) mod structural_faces;
 pub use effective::effective_wall;
 pub(crate) use effective::{corner_joints, effective_page, observation_page};
+pub(crate) mod adaptive_faces;
+pub(crate) mod annotation;
+pub(crate) mod axis_resolution;
 pub(crate) mod capped_facade;
+mod capped_swing;
 mod cavity_cores;
 pub(crate) mod cavity_material;
+pub(crate) mod composite_stock;
+pub(crate) mod dark_stock;
+pub mod frame_axis;
+pub(crate) mod frame_piers;
+pub(crate) mod frame_turns;
+pub(crate) mod framed_corners;
+pub(crate) mod framed_stock;
+mod gray_strips;
 mod hatching;
 pub mod insulation;
 pub(crate) mod jamb;
@@ -32,9 +63,15 @@ pub(crate) mod masked_facade_end;
 pub(crate) mod masked_junction_stock;
 pub(crate) mod masked_partition_stock;
 mod material;
+mod open_return;
+mod opposed_leaves;
+pub(crate) mod outline_stock;
 mod overlap;
+pub(crate) mod pixel_glazing;
 pub(crate) mod pocket_stock;
+pub(crate) mod rail_stock;
 pub(crate) mod raster;
+pub(crate) mod raster_adaptive;
 pub(crate) mod raster_aligned_course;
 pub(crate) mod raster_continuations;
 pub(crate) mod raster_corner_course;
@@ -44,12 +81,15 @@ pub(crate) mod raster_interrupted_course;
 pub(crate) mod raster_jamb_return;
 pub(crate) mod raster_jamb_stocks;
 pub(crate) mod raster_narrow_course;
+pub(crate) mod raster_parallel;
 pub(crate) mod raster_transverse_course;
 pub(crate) mod recessed_stock;
 mod skew_cores;
 mod staggered_cores;
 pub(crate) mod stepped_facade;
 pub(crate) mod stroked;
+pub(crate) mod stud_returns;
+pub(crate) mod visible_stock;
 pub(crate) mod wall_layers;
 pub(crate) mod white_mitres;
 pub(crate) mod white_nested;
@@ -71,6 +111,8 @@ pub enum WallStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WallReason {
+    PairedWallNetwork,
+    RepeatedFurnitureGrid,
     SupportedRoomBoundary,
     AuthoredWallInRoomComponent,
     SupportedPhysicalEndpoints,
@@ -85,9 +127,18 @@ pub enum WallReason {
     PaintedCoreBetweenWallFaces,
     InsulatedDoorJamb,
     ContrastingCappedWallFaces,
+    EnclosedAnnotation,
+    PairedSwingReturns,
+    DetachedPostOutline,
+    SeparatedRasterDetail,
+    NestedFrameOutline,
     ContrastingBentWallFaces,
     IndependentlyOutlinedPaintedBody,
     SourceBoundedDoorJambFlanks,
+    SourceBoundedMeasuredFlank,
+    SourceBoundedInsulatedPartition,
+    SourceBoundedGroupedFrame,
+    SourceBoundedSlidingFrame,
     SourceBoundedPaintedJunctionSpan,
     SourceBoundedVisibleInsulationAssembly,
     InsulationFinishVisibilityMissing,
@@ -108,6 +159,24 @@ pub enum WallReason {
     SourceBoundedInteriorCore,
     SourceBoundedWallLining,
     SourceBoundedStaggeredPaintedCore,
+    SourceBoundedInteriorReturn,
+    SourceBoundedInsulationWave,
+    SourceBoundedParallelStrip,
+    SourceBoundedStructuralFaces,
+    SourceBoundedDarkStock,
+    SourceBoundedVisibleStock,
+    SourceBoundedFramedStock,
+    SourceBoundedStudReturn,
+    SourceBoundedRailStock,
+    SourceBoundedCompositeStock,
+    SourceBoundedGrayStrip,
+    SourceBoundedWallSection,
+    SourceBoundedOpposedLeaves,
+    SourceBoundedRasterSupport,
+    SourceBoundedRasterAnchors,
+    SourceBoundedOutlineStock,
+    SourceBoundedRasterSolid,
+    SourceBoundedFaintFaces,
     SourceBoundedCavityWall,
     SourceBoundedDoubleInsetCavityWall,
     SourceBoundedCavityWallLeaf,
@@ -141,6 +210,7 @@ pub enum WallReason {
     SourceBoundedMaskedFacadeCorner,
     SourceBoundedBearingSpine,
     SourceBoundedAnnotatedPartition,
+    SourceBoundedPrecastPanel,
     RasterFacesNeedReview,
     RasterContextBudgetExceeded,
 }
@@ -352,20 +422,49 @@ fn select_preview25(page: &PageScan, authored: bool) -> Result<Vec<WallDecision>
         }
         return select_preview24(page);
     }
-    let first_core = original_wall_observations(page).len();
-    let mut original = page.clone();
-    original.walls.truncate(first_core);
-    let mut decisions = select_preview24(&original)?;
-    append_exterior_cores(&mut original, &mut decisions);
-    if original.walls.len() != page.walls.len()
-        || !original.walls[first_core..]
+    replay_cores(&mut page.clone())
+}
+
+/// Reuse a single scratch page across the nested core, step and interior
+/// passes. These two appenders only add walls and semantic routes. Always
+/// restore the archived wall records, including fields outside same_body,
+/// before the next pass consumes them. The caller discards scratch on error.
+fn replay_cores(scratch: &mut PageScan) -> Result<Vec<WallDecision>, String> {
+    let first = original_wall_observations(scratch).len();
+    let saved = scratch.walls.split_off(first);
+    let routes = scratch.semantics.routing.len();
+    let mut decisions = select_preview24(scratch)?;
+    append_exterior_cores(scratch, &mut decisions);
+    check_and_restore_walls(
+        scratch,
+        first,
+        saved,
+        routes,
+        "exterior core provenance or finite geometry failed replay",
+    )?;
+    Ok(decisions)
+}
+
+fn check_and_restore_walls(
+    scratch: &mut PageScan,
+    first: usize,
+    saved: Vec<Wall>,
+    routes: usize,
+    error: &str,
+) -> Result<(), String> {
+    let replayed = &scratch.walls[first..];
+    if replayed.len() != saved.len()
+        || !replayed
             .iter()
-            .zip(&page.walls[first_core..])
+            .zip(&saved)
             .all(|(expected, actual)| exterior_cores::same_body(expected, actual))
     {
-        return Err("exterior core provenance or finite geometry failed replay".into());
+        return Err(error.into());
     }
-    Ok(decisions)
+    scratch.walls.truncate(first);
+    scratch.walls.extend(saved);
+    scratch.semantics.routing.truncate(routes);
+    Ok(())
 }
 
 fn select_preview26(page: &PageScan, authored: bool) -> Result<Vec<WallDecision>, String> {
@@ -375,25 +474,35 @@ fn select_preview26(page: &PageScan, authored: bool) -> Result<Vec<WallDecision>
         }
         return select_preview25(page, false);
     }
-    let first_step = page
+    replay_steps(&mut page.clone())
+}
+
+fn replay_steps(scratch: &mut PageScan) -> Result<Vec<WallDecision>, String> {
+    let first = scratch
         .walls
         .iter()
         .position(exterior_cores::is_step)
-        .unwrap_or(page.walls.len());
-    let mut original = page.clone();
-    original.walls.truncate(first_step);
-    original
-        .openings
-        .retain(|o| o.evidence != crate::model::OpeningEvidence::ExteriorFrameGap);
-    let mut decisions = select_preview25(&original, true)?;
-    append_exterior_steps(&mut original, &mut decisions);
-    if original.walls.len() != page.walls.len()
-        || !original.walls[first_step..]
-            .iter()
-            .zip(&page.walls[first_step..])
-            .all(|(expected, actual)| exterior_cores::same_body(expected, actual))
-    {
-        return Err("exterior step geometry failed authored tile replay".into());
+        .unwrap_or(scratch.walls.len());
+    let saved = scratch.walls.split_off(first);
+    let routes = scratch.semantics.routing.len();
+    let frame =
+        |o: &crate::model::Opening| o.evidence == crate::model::OpeningEvidence::ExteriorFrameGap;
+    let openings = scratch.openings.iter().any(frame).then(|| {
+        let archived = std::mem::take(&mut scratch.openings);
+        scratch.openings = archived.iter().filter(|o| !frame(o)).cloned().collect();
+        archived
+    });
+    let mut decisions = replay_cores(scratch)?;
+    append_exterior_steps(scratch, &mut decisions);
+    check_and_restore_walls(
+        scratch,
+        first,
+        saved,
+        routes,
+        "exterior step geometry failed authored tile replay",
+    )?;
+    if let Some(openings) = openings {
+        scratch.openings = openings;
     }
     Ok(decisions)
 }
@@ -427,7 +536,7 @@ fn select_preview27(page: &PageScan, authored: bool) -> Result<Vec<WallDecision>
     original
         .openings
         .retain(|o| o.evidence != crate::model::OpeningEvidence::AuthoredInteriorGap);
-    let mut decisions = select_preview26(&original, true)?;
+    let mut decisions = replay_steps(&mut original)?;
     original.placement_decisions = Some(decisions.clone());
     crate::openings::validate_exterior_window_frames(&original, true)?;
     apply_vector_assemblies(&mut original, &mut decisions);
@@ -448,8 +557,28 @@ pub(crate) fn select(page: &PageScan) -> Result<Vec<WallDecision>, String> {
     select_with_authored_scope(page, authored_scope::supports(page))
 }
 
-pub(crate) fn select_scan_v50(page: &PageScan) -> Result<Vec<WallDecision>, String> {
-    select_with_authored_scope(page, authored_scope::supports_local(page))
+pub(crate) fn select_local(page: &PageScan, revision: u8) -> Result<Vec<WallDecision>, String> {
+    let mut decisions = select_with_authored_scope(page, authored_scope::supports_local(page))?;
+    if revision >= 66 {
+        review_drafting_and_returns(page, &mut decisions);
+    }
+    if revision >= 67 {
+        raster::supported::select(page, &mut decisions, revision >= 72);
+    }
+    if revision >= 68 {
+        raster::anchored::select(page, &mut decisions, revision >= 72);
+    }
+    if revision >= 74 {
+        shelving::demote(page, &mut decisions);
+    }
+    Ok(decisions)
+}
+
+pub(crate) fn review_drafting_and_returns(page: &PageScan, decisions: &mut [WallDecision]) {
+    annotation::withhold(page, decisions);
+    open_return::withhold(page, decisions);
+    raster::separate_views(page, decisions);
+    capped_swing::select(page, decisions);
 }
 
 fn select_with_authored_scope(
@@ -518,7 +647,7 @@ pub(crate) fn apply_bounded_raster_courses(page: &mut PageScan) -> Result<(), St
     if !page
         .pdf_input
         .as_ref()
-        .is_some_and(|input| input.route == crate::input::raster::PdfRoute::Raster)
+        .is_some_and(|input| input.allows_raster_recovery())
     {
         return Ok(());
     }
@@ -529,6 +658,13 @@ pub(crate) fn apply_bounded_raster_courses(page: &mut PageScan) -> Result<(), St
     let result = raster::select_bounded_courses(page, &mut decisions);
     page.placement_decisions = Some(decisions);
     result
+}
+
+pub(crate) fn apply_tinted_raster_partitions(page: &mut PageScan) {
+    if let Some(mut decisions) = page.placement_decisions.take() {
+        raster::select_tinted_partitions(page, &mut decisions);
+        page.placement_decisions = Some(decisions);
+    }
 }
 
 fn exterior_pier(wall: &Wall) -> bool {
@@ -548,7 +684,10 @@ pub(crate) fn append_exterior_piers(
     result
 }
 
-pub(crate) fn apply_bounded_wall_context(page: &mut PageScan) -> Result<(), String> {
+pub(crate) fn apply_bounded_wall_context(
+    page: &mut PageScan,
+    intact_piers: bool,
+) -> Result<(), String> {
     if !has_bounded_wall_context(page) {
         return Ok(());
     }
@@ -557,6 +696,9 @@ pub(crate) fn apply_bounded_wall_context(page: &mut PageScan) -> Result<(), Stri
         .take()
         .ok_or("missing wall placement decisions")?;
     raster::select_isolated_courses(page, &mut decisions);
+    if intact_piers {
+        raster::select_intact_piers(page, &mut decisions);
+    }
     white_nested::select(page, &mut decisions, &page.white_nested_walls);
     page.placement_decisions = Some(decisions);
     Ok(())
@@ -567,7 +709,7 @@ pub(crate) fn has_bounded_wall_context(page: &PageScan) -> bool {
         || page
             .pdf_input
             .as_ref()
-            .is_some_and(|pdf| pdf.route == crate::input::raster::PdfRoute::Raster)
+            .is_some_and(|pdf| pdf.allows_raster_recovery())
 }
 
 pub(crate) fn rewind_exterior_recovery(page: &mut std::borrow::Cow<'_, PageScan>) {
@@ -608,11 +750,13 @@ pub(crate) fn rewind_exterior_recovery(page: &mut std::borrow::Cow<'_, PageScan>
 }
 
 pub(crate) struct ExteriorReplayPolicy {
+    pub intact_piers: bool,
     pub signed_terminal_proof: bool,
     pub overhead_frames: bool,
     pub rough_glazing: bool,
     pub double_inset_cores: bool,
     pub bounded_raster_courses: bool,
+    pub tinted_raster_partitions: bool,
     pub layerless_overhead: bool,
     pub terminal_overhead_stock: bool,
     pub coextensive_wall_assemblies: bool,
@@ -631,23 +775,26 @@ pub(crate) struct ExteriorReplayPolicy {
     pub short_partition_batt_piers: bool,
     pub exterior_white_stock: bool,
     pub white_stock_overhead: bool,
+    pub structural_recovery: bool,
+    pub split_partitions: bool,
+    pub repeated_casing: bool,
 }
 
 pub(crate) fn validate_exterior_recovery(
-    base: &PageScan,
+    mut measured: PageScan,
     saved: &PageScan,
-    early_decisions: Option<&[WallDecision]>,
+    early_decisions: Option<Vec<WallDecision>>,
     policy: ExteriorReplayPolicy,
 ) -> Result<(), String> {
-    let mut measured = base.clone();
+    let first = measured.walls.len();
+    let has_early_decisions = early_decisions.is_some();
     if let Some(decisions) = early_decisions {
-        measured.placement_decisions = Some(decisions.to_vec());
+        measured.placement_decisions = Some(decisions);
     }
     append_exterior_piers(&mut measured, policy.signed_terminal_proof)?;
-    let first = base.walls.len();
     crate::openings::exterior_swing::append(&mut measured)?;
-    if early_decisions.is_some() {
-        apply_bounded_wall_context(&mut measured)?;
+    if has_early_decisions {
+        apply_bounded_wall_context(&mut measured, policy.intact_piers)?;
     }
     if policy.overhead_frames {
         crate::openings::overhead_frame::append(&mut measured)?;
@@ -660,6 +807,9 @@ pub(crate) fn validate_exterior_recovery(
     }
     if policy.bounded_raster_courses {
         apply_bounded_raster_courses(&mut measured)?;
+    }
+    if policy.tinted_raster_partitions {
+        apply_tinted_raster_partitions(&mut measured);
     }
     if policy.layerless_overhead {
         crate::openings::layerless_overhead::append(&mut measured)?;
@@ -716,7 +866,15 @@ pub(crate) fn validate_exterior_recovery(
         append_white_overhead(&mut measured)?;
     }
     if policy.outlined_exterior_batts {
-        crate::openings::batt_window_frames::append(&mut measured)?;
+        crate::openings::batt_window_frames::append(&mut measured, policy.structural_recovery)?;
+    }
+    if policy.structural_recovery {
+        structural_faces::apply(&mut measured)?;
+        measured_flanks::append(&mut measured)?;
+        if policy.split_partitions {
+            structural_faces::split::append_with_policy(&mut measured, policy.repeated_casing)?;
+        }
+        grouped_hosts::apply(&mut measured)?;
     }
     if measured.walls.len() != saved.walls.len() || measured.walls[first..] != saved.walls[first..]
     {
@@ -768,6 +926,9 @@ pub(crate) fn validate_exterior_recovery(
                             || bearing_spine_stock::is_stock(w)
                             || exterior_cores::is_finite_batt(w)
                             || exterior_cores::is_white_stock(w)
+                            || measured_flanks::is_stock(w)
+                            || structural_faces::split::is_stock(w)
+                            || grouped_hosts::is_stock(w)
                     })
                     .map(|w| w.id.as_str()),
             )
@@ -828,6 +989,9 @@ pub(crate) fn original_wall_observations(page: &PageScan) -> &[Wall] {
                 || exterior_pier(wall)
                 || exterior_cores::is_finite_batt(wall)
                 || exterior_cores::is_white_stock(wall)
+                || measured_flanks::is_stock(wall)
+                || structural_faces::split::is_stock(wall)
+                || grouped_hosts::is_stock(wall)
         })
         .unwrap_or(page.walls.len());
     &page.walls[..end]
@@ -860,9 +1024,7 @@ pub(crate) fn select_preview19(page: &PageScan) -> Result<Vec<WallDecision>, Str
     Ok(decisions)
 }
 
-pub(crate) use outlined_insulation::{
-    requirements as finish_requirements, select as select_visible_finishes,
-};
+pub(crate) use outlined_insulation::certify_visible_finishes;
 
 /// Frozen scan v14 selection retains source-bounded doorway flanks.
 pub(crate) fn select_preview18(page: &PageScan) -> Result<Vec<WallDecision>, String> {
@@ -1268,8 +1430,8 @@ pub fn validate(page: &PageScan, required: bool) -> Result<(), String> {
     }
 }
 
-pub(crate) fn validate_scan_v50(page: &PageScan) -> Result<(), String> {
-    if page.placement_decisions.as_ref() == Some(&select_scan_v50(page)?) {
+pub(crate) fn validate_local(page: &PageScan, revision: u8) -> Result<(), String> {
+    if page.placement_decisions.as_ref() == Some(&select_local(page, revision)?) {
         return Ok(());
     }
     Err(format!(

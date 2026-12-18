@@ -1,35 +1,42 @@
-# OpenPlanTrace Rust alpha
+# OpenPlanTrace
 
-**Current source version 0.12.70-alpha.60. Review proposed placement against the original drawing.**
+OpenPlanTrace reads PDF floor plans and ASCII DXF files and turns them into proposed geometry for review. The Rust scanner works locally. It detects walls, doorways and windows, then uses supported connections to propose room outlines.
 
-OpenPlanTrace reads vector, raster and mixed PDFs and ASCII DXF. It exports observed geometry, ready wall spans, doors, windows and supported connections. The earlier scanner is available on the [legacy C# branch](https://github.com/mammle992/OpenPlanTrace/tree/codex/legacy-csharp-before-rust).
+**Experimental Â· 0.74.0-dev.9**
 
-## Build and scan
+Check every proposed placement against the drawing. Incomplete walls, furniture, symbols and uncertain scale can change a room boundary. The [Windows downloads](https://github.com/mammle992/OpenPlanTrace/releases) are older alphas. Build this checkout to try the latest scanner.
 
-With Rust 1.99.1:
+## Try the viewer
+
+Install [Rust and Cargo](https://www.rust-lang.org/tools/install) 1.99 or newer. From the repository root, run
 
 ```sh
-cargo test --locked --manifest-path rust/Cargo.toml --features onnx
-cargo build --release --locked --manifest-path rust/Cargo.toml --features onnx
-cargo check --locked --manifest-path rust/viewer/Cargo.toml
+cargo run --release --locked --manifest-path rust/viewer/Cargo.toml -- --root . --port 5077
 ```
 
-From the repository root in PowerShell:
+Open [127.0.0.1:5077](http://127.0.0.1:5077) on the same computer. Select a PDF or DXF, run the scan and compare the proposed wall material with the original. Review the room outlines and download the native scan, placement JSON or vector SVG. Starting another review replaces the current one in memory.
 
-```powershell
-.\rust\target\release\openplantrace-rs.exe scan .\samples\self-test\01-insulated-wall.pdf --out .\first-scan
-.\rust\target\release\openplantrace-rs.exe validate .\first-scan\scan.json --deep
-.\rust\target\release\openplantrace-rs.exe validate .\first-scan\placement.json --deep
+To try a small example first, use [01-insulated-wall.pdf](samples/self-test/01-insulated-wall.pdf). Expect one placed wall segment and a separate door symbol. It is a detail drawing, so it has no room to close. [All five sample drawings and expected results](samples/self-test/README.md)
+
+## Scan from the terminal
+
+Use a new output directory for each run. These commands build the CLI, scan the sample and check the saved placement against its source evidence.
+
+```sh
+cargo run --release --locked --manifest-path rust/Cargo.toml -- scan samples/self-test/01-insulated-wall.pdf --out first-scan
+cargo run --release --locked --manifest-path rust/Cargo.toml -- validate first-scan/placement.json --deep
 ```
 
-Use a fresh output directory for each scan. The five existing synthetic PDFs exercise specific vector paint and wall visibility cases. [Sample provenance](samples/self-test/README.md)
+| File | What to use it for |
+|---|---|
+| `scan.json` | Source evidence, drawing scale and decisions on which walls to place or withhold |
+| `placement.json` | Physical wall spans, openings, the wall graph and proposed rooms |
+| `connections.svg` | Inspection of connected ends and gaps at any zoom |
 
-## Alpha 60
+## What changed
 
-The scanner recovers both exposed ends of a short insulated exterior pier and links supported door and window jambs without adding wall material across the openings. The tested dwelling still has an open southwest corner. [Alpha 60 QA](docs/alpha/ALPHA-60-QA.md) · [Rust usage](rust/README.md)
+On vector sheets drawn with consistent double lines, OPT can use wall faces, jambs and opening symbols together. A doorway can form part of a room boundary while remaining physically open. Repeated shelf divisions and isolated drawing marks need independent structural support. Raster and mixed pages retain their existing scan paths.
 
-The published Windows binary on the [Releases page](https://github.com/mammle992/OpenPlanTrace/releases) is from an earlier alpha. Build the current source with the commands above.
+On 16 generated plans, the latest scanner recovered 132 previously withheld real wall spans and reconstructed all 37 reference room shapes. On 80 existing PDF controls the placement output was unchanged. These sets cover specific drawing styles. [Results, limits and test method](docs/validation.md)
 
-## License
-
-OpenPlanTrace and the authored synthetic test drawings use the [BSD 2-Clause License](LICENSE). Dependencies and embedded assets retain their own notices.
+[CLI and contributor guide](rust/README.md) Â· [Earlier versions](docs/history.md) Â· [BSD 2-Clause license](LICENSE) Â· [Third-party notices](THIRD-PARTY-NOTICES.md)

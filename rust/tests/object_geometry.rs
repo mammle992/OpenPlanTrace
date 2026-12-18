@@ -90,6 +90,21 @@ fn basin() -> Scan {
 }
 
 #[test]
+fn duplicate_members_cannot_invent_a_canonical_object_group() {
+    let mut s = basin();
+    export::validate(&s).unwrap();
+    let p = &mut s.pages[0];
+    let id = p.objects[0].id.clone();
+    p.object_groups.push(ObjectGroup {
+        name: "Invented".into(),
+        member_ids: vec![id.clone(), id],
+        requires_review: false,
+        profile_signature: None,
+    });
+    assert!(export::validate(&s).unwrap_err().contains("object group"));
+}
+
+#[test]
 fn measured_object_survives_json_and_exports_its_real_outline() {
     let s = basin();
     assert_eq!(s.pages[0].objects.len(), 1);

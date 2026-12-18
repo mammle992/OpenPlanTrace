@@ -1,7 +1,6 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+#[cfg(feature = "onnx")]
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "onnx")]
 pub fn run(args: Vec<String>) -> Result<(), String> {
@@ -54,6 +53,7 @@ pub fn run(_args: Vec<String>) -> Result<(), String> {
     Err("object review requires an ONNX-enabled Rust build".into())
 }
 
+#[cfg(feature = "onnx")]
 pub fn bounded_source(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let file = fs::File::open(path).map_err(|e| e.to_string())?;

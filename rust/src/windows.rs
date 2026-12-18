@@ -26,6 +26,14 @@ impl Line<'_> {
 const DIST: f64 = 1.5;
 const CELL: f64 = 8.;
 
+// A stack of short strokes can put several different ends at the same
+// station. Reversing the host then changes which end appears next to the
+// gap. A retraced cap of identical length is not a competing fragment.
+fn competing_fragments((a, x): (f64, Line), (b, y): (f64, Line)) -> bool {
+    const EPS: f64 = 1e-5;
+    (a - b).abs() <= EPS && x.len().max(y.len()) < DIST && (x.len() - y.len()).abs() > EPS
+}
+
 fn drafted_fixture(p: &Primitive) -> bool {
     p.layer_category_override.is_none()
         && p.layer.as_deref().is_some_and(|layer| {
@@ -183,9 +191,22 @@ pub(crate) fn assemblies(
             }
         }
         js.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id.cmp(b.1.id)));
-        for pair in js.windows(2) {
+        for (i, pair) in js.windows(2).enumerate() {
             let (a, j1) = pair[0];
-            let (b, j2) = pair[1];
+            let (mut b, mut j2) = pair[1];
+            // One very short mark inside the pane can split a pair of real
+            // jambs. Skip it only if neither adjacent pair can qualify and
+            // the two complete rails below prove it touches neither rail.
+            let mut orphan = None;
+            if j2.len() < DIST
+                && let Some(&(c, j3)) = js.get(i + 2)
+                && j2.len() < 0.55 * j1.len().min(j3.len())
+                && b - a > DIST
+                && c - b > DIST
+            {
+                orphan = Some(j2);
+                (b, j2) = (c, j3);
+            }
             let width = b - a;
             let guard = (o.snap_tolerance * 1.5).max(w.thickness * 1.25);
             if j1.id == j2.id
@@ -203,6 +224,23 @@ pub(crate) fn assemblies(
             {
                 continue;
             }
+            // Detached furniture slats can resemble two rails with tiny
+            // end ticks. Only veto when both ends have competing fragments
+            // and every candidate rail stays beyond the same wall face.
+            // A recessed frame with unique jambs remains admissible.
+            let side = (j1.a - w.start).cross(u).signum();
+            let detached = |l: Line| {
+                [l.a, l.b]
+                    .iter()
+                    .all(|p| (*p - w.start).cross(u) * side > w.thickness * 0.5 + DIST)
+            };
+            let mut slats = orphan.is_none()
+                && i > 0
+                && i + 2 < js.len()
+                && competing_fragments(pair[0], js[i - 1])
+                && competing_fragments(pair[1], js[i + 2])
+                && detached(j1)
+                && detached(j2);
             let mut ix = BTreeSet::new();
             for key in bins(j1.a, j1.b, DIST) {
                 if let Some(ids) = ends.get(&key) {
@@ -239,7 +277,23 @@ pub(crate) fn assemblies(
                 if offset.abs() > (3. * o.snap_tolerance).max(w.thickness * 3.) {
                     continue;
                 }
+                if let Some(tick) = orphan {
+                    // Bound the entire rail, including any small slope. A
+                    // tick connected to it can instead be part of a frame.
+                    let depth = |p: Point| (p - w.start).cross(u);
+                    let clearance = 0.75 * DIST;
+                    if depth(l.a).min(depth(l.b)) <= depth(tick.a).max(depth(tick.b)) + clearance
+                        && depth(l.a).max(depth(l.b))
+                            >= depth(tick.a).min(depth(tick.b)) - clearance
+                    {
+                        continue;
+                    }
+                }
+                slats = slats && detached(l);
                 fr.push((offset, l.id))
+            }
+            if slats {
+                continue;
             }
             fr.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
             let mut offsets = Vec::new();
@@ -252,6 +306,14 @@ pub(crate) fn assemblies(
                 {
                     offsets.push(v);
                     src.insert(id);
+                }
+            }
+            if let Some(tick) = orphan {
+                let sides = [tick.a, tick.b].map(|p| (p - w.start).cross(u));
+                if !offsets.iter().any(|&v| v < sides[0].min(sides[1]))
+                    || !offsets.iter().any(|&v| v > sides[0].max(sides[1]))
+                {
+                    continue;
                 }
             }
             if offsets.len() >= 2 {
@@ -277,4 +339,84 @@ pub(crate) fn assemblies(
     drop(ends);
     glazed_panel::append(page.number, walls, &lines, &ticks, max_short, o, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{DrawingFormat, load_bytes};
+
+    // Construct a wall with a pair of rails and several short cap strokes
+    // at each end. Canonicalize the wall direction after turning the drawing,
+    // so a half turn swaps the two source stations just as in a real scan.
+    fn frame(turn: usize, depth: f64, caps: &[(f64, f64)]) -> Vec<Opening> {
+        let mut page = load_bytes(
+            DrawingFormat::Dxf,
+            b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n",
+        )
+        .unwrap()
+        .pages
+        .remove(0);
+        let p = |mut x: f64, mut y: f64| {
+            for _ in 0..turn {
+                (x, y) = (-y, x);
+            }
+            Point::new(100. + x, 100. + y)
+        };
+        let mut line = |start, end| {
+            page.primitives.push(Primitive {
+                id: page.primitives.len().to_string(),
+                layer: None,
+                layer_category_override: None,
+                stroke_width: None,
+                shape: Shape::Line { start, end },
+            });
+        };
+        for &(left, right) in caps {
+            for (x, length) in [(20., left), (32., right)] {
+                line(p(x, depth - length / 2.), p(x, depth + length / 2.));
+            }
+        }
+        for y in [depth - 0.8, depth + 0.8] {
+            line(p(20., y), p(32., y));
+        }
+        let (mut start, mut end) = (p(0., 0.), p(60., 0.));
+        if start.x > end.x || start.y > end.y {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let wall = Wall {
+            id: "host".into(),
+            page: 1,
+            start,
+            end,
+            thickness: 4.,
+            body: BodyEvidence::ParallelFaces,
+            curve: None,
+            source_ids: vec![],
+            requires_review: true,
+        };
+        assemblies(&page, &[wall], &[], &Options::default()).unwrap()
+    }
+
+    #[test]
+    fn detached_slats_never_form_a_window_after_a_quarter_turn() {
+        for turn in 0..4 {
+            // Only one direction previously passed the 55% cap length test.
+            assert!(frame(turn, 4.75, &[(0.4, 0.6), (0.25, 0.55)]).is_empty());
+            // Even if both pairs pass, the stock still has no contact.
+            assert!(frame(turn, -4.75, &[(0.4, 0.6), (0.6, 0.4)]).is_empty());
+        }
+    }
+
+    #[test]
+    fn unique_recessed_caps_or_a_rail_touching_stock_are_preserved() {
+        for turn in 0..4 {
+            assert_eq!(frame(turn, 4.75, &[(0.4, 0.6)]).len(), 1);
+            let caps = [(0.4, 0.6), (0.6, 0.4)];
+            // One complete rail falls within DIST of the face.
+            assert_eq!(frame(turn, 4.1, &caps).len(), 1);
+            assert_eq!(frame(turn, 0., &caps).len(), 1);
+            assert_eq!(frame(turn, 4.75, &[(0.4, 0.4); 2]).len(), 1);
+        }
+    }
 }

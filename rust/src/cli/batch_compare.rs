@@ -100,8 +100,10 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            "--json" => out = Some(Path::new(args.next().ok_or("missing --json path")?)),
-            "--markdown" => {
+            "--json" if out.is_none() => {
+                out = Some(Path::new(args.next().ok_or("missing --json path")?))
+            }
+            "--markdown" if markdown.is_none() => {
                 markdown = Some(Path::new(args.next().ok_or("missing --markdown path")?))
             }
             "--duration-ratio" => {
@@ -172,6 +174,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             "baselineMilliseconds":a.map(|v|v.duration_milliseconds),"candidateMilliseconds":b.map(|v|v.duration_milliseconds),"countChanges":diffs,"regressions":signals}));
     }
     let result = json!({"schemaVersion":"openplantrace.rust.batch-comparison.v1","comparedMetrics":["input status","page count","selected wall count","room count","opening count","elapsed time"],"passed":regressions==0,"regressionCount":regressions,"items":rows});
+    let mut reports = Vec::new();
     if let Some(path) = out {
         let bytes = if compact {
             serde_json::to_vec(&result)
@@ -179,9 +182,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             serde_json::to_vec_pretty(&result)
         }
         .map_err(|e| e.to_string())?;
-        super::batch::write_report(path, &bytes)?;
-    } else {
-        super::print_json(&result, compact)?;
+        reports.push((path, bytes));
     }
     if let Some(path) = markdown {
         let mut note = format!(
@@ -197,7 +198,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 ));
             }
         }
-        super::batch::write_report(path, note.as_bytes())?;
+        reports.push((path, note.into_bytes()));
+    }
+    super::outputs::write_reports(&reports)?;
+    if out.is_none() {
+        super::print_json(&result, compact)?;
     }
     if regressions > 0 && !ignore {
         Err("batch regression gate failed".into())

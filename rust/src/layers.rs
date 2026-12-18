@@ -2,7 +2,12 @@
 use crate::model::{Primitive, Shape};
 use crate::semantics::{Bounds, bounds};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    marker::PhantomData,
+    rc::Rc,
+};
 
 macro_rules! categories {
     ($($name:ident),+) => {
@@ -162,17 +167,98 @@ const HINTS: &[(&str, &[&str])] = &[
     ),
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WallName {
+    named: bool,
+    exterior: bool,
+    exclusive: bool,
+}
+
 /// An authored layer name alone can support placement only when its vocabulary
 /// identifies a single role. Geometry-based layer guesses serve inspection.
-pub(crate) fn is_named_wall(name: &str) -> bool {
+fn classify_wall_name(name: &str) -> WallName {
     let lower = name.to_lowercase();
-    let mut names = HINTS
-        .iter()
-        .filter(|(_, words)| words.iter().any(|word| lower.contains(word)));
-    names
-        .next()
-        .is_some_and(|(category, _)| *category == "Wall")
-        && names.next().is_none()
+    // The first hint category is Wall. Unrelated names need no other tests.
+    let matches = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    debug_assert_eq!(HINTS[0].0, "Wall");
+    if !matches(HINTS[0].1) || HINTS[1..].iter().any(|(_, words)| matches(words)) {
+        return WallName::default();
+    }
+    let exterior = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| matches!(word, "exterior" | "external" | "yttervegg" | "yttervegger"));
+    // The additional token test intentionally uses the original spelling:
+    // model::layer_kind has its own ASCII-only case and separator rules.
+    let exclusive = name.split(|c: char| !c.is_alphanumeric()).all(|token| {
+        matches!(
+            crate::model::layer_kind(Some(token)),
+            crate::model::LayerKind::Wall | crate::model::LayerKind::Unknown
+        )
+    });
+    WallName {
+        named: true,
+        exterior,
+        exclusive,
+    }
+}
+
+// A drawing can have hundreds of thousands of primitives on a handful of
+// layers. Cache only the pure name predicate. Overrides, source identity and
+// placement authority always remain per primitive, including during replay.
+const MAX_NAMES: usize = 512;
+const MAX_NAME_BYTES: usize = 512;
+type WallNames = HashMap<String, WallName>;
+thread_local! {
+    static WALL_NAMES: RefCell<Option<WallNames>> = const { RefCell::new(None) };
+}
+
+#[must_use]
+pub(crate) struct WallNameScope {
+    previous: Option<WallNames>,
+    thread_bound: PhantomData<Rc<()>>,
+}
+
+/// Private to the calling scan or validation. Restore any enclosing scope on
+/// every exit, including input errors and unwinding.
+pub(crate) fn cache_wall_names() -> WallNameScope {
+    WallNameScope {
+        previous: WALL_NAMES.replace(Some(HashMap::new())),
+        thread_bound: PhantomData,
+    }
+}
+
+impl Drop for WallNameScope {
+    fn drop(&mut self) {
+        WALL_NAMES.set(self.previous.take());
+    }
+}
+
+fn wall_name(name: &str) -> WallName {
+    if name.len() > MAX_NAME_BYTES {
+        return classify_wall_name(name);
+    }
+    WALL_NAMES.with_borrow_mut(|slot| {
+        let Some(cache) = slot else {
+            return classify_wall_name(name);
+        };
+        if let Some(&kind) = cache.get(name) {
+            return kind;
+        }
+        let kind = classify_wall_name(name);
+        if cache.len() < MAX_NAMES {
+            cache.insert(name.to_owned(), kind);
+        }
+        kind
+    })
+}
+
+pub(crate) fn is_named_wall(name: &str) -> bool {
+    wall_name(name).named
+}
+
+pub(crate) fn wall_name_roles(name: &str) -> (bool, bool) {
+    let role = wall_name(name);
+    (role.named, role.exclusive)
 }
 
 pub(crate) fn named_exterior_wall(primitive: &Primitive) -> Option<&str> {
@@ -186,11 +272,7 @@ pub(crate) fn named_exterior_wall(primitive: &Primitive) -> Option<&str> {
 }
 
 pub(crate) fn is_named_exterior_wall(layer: &str) -> bool {
-    layer
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| matches!(word, "exterior" | "external" | "yttervegg" | "yttervegger"))
-        && is_named_wall(layer)
+    wall_name(layer).exterior
 }
 
 #[derive(Serialize)]
@@ -360,6 +442,111 @@ mod tests {
             shape,
         }
     }
+
+    #[test]
+    fn cached_wall_names_match_exhaustive_hints_and_keep_overrides_local() {
+        let classify = |name: &str| {
+            let lower = name.to_lowercase();
+            let categories: Vec<_> = HINTS
+                .iter()
+                .filter(|(_, words)| words.iter().any(|word| lower.contains(word)))
+                .map(|(kind, _)| *kind)
+                .collect();
+            let wall = categories == ["Wall"];
+            let exterior = wall
+                && lower.split(|c: char| !c.is_alphanumeric()).any(|token| {
+                    matches!(token, "exterior" | "external" | "yttervegg" | "yttervegger")
+                });
+            let exclusive = wall
+                && name.split(|c: char| !c.is_alphanumeric()).all(|token| {
+                    matches!(
+                        crate::model::layer_kind(Some(token)),
+                        crate::model::LayerKind::Wall | crate::model::LayerKind::Unknown
+                    )
+                });
+            (wall, exterior, (wall, exclusive))
+        };
+        let check = |name: &str| {
+            let expected = classify(name);
+            for _ in 0..2 {
+                assert_eq!(
+                    (
+                        is_named_wall(name),
+                        is_named_exterior_wall(name),
+                        wall_name_roles(name)
+                    ),
+                    expected,
+                    "{name}"
+                );
+            }
+        };
+        {
+            let _scope = cache_wall_names();
+            for name in [
+                " Yttervegger ",
+                "Ä-YTTERVEGG",
+                "A-Wall",
+                "Exterior-wall",
+                "exteriorwall",
+                "Wall-WIND",
+                "A-wall-GlaZ",
+                "YTTERVEGG-EQPM",
+                "Window-Wall",
+                "Room",
+                "Vegg-brann",
+                "",
+                "(unlayered)",
+            ] {
+                check(name);
+            }
+            for (_, hints) in HINTS {
+                for hint in *hints {
+                    check(&format!("A-WALL-EXTERNAL-{hint}"));
+                }
+            }
+            let mut p = primitive(
+                Some("Exterior-wall"),
+                Shape::Line {
+                    start: Point::default(),
+                    end: Point::new(1., 2.),
+                },
+            );
+            for role in [
+                None,
+                Some(LayerCategory::Furniture),
+                Some(LayerCategory::Wall),
+            ] {
+                p.layer_category_override = role;
+                assert_eq!(
+                    named_exterior_wall(&p).is_some(),
+                    role != Some(LayerCategory::Furniture)
+                );
+                assert_eq!(
+                    crate::openings::physical_jambs::structural(&p),
+                    role != Some(LayerCategory::Furniture)
+                );
+            }
+            p.layer = Some(" A-EXTERNAL-WALL-WIND ".into());
+            p.layer_category_override = None;
+            assert!(named_exterior_wall(&p).is_some());
+            assert!(!crate::openings::physical_jambs::structural(&p));
+            let count = || WALL_NAMES.with_borrow(|slot| slot.as_ref().unwrap().len());
+            let before = count();
+            {
+                let _nested = cache_wall_names();
+                check(&"WALL-".repeat(MAX_NAME_BYTES));
+                assert_eq!(count(), 0);
+                for i in 0..MAX_NAMES + 2 {
+                    check(&format!("WALL-{i}"));
+                }
+                assert_eq!(count(), MAX_NAMES);
+            }
+            assert_eq!(count(), before);
+        }
+        WALL_NAMES.with_borrow(|slot| assert!(slot.is_none()));
+        check("A-WALL-EXTERNAL");
+    }
+
     #[test]
     fn classifies_authored_categories_and_preserves_weak_and_ambiguous_evidence() {
         let line = Shape::Line {

@@ -12,6 +12,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{BTreeSet, HashMap, HashSet},
 };
 
@@ -131,11 +132,28 @@ impl Frame {
     }
 
     fn extent(self, corners: [Point; 4]) -> Option<Span> {
+        self.extent_where(corners, |_| true)
+    }
+
+    fn extent_near_ends(self, corners: [Point; 4], length: f64) -> Option<Span> {
+        self.extent_where(corners, |[[a, b], [lo, hi]]| {
+            let margin = 3.0 * self.width;
+            let near = [0., length]
+                .into_iter()
+                .any(|end| a <= end + margin && b >= end - margin);
+            // These are the original rejection conditions. Keep their comparison
+            // form (including non-finite behavior), before proving the corners.
+            !(!near || lo > margin || hi < -margin)
+        })
+    }
+
+    fn extent_where(self, corners: [Point; 4], include: impl FnOnce(Span) -> bool) -> Option<Span> {
         let p = corners.map(|p| self.local(p));
         let along = limits(p.iter().map(|q| q.x));
         let across = limits(p.iter().map(|q| q.y));
         (along[1] - along[0] > self.eps
             && across[1] - across[0] > self.eps
+            && include([along, across])
             && along.into_iter().all(|x| {
                 across
                     .into_iter()
@@ -497,22 +515,89 @@ fn propose<'a>(
     })
 }
 
-fn candidates(page: &PageScan) -> Option<Vec<Candidate>> {
-    let ids: HashSet<_> = page
-        .placement_paint_ids
-        .iter()
-        .flatten()
-        .map(String::as_str)
-        .collect();
-    if ids.is_empty() {
-        return Some(vec![]);
+/// Main stock and continued seats prove the same paint and pocket cuts on
+/// one immutable page. Never carry evidence across mutation or validation.
+struct Evidence<'a> {
+    page: &'a PageScan,
+    pockets: crate::openings::pocket_sliding::PageProof<'a>,
+    native: OnceCell<Vec<Paint<'a>>>,
+    cuts: OnceCell<Option<Vec<[Point; 4]>>>,
+}
+
+impl<'a> Evidence<'a> {
+    fn new(page: &'a PageScan) -> Self {
+        Self {
+            page,
+            pockets: crate::openings::pocket_sliding::PageProof::new(page),
+            native: OnceCell::new(),
+            cuts: OnceCell::new(),
+        }
     }
-    let native = page
-        .primitives
-        .iter()
-        .filter(|p| ids.contains(p.id.as_str()))
-        .filter_map(Paint::native)
-        .collect::<Vec<_>>();
+
+    fn cuts(&self) -> Option<&[[Point; 4]]> {
+        self.cuts
+            .get_or_init(|| self.pockets.protected_cuts().ok())
+            .as_deref()
+    }
+
+    fn native(&self) -> &[Paint<'a>] {
+        self.native.get_or_init(|| {
+            let ids: HashSet<_> = self
+                .page
+                .placement_paint_ids
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            if ids.is_empty() {
+                return vec![];
+            }
+            self.page
+                .primitives
+                .iter()
+                .filter(|p| ids.contains(p.id.as_str()))
+                .filter_map(Paint::native)
+                .collect()
+        })
+    }
+}
+
+// Replay the anchor set that existed when bearing contacts were numbered.
+// Later door and partition placements must not create a new anchor which
+// renumbers an unrelated junction. Final material checks still test every
+// placed footprint for collision.
+fn bearing_input(w: &Wall, d: &WallDecision) -> bool {
+    d.status == WallStatus::Ready
+        // Late continuations retain the original core reason, but did
+        // not exist when this graph's candidates were numbered.
+        && !super::painted_continuations::is_stock(w)
+        && !super::interior_returns::is_stock(w)
+        && !super::native_sections::is_stock(w)
+        && !super::raster_parallel::is_stock(w)
+        && !matches!(
+            d.reason,
+            WallReason::SourceBoundedGroupedFrame
+                | WallReason::SourceBoundedStructuralFaces
+                | WallReason::SourceBoundedDarkStock
+                | WallReason::SourceBoundedVisibleStock
+                | WallReason::SourceBoundedFramedStock
+                | WallReason::SourceBoundedStudReturn
+                | WallReason::SourceBoundedCompositeStock
+                | WallReason::SourceBoundedRailStock
+                | WallReason::SourceBoundedRasterSupport
+                | WallReason::SourceBoundedRasterAnchors
+                | WallReason::SourceBoundedOutlineStock
+                | WallReason::SourceBoundedRasterSolid
+                | WallReason::SourceBoundedFaintFaces
+                | WallReason::SourceBoundedSlidingFrame
+                | WallReason::SourceBoundedMeasuredFlank
+                | WallReason::SourceBoundedInsulatedPartition
+        )
+}
+
+fn candidates(evidence: &Evidence<'_>) -> Option<Vec<Candidate>> {
+    let page = evidence.page;
+    let native = evidence.native();
     if native.is_empty() {
         return Some(vec![]);
     }
@@ -521,7 +606,7 @@ fn candidates(page: &PageScan) -> Option<Vec<Candidate>> {
         .walls
         .iter()
         .zip(page.placement_decisions.iter().flatten())
-        .filter(|(w, d)| d.status == WallStatus::Ready && !is_stock(w))
+        .filter(|(w, d)| bearing_input(w, d) && !is_stock(w))
         .map(|(w, d)| (effective_wall(w, Some(d)), d))
         .collect::<Vec<_>>();
     let anchored = ready
@@ -557,15 +642,7 @@ fn candidates(page: &PageScan) -> Option<Vec<Candidate>> {
             .iter()
             .filter(|p| p.layer == seed.layer)
             .filter_map(|&paint| {
-                let position = frame.extent(paint.footprint)?;
-                let [[a, b], [lo, hi]] = position;
-                let margin = 3.0 * frame.width;
-                let near = [0., *length]
-                    .into_iter()
-                    .any(|end| a <= end + margin && b >= end - margin);
-                if !near || lo > margin || hi < -margin {
-                    return None;
-                }
+                let position = frame.extent_near_ends(paint.footprint, *length)?;
                 Some(Local { paint, position })
             })
             .collect::<Vec<_>>();
@@ -632,7 +709,7 @@ fn candidates(page: &PageScan) -> Option<Vec<Candidate>> {
         }
     }
     if !found.is_empty() && !page.pocket_door_cuts.is_empty() {
-        let cuts = crate::openings::pocket_sliding::protected_cuts(page).ok()?;
+        let cuts = evidence.cuts()?;
         found.retain(|c| {
             std::iter::once(&c.material)
                 .chain(&c.bridge_material)
@@ -679,7 +756,7 @@ pub(crate) fn append(page: &mut PageScan) -> Result<(), String> {
     if page.walls.iter().any(is_stock) {
         return Err("duplicate measured bearing spine recovery".into());
     }
-    let found = candidates(page).unwrap_or_default();
+    let found = candidates(&Evidence::new(page)).unwrap_or_default();
     append_candidates(page, found)
 }
 
@@ -690,8 +767,9 @@ pub(crate) fn append_pocket_seats(page: &mut PageScan) -> Result<(), String> {
     if page.walls.iter().any(continued_pockets::is_seat) {
         return Err("duplicate bearing pocket seats".into());
     }
-    let main = accepted_spine(page, true);
-    let found = continued_pockets::derive(page, &main).unwrap_or_default();
+    let evidence = Evidence::new(page);
+    let main = accepted_spine(&evidence, true);
+    let found = continued_pockets::derive(&evidence, &main).unwrap_or_default();
     append_candidates(page, found)
 }
 
@@ -761,11 +839,12 @@ pub(crate) fn rewind_recovery(page: &mut Cow<'_, PageScan>) -> Result<bool, Stri
     Ok(true)
 }
 
-fn accepted_spine(page: &PageScan, for_material: bool) -> Vec<Candidate> {
+fn accepted_spine(evidence: &Evidence<'_>, for_material: bool) -> Vec<Candidate> {
+    let page = evidence.page;
     if !page.walls.iter().any(is_stock) {
         return vec![];
     }
-    candidates(page)
+    candidates(evidence)
         .unwrap_or_default()
         .into_iter()
         .filter(|p| matches_candidate(page, p, for_material))
@@ -789,9 +868,10 @@ fn matches_candidate(page: &PageScan, p: &Candidate, for_material: bool) -> bool
 }
 
 fn accepted(page: &PageScan, for_material: bool) -> Vec<Candidate> {
-    let mut main = accepted_spine(page, for_material);
+    let evidence = Evidence::new(page);
+    let mut main = accepted_spine(&evidence, for_material);
     if page.walls.iter().any(continued_pockets::is_seat) {
-        let pocket_seats = continued_pockets::derive(page, &main).unwrap_or_default();
+        let pocket_seats = continued_pockets::derive(&evidence, &main).unwrap_or_default();
         main.extend(
             pocket_seats
                 .into_iter()
@@ -831,12 +911,228 @@ pub(crate) fn material_contacts(page: &PageScan) -> Vec<BearingJunctionMaterial>
 mod tests {
     use super::*;
 
+    #[test]
+    fn late_painted_core_cannot_renumber_earlier_bearing_contacts() {
+        let (page, mut decisions) =
+            crate::placement::painted_junctions::tests::fixture(0., 1., false);
+        let mut wall = page.walls[0].clone();
+        let d = &mut decisions[0];
+        d.status = WallStatus::Ready;
+        d.reason = WallReason::SourceBoundedStaggeredPaintedCore;
+        assert!(bearing_input(&wall, d));
+        wall.id = format!("painted-continuation:{}", wall.id);
+        d.wall_id.clone_from(&wall.id);
+        assert!(!bearing_input(&wall, d));
+    }
+
+    #[test]
+    fn seat_evidence_rechecks_changed_page_and_preserves_failed_cuts() {
+        let doc = crate::input::load_bytes(
+            crate::input::DrawingFormat::Dxf,
+            b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA-WALL\n10\n20\n20\n30\n11\n300\n21\n30\n0\nENDSEC\n0\nEOF\n",
+        ).unwrap();
+        let mut page =
+            crate::pipeline::scan_document(doc, &crate::model::Options::default(), None, false)
+                .unwrap()
+                .pages
+                .remove(0);
+        let evidence = Evidence::new(&page);
+        assert!(evidence.cuts.get().is_none());
+        assert_eq!(evidence.cuts(), Some([].as_slice()));
+        assert!(evidence.cuts.get().is_some());
+        page.pocket_door_cuts
+            .push(crate::input::pocket_stock::RoughCut {
+                pocket_paint_source_id: "invalid".into(),
+                white_source_id: "white".into(),
+                outline: frame().footprint([1., 8.]),
+            });
+        let changed = Evidence::new(&page);
+        assert!(changed.cuts().is_none());
+        assert!(matches!(changed.cuts.get(), Some(None)));
+        assert!(changed.cuts().is_none());
+    }
+
     fn frame() -> Frame {
         Frame {
             origin: Point::new(0., 0.),
             axis: Point::new(1., 0.),
             width: 4.,
             eps: 0.00008,
+        }
+    }
+
+    // Frozen order of the original calculation: prove the rectangle first,
+    // then apply the candidate's near-end and cross-margin rejection.
+    fn original_extent_near_ends(f: Frame, corners: [Point; 4], length: f64) -> Option<Span> {
+        let p = corners.map(|p| f.local(p));
+        let along = limits(p.iter().map(|q| q.x));
+        let across = limits(p.iter().map(|q| q.y));
+        let position = (along[1] - along[0] > f.eps
+            && across[1] - across[0] > f.eps
+            && along.into_iter().all(|x| {
+                across
+                    .into_iter()
+                    .all(|y| p.iter().any(|q| f.eq(q.x, x) && f.eq(q.y, y)))
+            }))
+        .then_some([along, across])?;
+        let [[a, b], [lo, hi]] = position;
+        let margin = 3.0 * f.width;
+        let near = [0., length]
+            .into_iter()
+            .any(|end| a <= end + margin && b >= end - margin);
+        if !near || lo > margin || hi < -margin {
+            return None;
+        }
+        Some(position)
+    }
+
+    fn span_bits(span: Span) -> [[u64; 2]; 2] {
+        span.map(|pair| pair.map(f64::to_bits))
+    }
+
+    fn outline(f: Frame, [[a, b], [lo, hi]]: Span) -> [Point; 4] {
+        [
+            f.world(a, lo),
+            f.world(b, lo),
+            f.world(b, hi),
+            f.world(a, hi),
+        ]
+    }
+
+    #[test]
+    fn near_end_prefilter_matches_original_rectangle_proof_at_boundaries() {
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for scale in [0.001, 1., 1000.] {
+            for origin in [
+                Point::new(0., 0.),
+                Point::new(123.25, -89.75),
+                Point::new(1_000_000., -1_000_000.),
+            ] {
+                for angle in [0_f64, std::f64::consts::FRAC_PI_2, 0.37, -1.2] {
+                    let f = Frame {
+                        origin,
+                        axis: Point::new(angle.cos(), angle.sin()),
+                        width: 4. * scale,
+                        eps: (4. * scale * 2e-5_f64).max(1e-7),
+                    };
+                    let length = 100. * scale;
+                    let margin = 3.0 * f.width;
+                    for along in [
+                        [-margin - 2. * scale, -margin],
+                        [-margin - 2. * scale, -margin - f.eps],
+                        [-scale, scale],
+                        [margin, margin + 2. * scale],
+                        [margin + f.eps, margin + 2. * scale],
+                        [40. * scale, 46. * scale],
+                        [length - margin - 2. * scale, length - margin],
+                        [length - scale, length + 3. * scale],
+                        [length + margin + f.eps, length + margin + 2. * scale],
+                    ] {
+                        for across in [
+                            [-2. * scale, 2. * scale],
+                            [-margin - 2. * scale, -margin],
+                            [-margin - 2. * scale, -margin - f.eps],
+                            [margin, margin + 2. * scale],
+                            [margin + f.eps, margin + 2. * scale],
+                            [30. * scale, 34. * scale],
+                            [0., 0.],
+                        ] {
+                            for jitter in [0., 0.25 * f.eps, f.eps, 2. * f.eps, 0.2 * scale] {
+                                let mut corners = outline(f, [along, across]);
+                                corners[1] = corners[1]
+                                    + f.axis * jitter
+                                    + Point::new(-f.axis.y, f.axis.x) * jitter;
+                                for rotation in 0..4 {
+                                    let corners =
+                                        std::array::from_fn(|i| corners[(i + rotation) % 4]);
+                                    let expected = original_extent_near_ends(f, corners, length);
+                                    let actual = f.extent_near_ends(corners, length);
+                                    assert_eq!(
+                                        actual.map(span_bits),
+                                        expected.map(span_bits),
+                                        "frame={f:?}, corners={corners:?}"
+                                    );
+                                    if actual.is_some() {
+                                        accepted += 1;
+                                    } else {
+                                        rejected += 1;
+                                    }
+                                    let mut reversed = corners;
+                                    reversed.reverse();
+                                    assert_eq!(
+                                        f.extent_near_ends(reversed, length).map(span_bits),
+                                        original_extent_near_ends(f, reversed, length)
+                                            .map(span_bits)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            accepted > 500,
+            "positive rectangle evidence must be exercised"
+        );
+        assert!(
+            rejected > 500,
+            "distant and malformed rectangles must be exercised"
+        );
+    }
+
+    #[test]
+    fn near_end_prefilter_preserves_nonfinite_rejection_and_source_order() {
+        let f = frame();
+        let length = 100.;
+        let valid = outline(f, [[-1., 1.], [-2., 2.]]);
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.] {
+            for index in 0..4 {
+                for component in 0..2 {
+                    let mut corners = valid;
+                    if component == 0 {
+                        corners[index].x = value;
+                    } else {
+                        corners[index].y = value;
+                    }
+                    assert_eq!(
+                        f.extent_near_ends(corners, length).map(span_bits),
+                        original_extent_near_ends(f, corners, length).map(span_bits)
+                    );
+                }
+            }
+        }
+        let mut source = vec![
+            painted("duplicate", f, [[-4., 0.], [-2., 2.]]).paint,
+            painted("far", f, [[40., 46.], [-2., 2.]]).paint,
+            painted("duplicate", f, [[100., 104.], [-2., 2.]]).paint,
+            painted("edge", f, [[12., 16.], [12., 16.]]).paint,
+            Paint {
+                id: "other layer",
+                layer: "annotation",
+                footprint: valid,
+            },
+        ];
+        for _ in 0..2 {
+            let project = |original| {
+                source
+                    .iter()
+                    .filter(|p| p.layer == "interior bearing wall")
+                    .filter_map(|p| {
+                        let position = if original {
+                            original_extent_near_ends(f, p.footprint, length)
+                        } else {
+                            f.extent_near_ends(p.footprint, length)
+                        }?;
+                        Some((p.id, span_bits(position)))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let expected = project(true);
+            assert_eq!(expected.len(), 3);
+            assert_eq!(project(false), expected);
+            source.reverse();
         }
     }
 

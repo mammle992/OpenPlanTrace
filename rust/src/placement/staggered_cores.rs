@@ -41,6 +41,13 @@ impl Frame {
     }
 
     fn rectangle(&self, band: &Band<'_>) -> Option<[f64; 4]> {
+        self.rectangle_with_band_filter::<false>(band)
+    }
+
+    fn rectangle_with_band_filter<const NEAR_CORE: bool>(
+        &self,
+        band: &Band<'_>,
+    ) -> Option<[f64; 4]> {
         let points = band.corners.map(|p| self.coordinates(p));
         let extent = |get: fn(Point) -> f64| {
             let vals = points.map(get);
@@ -51,6 +58,17 @@ impl Frame {
         };
         let [a, b] = extent(|p| p.x);
         let [lo, hi] = extent(|p| p.y);
+        // Every core or facing accepted by proof() must meet at least one of
+        // these exact face tests. Reject unrelated paint before the more costly
+        // corner-distance proof, retaining its original arithmetic and order.
+        // This does not reduce the source-work budget charged by the selector.
+        if NEAR_CORE
+            && !((lo + self.half).abs() <= self.eps
+                || (hi + self.half).abs() <= self.eps
+                || (lo - self.half).abs() <= self.eps)
+        {
+            return None;
+        }
         ([a, b].into_iter().all(|x| {
             [lo, hi].into_iter().all(|y| {
                 points
@@ -89,11 +107,14 @@ fn draw_path(id: &str) -> &str {
     id.split_once(":subpath:").map_or(id, |(path, _)| path)
 }
 
-fn structural_layer(p: &Primitive) -> Option<&str> {
+fn structural_layer<'a>(p: &'a Primitive, names: &mut HashMap<&'a str, bool>) -> Option<&'a str> {
     let name = p.layer.as_deref()?;
     match p.layer_category_override {
         Some(_) => (p.layer_kind() == LayerKind::Wall).then_some(name),
-        None => material::wall_name(name).1.then_some(name),
+        None => names
+            .entry(name)
+            .or_insert_with(|| material::wall_name(name).1)
+            .then_some(name),
     }
 }
 
@@ -133,6 +154,7 @@ fn covered_length(intervals: &mut [Interval<'_>]) -> f64 {
     covered
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Proof<'a> {
     core: &'a str,
     finishes: Vec<&'a str>,
@@ -140,11 +162,22 @@ struct Proof<'a> {
 }
 
 fn proof<'a>(wall: &Wall, f: &Frame, layer: &Layer<'a>) -> Option<Proof<'a>> {
+    proof_with_band_filter::<true>(wall, f, layer)
+}
+
+// The unfiltered instantiation is used only by differential tests against the
+// earlier proof. Both paths retain identical source ordering and exact checks.
+fn proof_with_band_filter<'a, const FILTER_BANDS: bool>(
+    wall: &Wall,
+    f: &Frame,
+    layer: &Layer<'a>,
+) -> Option<Proof<'a>> {
     let mut core = None;
     let mut finishes = [Vec::new(), Vec::new()];
     let mut finish_widths = [Vec::new(), Vec::new()];
     for band in &layer.bands {
-        let Some([lo, hi, inner, outer]) = f.rectangle(band) else {
+        let Some([lo, hi, inner, outer]) = f.rectangle_with_band_filter::<FILTER_BANDS>(band)
+        else {
             continue;
         };
         if lo.abs() <= f.eps
@@ -357,8 +390,9 @@ fn select_certified(page: &PageScan, decisions: &mut [WallDecision], segmented: 
     }
     let mut layers = HashMap::<&str, Layer<'_>>::new();
     let mut paint_to_layer = HashMap::new();
+    let mut names = HashMap::new();
     for p in &page.primitives {
-        let Some(name) = structural_layer(p) else {
+        let Some(name) = structural_layer(p, &mut names) else {
             continue;
         };
         let rectangle = authorized.contains(p.id.as_str());
@@ -385,7 +419,7 @@ fn select_certified(page: &PageScan, decisions: &mut [WallDecision], segmented: 
         return;
     }
     for p in &page.primitives {
-        if let Some(layer) = structural_layer(p).and_then(|name| layers.get_mut(name))
+        if let Some(layer) = structural_layer(p, &mut names).and_then(|name| layers.get_mut(name))
             && let Shape::Line { start, end } = p.shape
         {
             layer.rails.push(Rail {
@@ -531,6 +565,165 @@ fn select_certified(page: &PageScan, decisions: &mut [WallDecision], segmented: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_names_do_not_override_per_primitive_layer_roles() {
+        use crate::layers::LayerCategory;
+        let cases = [
+            (Some("A-WALL"), None, true),
+            (Some("A-WALL"), Some(LayerCategory::Door), false),
+            (Some("A-WALL"), Some(LayerCategory::Unknown), false),
+            (Some("A-WALL"), Some(LayerCategory::Wall), true),
+            (Some("A-WALL"), None, true),
+            (Some("a-wall"), None, true),
+            (Some("FURNITURE"), Some(LayerCategory::Wall), true),
+            (Some("FURNITURE"), None, false),
+            (Some("FURNITURE"), Some(LayerCategory::Door), false),
+            (Some("A-WALL-FURNITURE"), None, false),
+            (None, Some(LayerCategory::Wall), false),
+        ];
+        let primitives: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (name, category, _))| Primitive {
+                id: format!("primitive-{i}"),
+                layer: name.map(str::to_owned),
+                layer_category_override: *category,
+                stroke_width: None,
+                shape: Shape::Line {
+                    start: Point::default(),
+                    end: Point::new(1., 0.),
+                },
+            })
+            .collect();
+        for reversed in [false, true] {
+            let mut names = HashMap::new();
+            for index in (0..cases.len()).map(|i| if reversed { cases.len() - 1 - i } else { i }) {
+                let (name, _, expected) = cases[index];
+                assert_eq!(
+                    structural_layer(&primitives[index], &mut names),
+                    name.filter(|_| expected)
+                );
+            }
+            assert!(names.contains_key("A-WALL") && names.contains_key("a-wall"));
+            assert_eq!(names.len(), 4);
+        }
+    }
+
+    #[test]
+    fn irrelevant_paint_filter_preserves_full_proof_across_transforms_and_boundaries() {
+        let distractor_ids: Vec<_> = (0..48).map(|i| format!("unrelated-paint-{i}")).collect();
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for angle in [0., std::f64::consts::FRAC_PI_2, 0.37_f64] {
+            let axis = Point::new(angle.cos(), angle.sin());
+            let normal = Point::new(-axis.y, axis.x);
+            for origin in [
+                Point::default(),
+                Point::new(157., -31.),
+                Point::new(1e7, -3e6),
+            ] {
+                for scale in [0.001, 1., 1000.] {
+                    let at = |x: f64, y: f64| origin + axis * (x * scale) + normal * (y * scale);
+                    let mut wall = Wall {
+                        id: "measured-core".into(),
+                        page: 1,
+                        start: at(0., 0.),
+                        end: at(80., 0.),
+                        thickness: 8. * scale,
+                        body: BodyEvidence::FilledBody,
+                        curve: None,
+                        source_ids: vec!["core-paint".into(), "duplicate-core".into()],
+                        requires_review: true,
+                    };
+                    // Preserve the exact transformed endpoints/width accepted by
+                    // Frame::of; the reference follows the same float operations.
+                    let frame = Frame::of(&wall).unwrap();
+                    let rectangle =
+                        |x0, x1, y0, y1| [at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1)];
+                    for delta in [-2., -1., -0.999999999, 0., 0.999999999, 1., 1.000000001, 2.] {
+                        let shift = delta * frame.eps / scale;
+                        for variant in 0..6 {
+                            let mut layer = Layer::default();
+                            for (i, id) in distractor_ids.iter().enumerate() {
+                                let x = (i as f64 - 24.) * 7.;
+                                let y = 20. + i as f64 * 3.;
+                                let mut corners = rectangle(x, x + 30., y, y + 2.);
+                                if i % 2 == 0 {
+                                    corners[2] = corners[2] + axis * (0.25 * scale);
+                                }
+                                layer.bands.push(Band { id, corners });
+                            }
+                            layer.bands.push(Band {
+                                id: "core-paint",
+                                corners: rectangle(0., 80., -4., 4.),
+                            });
+                            let mut finish = rectangle(0., 80., 4. + shift, 5. + shift);
+                            if variant == 4 {
+                                finish[2] = finish[2] + axis * (frame.eps * 2.);
+                            }
+                            layer.bands.push(Band {
+                                id: "finish-upper",
+                                corners: finish,
+                            });
+                            match variant {
+                                0 | 4 => layer.bands.push(Band {
+                                    id: "finish-lower",
+                                    corners: rectangle(0., 80., -5., -4.),
+                                }),
+                                1 | 2 => {
+                                    let y = if variant == 1 { -4. } else { -5. };
+                                    layer.rails.push(Rail {
+                                        id: "lower-face-a",
+                                        start: at(0., y),
+                                        end: at(40., y),
+                                    });
+                                    layer.rails.push(Rail {
+                                        id: "lower-face-b",
+                                        start: at(40., y),
+                                        end: at(80., y),
+                                    });
+                                }
+                                3 => layer.bands.push(Band {
+                                    id: "duplicate-core",
+                                    corners: rectangle(0., 80., -4., 4.),
+                                }),
+                                _ => {}
+                            }
+                            let before = proof_with_band_filter::<false>(&wall, &frame, &layer);
+                            let after = proof(&wall, &frame, &layer);
+                            assert_eq!(
+                                after, before,
+                                "angle={angle} origin={origin:?} scale={scale} delta={delta} variant={variant}"
+                            );
+                            if before.is_some() {
+                                accepted += 1;
+                            } else {
+                                rejected += 1;
+                            }
+                            // Source order affects witness order only through the
+                            // original stable/sorted proof; check reversed input too.
+                            layer.bands.reverse();
+                            assert_eq!(
+                                proof(&wall, &frame, &layer),
+                                proof_with_band_filter::<false>(&wall, &frame, &layer)
+                            );
+                        }
+                    }
+                    wall.source_ids.clear();
+                    let empty = Layer::default();
+                    assert_eq!(
+                        proof(&wall, &frame, &empty),
+                        proof_with_band_filter::<false>(&wall, &frame, &empty)
+                    );
+                }
+            }
+        }
+        assert!(
+            accepted > 100 && rejected > 100,
+            "exercise successful and failed proofs"
+        );
+    }
 
     #[test]
     fn a_certified_polygon_may_have_a_redundant_rectangle_vertex() {

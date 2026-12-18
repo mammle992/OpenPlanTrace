@@ -17,12 +17,18 @@ const MAX_RETURN_PIECES: usize = 4;
 #[serde(rename_all = "camelCase")]
 pub struct Receipt {
     pub paint_source_id: String,
+    #[serde(default, skip_serializing_if = "no_rails")]
+    pub visible_rails: bool,
     pub pocket_source_id: String,
     pub pocket_outline: [Point; 4],
     pub face_source_ids: [String; 2],
     pub outline: [Point; 4],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_faces: Option<AuthoredFaces>,
+}
+
+fn no_rails(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -229,6 +235,27 @@ impl Form {
         ]
     }
 
+    // The heel and each side of the notched stock are separate visible
+    // polygons. A white overpaint on one rail must not erase a valid heel
+    // or allow the other side alone to certify a pair of rails.
+    fn track_stock(self, tracker: &mut VisibleFills<(u64, u8)>, id: u64, g: &Graphics) {
+        tracker.add((id, 0), self.outline());
+        for (side, (a, b)) in [(-self.half, self.chase[0]), (self.chase[1], self.half)]
+            .into_iter()
+            .enumerate()
+        {
+            let rail = [
+                self.world(self.chase_start, a),
+                self.world(self.length, a),
+                self.world(self.length, b),
+                self.world(self.chase_start, b),
+            ];
+            if g.contains_footprint(&rail) {
+                tracker.add((id, side as u8 + 1), rail);
+            }
+        }
+    }
+
     fn white_chase(self, corners: &[Point; 4]) -> bool {
         let p = corners.map(|v| self.local(v));
         let [a, b] = range(p.iter().map(|q| q.x));
@@ -374,7 +401,7 @@ struct Seed {
 }
 
 pub(super) struct Tracker {
-    stocks: VisibleFills<u64>,
+    stocks: VisibleFills<(u64, u8)>,
     masks: VisibleFills<u64>,
     seeds: Vec<Seed>,
     short: short_chase::Tracker,
@@ -476,7 +503,7 @@ impl Tracker {
             && let Some(form) = Form::new(&s.ps)
             && g.contains_footprint(&form.outline())
         {
-            self.stocks.add(path, form.outline());
+            form.track_stock(&mut self.stocks, path, g);
             self.seeds.push(Seed {
                 order: path,
                 layer: name.to_owned(),
@@ -549,7 +576,7 @@ impl Tracker {
             let [(mask, mask_outline)] = s.masks.as_slice() else {
                 continue;
             };
-            if stocks.binary_search(&s.order).is_err() || masks.binary_search(mask).is_err() {
+            if stocks.binary_search(&(s.order, 0)).is_err() || masks.binary_search(mask).is_err() {
                 continue;
             }
             let Some(left) = work.checked_sub(pens.len()) else {
@@ -601,6 +628,9 @@ impl Tracker {
             };
             let r = Receipt {
                 paint_source_id: source_id(page, s.order),
+                visible_rails: [1, 2]
+                    .into_iter()
+                    .all(|i| stocks.binary_search(&(s.order, i)).is_ok()),
                 pocket_source_id: source_id(page, *mask),
                 pocket_outline: *mask_outline,
                 face_source_ids: [a.id.to_owned(), b.id.to_owned()],
@@ -1014,7 +1044,7 @@ mod tests {
             ([0., 0., 1.], true, 4, false, true, false),
         ] {
             let mut tracker = Tracker::new(bounds);
-            tracker.stocks.add(1, corners);
+            tracker.stocks.add((1, 0), corners);
             tracker.masks.add(2, corners);
             let mut g = Graphics::new(Mat::ID, bounds);
             g.fill_device = Some(Device::Rgb);
