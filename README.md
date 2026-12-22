@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/opt-header-dark.svg">
+  <img src="docs/brand/opt-header.svg" alt="OPT" width="100%">
+</picture>
+
 # OpenPlanTrace
 
 OpenPlanTrace reads PDF floor plans and ASCII DXF files and turns them into proposed geometry for review. The Rust scanner works locally. It detects walls, doorways and windows, then uses supported connections to propose room outlines.

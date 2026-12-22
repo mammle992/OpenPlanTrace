@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="220" viewBox="0 0 1040 220" role="img" aria-label="OPT">
+  <title>OpenPlanTrace</title>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse" x="16" y="14">
+      <path d="M0 24V0H24" fill="none" stroke="#ECF2F7" stroke-width="2"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset=".32" stop-color="#FFFFFF"/>
+      <stop offset=".68" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1040" height="220" rx="16" fill="#FFFFFF"/>
+  <rect width="1040" height="220" rx="16" fill="url(#grid)"/>
+  <rect width="1040" height="220" rx="16" fill="url(#fade)"/>
+  <g fill="none">
+    <path stroke="#D6E3EF" d="M0 38H1040M0 182H1040M304 8V212M736 8V212"/>
+    <path stroke="#9DB6CA" d="M298 44l12-12M298 188l12-12M730 44l12-12M730 188l12-12"/>
+    <path stroke="#D6E3EF" stroke-dasharray="12 6 2 6" d="M0 110H278M762 110H1040"/>
+    <path stroke="#0A938F" stroke-width="2" d="M106 110h12m-6-6v12M922 110h12m-6-6v12"/>
+  </g>
+  <g transform="translate(334 60)" fill="#101722" fill-rule="evenodd">
+    <path d="M50 0H95C128 0 145 19 145 50S128 100 95 100H50C17 100 0 81 0 50S17 0 50 0ZM50 23C32 23 26 34 26 50S32 77 50 77H95C113 77 119 66 119 50S113 23 95 23Z"/>
+    <path d="M154 0H235C260 0 273 12 273 34S260 68 235 68H180V100H154V46H234Q247 46 247 34Q247 22 234 22H154Z"/>
+    <path d="M266 0H372V23H331V100H305V23H280Q278 9 266 0Z"/>
+  </g>
+</svg>
