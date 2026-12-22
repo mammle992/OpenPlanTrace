@@ -2,7 +2,7 @@
 
 On Windows, extract the whole package and double-click **openplantrace-viewer.exe**. Keep the console open. The viewer opens a browser on this PC. If needed, copy the full address printed in the console. The viewer uses an available port if its default port is busy. Each launch is a separate session.
 
-Select **Try practice plan** to scan the built-in example. Look for 11 ready spans and two orange windows. Its original is `samples\framed-walls.pdf`.
+Select **Try practice plan** to scan the built-in example. Look for 11 ready spans and two orange windows. Its original is `samples\framed-walls.pdf`. The additional 11 walls needing review are candidates. They can overlap the ready spans, so don't add those two counts together. Compare the short wall between the windows with the PDF. This build misses that part of the top wall. The door exercise in START-HERE.txt is a practice edit to a copy.
 
 For manual startup, open PowerShell in the extracted folder and run `.\openplantrace-viewer.exe --port 0 --no-browser`. If you have the source checkout, run `cargo run --release --locked --manifest-path rust/viewer/Cargo.toml -- --port 0` from the folder containing `rust` and `samples`. Open the printed loopback address. Leave the terminal running during review. The browser handles PDF display, so use a browser with a built-in PDF reader. If the embedded original is missing, open the original separately and check its page number and orientation.
 

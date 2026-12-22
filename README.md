@@ -61,9 +61,11 @@ If you built from source on one Windows x64 PC, you can run that build on anothe
 ## Try the practice drawing
 
 1. Select **Try practice plan**. The viewer scans a built-in copy of [framed-walls.pdf](samples/framed-walls.pdf). Look for 11 ready wall spans and two orange window marks. Blue shows solid material. This sample has no enclosed room.
-2. Choose **Edit plan** and **Add door or window**. Click two distinct points inside the thick left wall above the short partition. Check both coordinates, select **Door** and click **Add opening**. A green mark should span a clear gap. Try **Undo last change**.
-3. In **Edit plan** save the native scan and any corrected JSON. Use **Original scan and notes** to return to the scan and download notes. Verify the files in Downloads and keep your PDF alongside them. Press **Ctrl+C** in the terminal to stop.
-4. To switch drawings, select **Open another drawing**. If prompted, download changes and refresh. Under **Drawing or native scan**, choose a PDF or ASCII DXF. Confirm replacement and click **Replace and review**. A fresh session uses **Open and review**. File limit is 128 MiB each.
+2. Compare the top wall to the PDF. This preview misses the short section between the windows. The 11 walls needing review can overlap ready spans. Keep the counts separate.
+3. To try a hypothetical door, choose **Edit plan** and **Add door or window**. Click two distinct points inside the thick left wall above the short partition. Check both coordinates, select **Door** and click **Add opening**. A green mark should span a clear gap. Try **Undo last change**. Add the door again before saving.
+4. In **Edit plan**, choose **Save native scan** and **Download corrected JSON**. Use **Original scan and notes** to return. For a practice note, select **Investigate** on the scale item, enter a note and click **Save decision**. Use **Download local notes**. Verify the files in Downloads and keep your PDF alongside them.
+5. To switch drawings, select **Open another drawing**. If prompted, download changes and refresh. Under **Drawing or native scan**, choose a PDF or ASCII DXF. Confirm replacement and click **Replace and review**. A fresh session uses **Open and review**. File limit is 128 MiB each.
+6. When finished, press **Ctrl+C** in the terminal to stop. To practice restoring your work, start the viewer again.
 
 To resume, select the saved native JSON in **Drawing or native scan**. Expand **Restoring a saved scan?** and select the exact original PDF. For the practice plan, use `samples/framed-walls.pdf`. Open the scan, choose **Edit plan**, expand **Restore saved corrections**, select your corrected JSON and click **Verify and restore**. Restore notes separately on the review page.
 
