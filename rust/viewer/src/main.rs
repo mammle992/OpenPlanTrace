@@ -1,5 +1,6 @@
 mod projection;
 mod review;
+mod startup;
 use axum::{
     Json, Router,
     body::Body,
@@ -17,11 +18,12 @@ use openplantrace_rs::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    net::{Ipv4Addr, SocketAddrV4},
+    io::{self, IsTerminal},
     path::{Path, PathBuf},
+    process::ExitCode,
     sync::Arc,
 };
-use tokio::{fs, io::AsyncReadExt, net::TcpListener, sync::Semaphore};
+use tokio::{fs, io::AsyncReadExt, sync::Semaphore};
 use tokio_util::io::ReaderStream;
 
 const MIB: u64 = 1 << 20;
@@ -328,60 +330,43 @@ fn routes(state: Viewer) -> Router {
         .with_state(state)
 }
 #[tokio::main]
-async fn main() -> Result<(), String> {
-    let mut root = std::env::current_dir().map_err(|e| e.to_string())?;
-    let mut legacy_files = false;
-    let mut port = 5077u16;
-    let mut args = std::env::args_os().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--root") => root = args.next().ok_or("missing viewer root")?.into(),
-            Some("--legacy-files") => legacy_files = true,
-            Some("--port") => {
-                port = args
-                    .next()
-                    .and_then(|v| v.to_str()?.parse().ok())
-                    .ok_or("invalid viewer port")?
+async fn main() -> ExitCode {
+    let args = std::env::args_os().skip(1);
+    let desktop =
+        cfg!(windows) && args.len() == 0 && io::stdin().is_terminal() && io::stdout().is_terminal();
+    match run(args, desktop).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => {
+            eprintln!("OpenPlanTrace Viewer could not run. {reason}");
+            if desktop {
+                eprintln!("Press Enter to close this window.");
+                let _ = io::stdin().read_line(&mut String::new());
             }
-            Some("-h" | "--help") => {
-                println!(
-                    "openplantrace-viewer [--root DIRECTORY] [--port PORT] [--legacy-files]\nOpen the printed 127.0.0.1 address in your browser. Port 0 selects an available port. Verify your downloads before Ctrl+C stops the viewer.\nUpload drawings on the native review page. Local path requests are disabled by default. --legacy-files allows supported files under --root to be read through the legacy interface. Use a dedicated folder containing only files for review."
-                );
-                return Ok(());
-            }
-            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
+            ExitCode::FAILURE
         }
     }
-    let root = fs::canonicalize(root).await.map_err(|e| e.to_string())?;
-    if !root.is_dir() {
-        return Err("viewer root must be a directory".into());
-    }
-    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+}
+
+async fn run(args: impl Iterator<Item = std::ffi::OsString>, desktop: bool) -> Result<(), String> {
+    let Some(options) = startup::parse(args, desktop)? else {
+        println!("{}", startup::HELP);
+        return Ok(());
+    };
+    let root = fs::canonicalize(&options.root)
         .await
-        .map_err(|e| {
-            format!("Cannot open local port {port}. Try --port 0 to select a free port. {e}")
-        })?;
-    let authority = listener
-        .local_addr()
-        .map_err(|e| e.to_string())?
-        .to_string();
-    println!("OpenPlanTrace Viewer at http://{authority}");
-    if legacy_files {
-        eprintln!("Legacy local file access is enabled for supported files under --root.");
+        .map_err(|e| format!("Choose a readable folder with --root. {e}"))?;
+    if !root.is_dir() {
+        return Err("Choose a directory with --root.".into());
     }
-    eprintln!(
-        "Open this address in your browser. Verify your downloads, then press Ctrl+C here to stop."
-    );
-    axum::serve(
-        listener,
-        routes(Viewer {
-            root,
-            legacy_files,
-            authority,
-            scans: Arc::new(Semaphore::new(1)),
-            reviews: Arc::new(review::Store::default()),
-        }),
-    )
-    .await
-    .map_err(|e| e.to_string())
+    let listener = startup::bind(options.port).await?;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    let app = routes(Viewer {
+        root,
+        legacy_files: options.legacy_files,
+        authority: address.to_string(),
+        scans: Arc::new(Semaphore::new(1)),
+        reviews: Arc::new(review::Store::default()),
+    });
+    startup::announce(address.port(), &options);
+    axum::serve(listener, app).await.map_err(|e| e.to_string())
 }

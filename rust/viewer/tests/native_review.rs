@@ -519,6 +519,67 @@ fn send_form(server: &Server, url: &str, params: &[(&str, &[u8])]) -> Response {
     )
 }
 #[test]
+fn practice_plan_runs_the_real_scanner_and_cannot_replace_an_active_review() {
+    let server = Server::start();
+    let home = server.get("/");
+    assert!(home.body.contains("Try practice plan"));
+    assert!(home.body.contains("Restoring a saved scan?"));
+    let route = "/review/upload";
+    let practice: [(&str, &[u8]); 2] = [("replace", b"none"), ("practice", b"framed")];
+    let mixed = [practice[0], practice[1], ("file", b"also.json".as_slice())];
+    assert_eq!(send_form(&server, route, &mixed).status, 400);
+    let sample = send_form(&server, route, &practice);
+    assert_eq!(sample.status, 303, "{}", sample.body);
+    let url = sample.header("location");
+    let page = server.get(url);
+    assert!(page.body.contains("11 ready walls") && page.body.contains("2 opening observations"));
+    let before = server.json(&format!("{url}/placement.json"));
+    assert_eq!(before["pages"][0]["barriers"].as_array().unwrap().len(), 11);
+    assert!(
+        before["pages"][0]["openings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["kind"] == "Window")
+    );
+    let next = server.get("/");
+    assert!(next.body.contains("Replace and review") && next.body.contains("Download native scan"));
+    assert!(!next.body.contains("Try practice plan"));
+    assert_eq!(send_form(&server, route, &practice).status, 409);
+    assert_eq!(before, server.json(&format!("{url}/placement.json")));
+}
+
+#[test]
+fn browser_upload_errors_have_a_route_back_to_the_active_review() {
+    let server = Server::start();
+    let current = server.open("current.dxf", &drawing());
+    let bad = b"--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bad.json\"\r\n\r\n{\r\n--test--\r\n";
+    let headers = "Accept: text/html,application/xhtml+xml\r\nContent-Type: multipart/form-data; boundary=test\r\n";
+    assert_eq!(
+        server
+            .request("POST", "/review/upload", headers, bad)
+            .status,
+        409
+    );
+    let id = current.trim_start_matches("/review/");
+    let mut payload =
+        format!("--test\r\nContent-Disposition: form-data; name=\"replace\"\r\n\r\n{id}-0\r\n")
+            .into_bytes();
+    payload.extend_from_slice(bad);
+    let error = server.request("POST", "/review/upload", headers, &payload);
+    assert_eq!(error.status, 422);
+    assert!(error.header("content-type").starts_with("text/html"));
+    assert!(error.body.contains("Return to the start screen"));
+    assert_eq!(server.get(&current).status, 200);
+    assert!(
+        server
+            .upload("bad.json", b"{")
+            .header("content-type")
+            .starts_with("application/json")
+    );
+}
+
+#[test]
 fn corrected_copy_is_revisioned_replayable_and_separate_from_the_original() {
     let server = Server::start();
     let url = server.open("source.dxf", &drawing());
@@ -555,7 +616,11 @@ fn corrected_copy_is_revisioned_replayable_and_separate_from_the_original() {
     let corrected = format!("{url}/corrected.json?revision=1");
     assert_eq!(server.request("HEAD", &corrected, "", &[]).status, 200);
     assert_eq!(server.upload("replacement.dxf", &drawing()).status, 409);
+    let pending = server.get("/");
+    assert!(pending.body.contains("Download corrected JSON"));
+    assert!(!pending.body.contains("Replace and review"));
     let exported = server.json(&corrected);
+    assert!(server.get("/").body.contains("Replace and review"));
     assert_eq!(exported["reviewRevision"], 1);
     assert_eq!(exported["pages"][0]["unitsToMillimeters"], 50.);
     assert!(exported["pages"][0]["placementRoomReconstruction"]["rooms"].is_array());
@@ -723,6 +788,9 @@ fn notes_are_separate_bound_and_cannot_replace_unexported_decisions() {
         200
     );
     assert_eq!(server.upload("other.dxf", &drawing()).status, 409);
+    let pending = server.get("/");
+    assert!(pending.body.contains("Download local notes"));
+    assert!(!pending.body.contains("Replace and review"));
     assert!(server.get(&url).body.contains("&lt;script&gt;"));
     let record = server.json(&format!("{url}/notes.json"));
     assert_eq!(record["schemaVersion"], "openplantrace.review-notes.v2");

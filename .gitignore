@@ -19,6 +19,7 @@ sample-review/
 *.dxf
 *.rvt
 *.ifc
+!samples/framed-walls.pdf
 !samples/self-test/*.pdf
 !samples/golden/semantic-smoke.dxf
 # Original-drawing screenshots stay local.

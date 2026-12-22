@@ -130,6 +130,10 @@ impl Session {
             history: RwLock::new(History::default()),
         }
     }
+    pub(super) async fn saved_copy_state(&self) -> (u64, bool) {
+        let h = self.history.read().await;
+        (h.revision, h.result.is_some())
+    }
     pub(super) async fn revision(&self) -> u64 {
         self.history.read().await.revision
     }
@@ -241,7 +245,8 @@ pub(crate) async fn show(
         .find(|p| p.page_number == number)
         .ok_or_else(conflict)?;
     let body = controls::render(&review, &q, revision, &edits, p, sheet)?;
-    Ok(html("Edit plan", &body))
+    let warning = super::reopen_warning(review.scan.len());
+    Ok(html("Edit plan", &format!("{warning}{body}")))
 }
 
 fn invalid() -> Error {

@@ -29,6 +29,7 @@ use tokio::sync::RwLock;
 pub(super) mod decisions;
 pub(super) mod edits;
 mod panels;
+mod welcome;
 
 #[derive(Default)]
 struct ReviewLayer {
@@ -236,39 +237,15 @@ fn html(title: &str, content: &str) -> Response {
 
 pub(super) async fn home(State(state): State<Viewer>) -> Response {
     let current = state.reviews.current.read().await.clone();
-    let mut recent = String::new();
-    let mut replace = r#"<input type="hidden" name="replace" value="none">"#.to_owned();
-    if let Some(r) = current {
-        let rev = r.notes.revision().await;
-        let edited = r.edits.revision().await;
-        recent = format!(
-            "<p><a href=\"/review/{}\">Continue reviewing {}</a></p>",
-            r.id,
-            escape(&r.name)
-        );
-        replace = if edited != 0 {
-            format!(
-                r#"<label class="warning"><input type="checkbox" name="replace" value="{}-{rev}-{edited}" required>I verified the saved native scan, notes and current corrections before replacing this review.</label>"#,
-                r.id
-            )
-        } else if rev == 0 {
-            format!(r#"<input type="hidden" name="replace" value="{}-0">"#, r.id)
-        } else {
-            format!(
-                r#"<label class="warning"><input type="checkbox" name="replace" value="{}-{rev}" required>I verified the scan and notes downloads for revision {rev}. Replace the current review.</label>"#,
-                r.id
-            )
-        };
+    welcome::screen(current).await
+}
+
+fn reopen_warning(length: usize) -> &'static str {
+    if length as u64 > 128 * MIB {
+        r#"<p class="warning" role="alert">This native scan exceeds the 128 MiB upload limit. You cannot reopen it here to restore edits. Before editing, use the CLI with <code>--scan-page 1</code> to scan a single PDF page. Change the page number as needed.</p>"#
+    } else {
+        ""
     }
-    html(
-        "OpenPlanTrace native review",
-        &format!(
-            r#"<section class="card"><h2>Review the material OPT will place</h2><p>Open a PDF or ASCII DXF to scan, or a native scan JSON to review a saved result. Walls are drawn from the actual placement material, including finishes and junctions.</p>
-{recent}<form method="post" action="/review/upload" enctype="multipart/form-data">{replace}<label>Drawing or native scan<input type="file" name="file" accept=".pdf,.dxf,.json" required></label><label>Original PDF for a saved scan (optional)<input type="file" name="source" accept=".pdf"></label><button type="submit">Open and review</button></form>
-<p class="muted">Files stay on this computer. Opening another drawing replaces the current review. To resume, open the downloaded native scan with its original PDF, then restore the notes file. Uploads are limited to 128 MiB per file. Stop the viewer with Ctrl+C in its terminal after checking your downloads.</p></section>
-<section class="card"><h2>Check against the original drawing</h2><p>Inspect missing or duplicated walls, furniture mistaken for material, blocked doors and windows, and unsupported connections. A supported wall is not a guarantee that the whole drawing is complete.</p><p><a href="/legacy">Open the legacy detailed viewer</a> for annotations and comparison tools. Its wall display omits some exported finish and junction material; use native review for placement material.</p></section>"#
-        ),
-    )
 }
 
 fn source_digest(bytes: &[u8]) -> String {
@@ -284,6 +261,11 @@ fn decode_scan(bytes: &[u8]) -> Result<Scan, String> {
         return Ok(scan);
     }
     let encoded: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    match encoded["schemaVersion"].as_str() {
+        Some("openplantrace.reviewed.v1") => return Err("This is a corrected copy. Open its matching native scan JSON first, then choose Edit plan and Restore saved corrections.".into()),
+        Some("openplantrace.review-notes.v1" | "openplantrace.review-notes.v2") => return Err("This file contains notes. Open the matching native scan JSON first, then restore your notes on the review page.".into()),
+        _ => {}
+    }
     if encoded["schemaVersion"].as_str() != Some(openplantrace_rs::compact::NATIVE) {
         return Err("Open a native scan.json or native compact scan. A placement file or viewer snapshot does not contain the full source evidence.".into());
     }
@@ -292,8 +274,40 @@ fn decode_scan(bytes: &[u8]) -> Result<Scan, String> {
 
 pub(super) async fn upload(
     State(state): State<Viewer>,
-    mut form: Multipart,
-) -> Result<Response, Error> {
+    headers: axum::http::HeaderMap,
+    form: Multipart,
+) -> Response {
+    let browser = headers
+        .get(header::ACCEPT)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| {
+            s.split(',')
+                .any(|t| t.trim().split(';').next() == Some("text/html"))
+        });
+    match open_review(state, form, browser).await {
+        Ok(redirect) => redirect,
+        Err((status, message)) if browser => {
+            let detail = escape(
+                message.0["error"]
+                    .as_str()
+                    .unwrap_or("Check your drawing and try again."),
+            );
+            let mut page = html(
+                "OpenPlanTrace · Could not open drawing",
+                &format!(
+                    r#"<section class="card"><h2>Could not open this drawing</h2><p class="warning">{detail}</p>
+<p>Your current review has not been replaced.</p>
+<a class="button" href="/">Return to the start screen</a></section>"#
+                ),
+            );
+            *page.status_mut() = status;
+            page
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn open_review(state: Viewer, mut form: Multipart, browser: bool) -> Result<Response, Error> {
     let permit = state
         .scans
         .clone()
@@ -317,7 +331,7 @@ pub(super) async fn upload(
         }
         let edited = old.edits.revision().await;
         if edited == 0 {
-            (format!("{}-{rev}", old.id), rev > 0)
+            (format!("{}-{rev}", old.id), browser || rev > 0)
         } else {
             (format!("{}-{rev}-{edited}", old.id), true)
         }
@@ -325,6 +339,7 @@ pub(super) async fn upload(
         ("none".to_owned(), false)
     };
     let mut confirmed = false;
+    let mut practice = false;
     let (mut file, mut source) = (None, None);
     while let Some(field) = form
         .next_field()
@@ -346,6 +361,23 @@ pub(super) async fn upload(
                 ));
             }
             confirmed = true;
+            continue;
+        }
+        if field_name == "practice" {
+            if practice
+                || field
+                    .bytes()
+                    .await
+                    .map_err(|e| error(StatusCode::BAD_REQUEST, e))?
+                    .as_ref()
+                    != b"framed"
+            {
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    "Unknown or duplicate practice plan.",
+                ));
+            }
+            practice = true;
             continue;
         }
         if field_name != "file" && field_name != "source" {
@@ -396,6 +428,23 @@ pub(super) async fn upload(
                 ));
             }
         }
+    }
+    if practice {
+        // The practice button is only available on an empty start screen.
+        // Reject stale forms and mixed payloads, even for an unedited scan.
+        if expected != "none" || !confirmed {
+            return Err(error(
+                StatusCode::CONFLICT,
+                "Return to your current review before opening a practice plan.",
+            ));
+        }
+        if file.is_some() || source.is_some() {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "Choose the practice plan or a drawing.",
+            ));
+        }
+        file = Some(welcome::practice());
     }
     if require_confirmation && !confirmed {
         return Err(error(
@@ -607,7 +656,10 @@ pub(super) async fn show(
         printed_page = p.page_number
     );
     let editor = edits::entry(&review, p.page_number).await;
-    Ok(html(&review.name, &format!("{editor}{body}")))
+    Ok(html(
+        &review.name,
+        &format!("{}{editor}{body}", reopen_warning(review.scan.len())),
+    ))
 }
 
 #[derive(Default, Deserialize)]
@@ -706,6 +758,20 @@ pub(super) async fn download(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn restore_guidance_points_to_the_right_files_and_size_limit() {
+        let limit = 128 * MIB as usize;
+        assert_eq!(reopen_warning(limit), "");
+        assert!(reopen_warning(limit + 1).contains("--scan-page"));
+        for (schema, guide) in [
+            ("openplantrace.reviewed.v1", "Restore saved corrections"),
+            ("openplantrace.review-notes.v2", "restore your notes"),
+        ] {
+            let file = json!({"schemaVersion":schema}).to_string();
+            assert!(decode_scan(file.as_bytes()).err().unwrap().contains(guide));
+        }
+    }
+
     #[test]
     fn net_areas_are_separate_from_wall_rings_and_escaped() {
         let (text, svg) = room_layer(
