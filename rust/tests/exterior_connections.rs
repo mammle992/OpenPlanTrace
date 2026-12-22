@@ -64,7 +64,7 @@ fn scan() -> Scan {
 #[test]
 fn connection_report_round_trips_without_changing_physical_placement() {
     let current = scan();
-    assert_eq!(current.schema_version, "openplantrace.rust.scan.v84");
+    assert_eq!(current.schema_version, "openplantrace.rust.scan.v85");
     export::validate(&current).unwrap();
     let report = current.pages[0].exterior_connections.as_ref().unwrap();
     assert!(!report.nodes.is_empty());

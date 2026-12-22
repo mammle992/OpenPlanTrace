@@ -674,6 +674,40 @@ fn corrected_copy_is_revisioned_replayable_and_separate_from_the_original() {
 }
 
 #[test]
+fn practice_door_close_to_the_corner_preserves_both_original_junctions() {
+    let server = Server::start();
+    let response = send_form(
+        &server,
+        "/review/upload",
+        &[("replace", b"none"), ("practice", b"framed")],
+    );
+    let url = response.header("location");
+    let before = server.json(&format!("{url}/placement.json"));
+    let corners = &before["pages"][0]["cornerJunctions"];
+    assert_eq!(corners.as_array().unwrap().len(), 2);
+    let change = send_form(
+        &server,
+        &format!("{url}/edit"),
+        &[
+            ("page", b"1"),
+            ("revision", b"0"),
+            ("action", b"addOpening"),
+            ("x1", b"35"),
+            ("x2", b"35"),
+            ("y1", b"71.67"),
+            ("y2", b"98.15"),
+            ("kind", b"Door"),
+        ],
+    );
+    assert_eq!(change.status, 303, "{}", change.body);
+    let updated = server.json(&format!("{url}/corrected.json?revision=1"));
+    let page = &updated["pages"][0];
+    assert_eq!(&page["cornerJunctions"], corners);
+    assert_eq!(page["openings"].as_array().unwrap().len(), 3);
+    assert_eq!(before, server.json(&format!("{url}/placement.json")));
+}
+
+#[test]
 fn manual_wall_and_window_edits_can_be_revised_or_reset() {
     let server = Server::start();
     let mut scan = saved_scan(&[3], true);
@@ -885,6 +919,9 @@ fn same_bytes_different_filename_requires_the_same_page_geometry() {
     let server = Server::start();
     let bytes = std::fs::read(fixtures().join("../self-test/01-insulated-wall.pdf")).unwrap();
     let url = server.open("original.pdf", &bytes);
+    let inventory = server.get(&url).body;
+    assert!(inventory.contains(">1 ready wall<"));
+    assert!(inventory.contains(">1 opening observation<"));
     let archive = server.get(&format!("{url}/scan.json")).body;
     let upload = |scan: &str, source: &[u8]| {
         send_form(

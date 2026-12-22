@@ -29,6 +29,33 @@ fn mask_reaches(shape: &Shape, b: [f64; 4]) -> bool {
     }
 }
 
+// A single compact knockout can interrupt an inscribed wall section
+// without touching the profile ends used to observe an opening. Require
+// intact margins on both faces and a full wall depth at each end. The
+// section itself stays out of the visible material inventory.
+fn interior_mask(section: &VisibleStroke, bounds: [f64; 4]) -> bool {
+    let [x, y, u, v] = bounds;
+    let t = section.width;
+    if !(x < u && y < v && (u - x).max(v - y) <= t * 0.5) {
+        return false;
+    }
+    let span = section.end - section.start;
+    let axis = span.unit();
+    let length = span.norm();
+    [
+        Point::new(x, y),
+        Point::new(x, v),
+        Point::new(u, y),
+        Point::new(u, v),
+    ]
+    .into_iter()
+    .all(|p| {
+        let d = p - section.start;
+        let station = d.dot(axis);
+        station > t && station < length - t && d.cross(axis).abs() < 0.4 * t
+    })
+}
+
 // A small opaque black arrow across a dark leaf cannot erase that leaf.
 // Never use a mark as a frame, pier or door. Only exempt single, compact
 // concave arrowheads, not rectangles, unknown blends or covering panels.
@@ -127,6 +154,7 @@ impl PaintHistory {
         }
         let mut work = 2_000_000;
         let mut accepted = vec![];
+        let mut covered_sections = vec![];
         let rows = sections(page);
         if rows.is_empty() {
             return;
@@ -164,7 +192,7 @@ impl PaintHistory {
             }
             match self.uncovered(&section, order, &mut work) {
                 Ok(true) => accepted.push(section),
-                Ok(false) => (),
+                Ok(false) => covered_sections.push(section),
                 Err(()) => return,
             }
         }
@@ -172,13 +200,13 @@ impl PaintHistory {
         if !self.profile_sections.is_empty() {
             self.profile_junctions =
                 Some(self.visible_junctions(page, &mut work).unwrap_or_default());
-            self.measure_symbols(page);
+            self.measure_symbols(page, &covered_sections);
         }
     }
 
     // Only issue receipts for the symbol's own paint, never by proximity to
     // an accepted wall. Use finite hairline bounds instead of a whole Form.
-    fn measure_symbols(&mut self, page: &PageScan) {
+    fn measure_symbols(&mut self, page: &PageScan, covered_sections: &[VisibleStroke]) {
         let count = self
             .profile_covers
             .iter()
@@ -190,6 +218,7 @@ impl PaintHistory {
             return;
         }
         let mut work = 4_000_000usize;
+        let mut mask_work = 500_000usize;
         for p in &page.primitives {
             let Some(order) = pdf_source_order(&p.id, page.page_number) else {
                 continue;
@@ -215,35 +244,63 @@ impl PaintHistory {
                 b.max.x + 1e-7,
                 b.max.y + 1e-7,
             ];
-            let mut covered = |later: u64, bounds| {
-                later > order
-                    && overlaps(r, bounds)
-                    && self.profile_pens.binary_search(&later).is_err()
-                    && self.profile_insets.binary_search(&later).is_err()
-                    && self.profile_orders.binary_search(&later).is_err()
-                    && (spend(
-                        &mut work,
-                        match &p.shape {
-                            Shape::Polyline { points, .. } => 2 * points.len(),
-                            _ => 1,
-                        },
+            let mut interior_seen = false;
+            let mut covered = |later: u64, bounds, paint_event: bool| {
+                if later <= order
+                    || !overlaps(r, bounds)
+                    || self.profile_pens.binary_search(&later).is_ok()
+                    || self.profile_insets.binary_search(&later).is_ok()
+                    || self.profile_orders.binary_search(&later).is_ok()
+                {
+                    return false;
+                }
+                let cost = match &p.shape {
+                    Shape::Polyline { points, .. } => 2 * points.len(),
+                    _ => 1,
+                };
+                if spend(&mut work, cost).is_err() {
+                    return true;
+                }
+                if !mask_reaches(&p.shape, bounds) {
+                    return false;
+                }
+                // Only the opening detector consumes profile_fill_ids. Never
+                // exempt frame strokes, multiple masks, edge contact or a
+                // contour without independently surviving wall material.
+                if fill
+                    && paint_event
+                    && !interior_seen
+                    && !covered_sections.is_empty()
+                    && spend(
+                        &mut mask_work,
+                        cost + self.profile_sections.len() + covered_sections.len(),
                     )
-                    .is_err()
-                        || mask_reaches(&p.shape, bounds))
+                    .is_ok()
+                    && self.profile_sections.iter().any(|s| s.source_id == p.id)
+                    && covered_sections
+                        .iter()
+                        .any(|s| s.source_id == p.id && interior_mask(s, bounds))
+                    && !crate::model::segment_iter(&p.shape)
+                        .any(|(a, b)| touches_segment(a, b, bounds))
+                {
+                    interior_seen = true;
+                    return false;
+                }
+                true
             };
             if self
                 .profile_covers
                 .iter()
                 .flat_map(|&(lo, hi)| &self.events[lo..hi])
                 .any(|e| {
-                    covered(e.order, e.bounds)
+                    covered(e.order, e.bounds, true)
                         && (fill || self.profile_arrows.binary_search(&e.order).is_err())
                 })
                 || self
                     .local_covers
                     .iter()
                     .chain(&self.profile_hairlines)
-                    .any(|&(later, bounds)| covered(later, bounds))
+                    .any(|&(later, bounds)| covered(later, bounds, false))
             {
                 continue;
             }

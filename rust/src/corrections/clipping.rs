@@ -47,11 +47,65 @@ fn duplicate(a: Point, b: Point, x: Point, y: Point, offset: f64) -> bool {
     u.cross(x - a).abs() <= offset && r.max(s).min(a.distance(b)) - r.min(s).max(0.) > EPS
 }
 
+// An opening can split a straight wall without disturbing the face which
+// supports its corner. Keep the two original endpoints independent.
+#[derive(Default)]
+pub(super) struct Supports {
+    pub intact: HashSet<String>,
+    ends: BTreeMap<String, Vec<Seat>>,
+}
+
+struct Seat {
+    tip: Point,
+    inward: Point,
+    width: f64,
+}
+
+impl Supports {
+    pub fn seated(&self, owner: &str, corner: &Value) -> bool {
+        let Some(ends) = self.ends.get(owner) else {
+            return false;
+        };
+        if corner["requiresReview"] != false || items(&corner["wallIds"]).len() != 2 {
+            return false;
+        }
+        let [a, b, c, d] = items(&corner["polygon"]) else {
+            return false;
+        };
+        let [Ok(a), Ok(b), Ok(c), Ok(d)] = [a, b, c, d].map(point) else {
+            return false;
+        };
+        let vertices = [a, b, c, d];
+        // Require a full-width edge against the original end face and all
+        // other vertices strictly outside the wall. Never infer a new patch.
+        ends.iter().any(|s| {
+            let side = Point::new(-s.inward.y, s.inward.x) * (s.width * 0.5);
+            (0..4).any(|i| {
+                let p = vertices[i];
+                let q = vertices[(i + 1) % 4];
+                let matches = |x: Point, y: Point| {
+                    x.distance(s.tip + side) <= EPS && y.distance(s.tip - side) <= EPS
+                };
+                (matches(p, q) || matches(q, p))
+                    && [2, 3]
+                        .into_iter()
+                        .all(|k| (vertices[(i + k) % 4] - s.tip).dot(s.inward) < -EPS)
+            })
+        })
+    }
+
+    pub fn has_tip(&self, owner: &str, a: Point, b: Point) -> bool {
+        self.ends
+            .get(owner)
+            .is_some_and(|ends| ends.iter().any(|s| s.tip == a || s.tip == b))
+    }
+}
+
 impl Sheet {
     // Only cuts entirely inside a straight span, leaving at least one
     // thickness of untouched stock at each end, preserve terminal supports.
-    pub(super) fn clip(&mut self) -> Result<HashSet<String>> {
-        let mut intact_ends = HashSet::new();
+    pub(super) fn clip(&mut self, check_seats: bool) -> Result<Supports> {
+        let mut supports = Supports::default();
         let openings: Vec<_> = self.openings.iter().map(threshold).collect::<Result<_>>()?;
         let mut budget = 8_000_000usize;
         let mut spend = |n| {
@@ -139,7 +193,29 @@ impl Sheet {
                 }
                 self.changed.insert(id.clone());
                 if interior {
-                    intact_ends.insert(id.clone());
+                    supports.intact.insert(id.clone());
+                } else if check_seats
+                    && !moved
+                    && t > EPS
+                    && w["requiresReview"] == false
+                    && let [original] = items(&w["spans"])
+                    && original["curve"].is_null()
+                {
+                    let a = point(&original["start"])?;
+                    let b = point(&original["end"])?;
+                    let axis = (b - a).unit();
+                    for (tip, inward, span, k) in [
+                        (a, axis, &spans[0], "start"),
+                        (b, axis * -1., spans.last().unwrap(), "end"),
+                    ] {
+                        if point(&span[k])? == tip {
+                            supports.ends.entry(id.clone()).or_default().push(Seat {
+                                tip,
+                                inward,
+                                width: t,
+                            });
+                        }
+                    }
                 }
                 w["spans"] = Value::Array(spans);
             }
@@ -160,7 +236,7 @@ impl Sheet {
                 return Err("Overlapping parallel wall. Edit the existing wall instead.".into());
             }
         }
-        Ok(intact_ends)
+        Ok(supports)
     }
 
     // Barrier clipping does not cut separate physical layers or corner

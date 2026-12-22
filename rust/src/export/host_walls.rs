@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod paired;
+mod review_links;
 pub(super) mod survey;
 
 // No snapping across gaps. A little transverse drafting noise is allowed
@@ -101,6 +102,7 @@ struct Cut<'a> {
 #[derive(Default)]
 struct Evidence<'a> {
     nodes: HashMap<&'a str, Point>,
+    degree: HashMap<&'a str, usize>,
     material: HashMap<&'a str, BTreeSet<&'a str>>,
     direct: BTreeMap<[Id; 2], (&'a str, Point)>,
     thresholds: HashMap<&'a str, Vec<&'a Value>>,
@@ -136,11 +138,10 @@ impl<'a> Evidence<'a> {
                 data.nodes.insert(id, p);
             }
         }
-        let mut degree = HashMap::new();
         for e in rows(&graph["edges"]) {
             for field in ["startNodeId", "endNodeId"] {
                 if let Some(id) = e[field].as_str() {
-                    *degree.entry(id).or_insert(0usize) += 1;
+                    *data.degree.entry(id).or_default() += 1;
                 }
             }
             if e["contributesWallMaterial"] == true
@@ -209,7 +210,7 @@ impl<'a> Evidence<'a> {
         // A straight split already shared by both material tips is harmless.
         // Even a logical third arm makes this a junction, not a continuation.
         for (&node, walls) in &data.material {
-            if degree.get(node) != Some(&2) || walls.len() != 2 {
+            if data.degree.get(node) != Some(&2) || walls.len() != 2 {
                 continue;
             }
             let Some(&p) = data.nodes.get(node) else {
@@ -455,14 +456,18 @@ fn assemble(data: &Evidence, mut members: Vec<Id>, cuts: &[&Cut], page: u64) -> 
 }
 
 pub(super) fn reconstruct(page: &Value) -> Value {
-    reconstruct_impl(page, None)
+    reconstruct_impl(page, None, 0)
 }
 
-pub(super) fn reconstruct_with_source(page: &Value, source: &crate::model::PageScan) -> Value {
-    reconstruct_impl(page, Some(source))
+pub(super) fn reconstruct_with_source(
+    page: &Value,
+    source: &crate::model::PageScan,
+    revision: u8,
+) -> Value {
+    reconstruct_impl(page, Some(source), revision)
 }
 
-fn reconstruct_impl(page: &Value, source: Option<&crate::model::PageScan>) -> Value {
+fn reconstruct_impl(page: &Value, source: Option<&crate::model::PageScan>, revision: u8) -> Value {
     let number = page["pageNumber"].as_u64().unwrap_or(0);
     let mut unresolved_walls = vec![];
     let data = Evidence::load(page, &mut unresolved_walls);
@@ -546,6 +551,9 @@ fn reconstruct_impl(page: &Value, source: Option<&crate::model::PageScan>) -> Va
         "requiresReview":true,"addsWallMaterial":false});
     if let Some(source) = source {
         paired::append(page, source, &data, &cuts, &mut result, &mut work);
+        if revision >= 85 && !exhausted {
+            review_links::append(page, &data, &cuts, &mut result, work);
+        }
     }
     result
 }
@@ -553,6 +561,8 @@ fn reconstruct_impl(page: &Value, source: Option<&crate::model::PageScan>) -> Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod review_links_tests;
 
     fn p(x: f64) -> Point {
         Point::new(x, 0.)

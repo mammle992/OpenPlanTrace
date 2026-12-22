@@ -248,7 +248,7 @@ impl Sheet {
         Ok(())
     }
 
-    fn finish(mut self, src: &Value) -> Result<Value> {
+    fn finish(mut self, src: &Value, check_seats: bool) -> Result<Value> {
         let mut out = json!({"pageNumber":self.number,"width":self.width,"height":self.height,
             "readyForUnattendedPlacement":false,"requiresReview":true,
             "unitsToMillimeters":src["unitsToMillimeters"],"scaleSource":src["scaleSource"]});
@@ -301,13 +301,15 @@ impl Sheet {
                 }
             }
         } else {
-            let intact_ends = self.clip()?;
+            let supports = self.clip(check_seats)?;
             let obsolete = |v: &Value| v.as_str().is_some_and(|id| self.changed.contains(id));
             corners.retain(|c| {
                 items(&c["wallIds"]).iter().all(|w| {
                     !obsolete(w)
                         || (c["materialAdded"] != false
-                            && w.as_str().is_some_and(|id| intact_ends.contains(id)))
+                            && w.as_str().is_some_and(|id| {
+                                supports.intact.contains(id) || supports.seated(id, c)
+                            }))
                 })
             });
             for w in &mut self.walls {
@@ -338,7 +340,7 @@ impl Sheet {
                 }
             }
             self.check_solids(&corners)?;
-            let lines = self.lines_with_corners(src, &corners, &intact_ends)?;
+            let lines = self.lines_with_corners(src, &corners, &supports)?;
             let prior = originals::Prior::read(src, &self.changed, &self.portals);
             let (graph, mut rooms) = rooms::reconstruct_with_source(
                 self.number,
@@ -361,13 +363,13 @@ impl Sheet {
 
     #[cfg(test)]
     fn lines(&self, src: &Value) -> Result<Vec<Line>> {
-        self.lines_with_corners(src, &[], &HashSet::new())
+        self.lines_with_corners(src, &[], &clipping::Supports::default())
     }
     fn lines_with_corners(
         &self,
         src: &Value,
         corners: &[Value],
-        intact_ends: &HashSet<String>,
+        supports: &clipping::Supports,
     ) -> Result<Vec<Line>> {
         let turns: BTreeMap<_, _> = corners
             .iter()
@@ -384,7 +386,7 @@ impl Sheet {
             }
             if !self.changed.contains(id) {
                 stable.insert(id);
-            } else if intact_ends.contains(id) {
+            } else if supports.intact.contains(id) {
                 let spans = items(&w["spans"]);
                 if let (Some(first), Some(last)) = (spans.first(), spans.last()) {
                     terminals.insert(id, ([point(&first["start"])?, point(&last["end"])?], t));
@@ -442,6 +444,7 @@ impl Sheet {
                     && let Some(id) = wall.as_str()
                     && items(&e["openingIds"]).is_empty()
                     && (stable.contains(id)
+                        || supports.has_tip(id, a, b)
                         || terminals
                             .get(id)
                             .is_some_and(|(ends, _)| ends.contains(&a) || ends.contains(&b)))
@@ -559,6 +562,14 @@ fn threshold(o: &Value) -> Result<Line> {
 /// Accept a placement derived from a validated scan. Do not load saved output
 /// as a placement. Reapply its operations and compare the entire derivative.
 pub fn apply(placement: &Value, edits: &[Value]) -> Result<Value> {
+    apply_for_scan(placement, edits, crate::model::CURRENT_NATIVE_SCAN)
+}
+
+/// Use the validated source scan's revision when replaying a saved review.
+/// Placement v3 alone cannot distinguish the original corner retention rules.
+pub fn apply_for_scan(placement: &Value, edits: &[Value], schema: &str) -> Result<Value> {
+    let revision =
+        crate::model::native_scan_revision(schema).ok_or("Unsupported native scan revision")?;
     if edits.len() > MAX_EDITS {
         return Err("Too many edits".into());
     }
@@ -609,7 +620,7 @@ pub fn apply(placement: &Value, edits: &[Value]) -> Result<Value> {
         for (n, op) in groups.remove(&number).unwrap_or_default() {
             sheet.apply(n, op)?;
         }
-        pages.push(sheet.finish(p)?);
+        pages.push(sheet.finish(p, revision >= 85)?);
     }
     if !groups.is_empty() {
         return Err("No such page".into());

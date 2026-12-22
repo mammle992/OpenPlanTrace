@@ -1,4 +1,4 @@
-use openplantrace_rs::corrections::{MAX_EDITS, apply};
+use openplantrace_rs::corrections::{MAX_EDITS, apply, apply_for_scan};
 use serde_json::{Value, json};
 
 fn sample() -> Value {
@@ -134,28 +134,102 @@ fn measured_turn() -> Value {
     src
 }
 
+fn assert_turn(src: &Value, result: &Value, retained: bool) {
+    let p = &result["pages"][0];
+    let legs = p["wallGraph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["connectionId"] == "joint")
+        .count();
+    if retained {
+        assert_eq!(p["cornerJunctions"], src["pages"][0]["cornerJunctions"]);
+        assert_eq!(legs, 2);
+    } else {
+        assert_eq!(p["cornerJunctions"], json!([]));
+        assert_eq!(legs, 0);
+    }
+}
+
 #[test]
 fn internal_cut_keeps_a_measured_bend_but_removing_an_owner_invalidates_both_legs() {
     let src = measured_turn();
     let door = opening([40, 10], [50, 10]);
-    let count = |p: &Value| {
-        p["wallGraph"]["edges"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["connectionId"] == "joint")
-            .count()
-    };
     let result = apply(&src, std::slice::from_ref(&door)).unwrap();
-    let p = &result["pages"][0];
-    assert_eq!(p["cornerJunctions"], src["pages"][0]["cornerJunctions"]);
-    assert_eq!(count(p), 2);
+    assert_turn(&src, &result, true);
     let remove = json!({"op":"removeWall","id":"down","page":3});
     for edits in [vec![door, remove], vec![opening([80, 10], [90, 10])]] {
-        let result = apply(&src, &edits).unwrap();
+        assert_turn(&src, &apply(&src, &edits).unwrap(), false);
+    }
+}
+
+#[test]
+fn close_cuts_preserve_the_seated_tip_without_changing_older_replays() {
+    let src = measured_turn();
+    // The wall is four units thick. A one-unit remnant still seats the whole end face.
+    for (end, old, current) in [(86, true, true), (89, false, true), (90, false, false)] {
+        let edits = [opening([80, 10], [end, 10])];
+        let legacy = apply_for_scan(&src, &edits, "openplantrace.rust.scan.v84").unwrap();
+        let result = apply_for_scan(&src, &edits, "openplantrace.rust.scan.v85").unwrap();
+        assert_turn(&src, &legacy, old);
+        assert_turn(&src, &result, current);
+        assert_eq!(apply(&src, &edits).unwrap(), result);
         let p = &result["pages"][0];
-        assert_eq!(count(p), 0);
-        assert_eq!(p["cornerJunctions"], json!([]));
+        assert_eq!(p["openings"], legacy["pages"][0]["openings"]);
+        assert_eq!(p["barriers"], legacy["pages"][0]["barriers"]);
+        let spans = p["barriers"][0]["spans"].as_array().unwrap();
+        assert_eq!(spans[0]["end"]["x"], 80.);
+        assert_eq!(spans.len(), if current { 2 } else { 1 });
+        if current {
+            assert_eq!(spans[1]["start"]["x"], f64::from(end));
+            assert_eq!(spans[1]["end"]["x"], 90.);
+        }
+    }
+}
+
+#[test]
+fn the_opposite_end_can_be_cut_even_with_reversed_wall_and_opening_directions() {
+    let mut src = measured_turn();
+    let p = &mut src["pages"][0];
+    let span = &mut p["barriers"][0]["spans"][0];
+    *span = json!({"start":span["end"],"end":span["start"]});
+    p["cornerJunctions"][0]["polygon"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let mut edits = [opening([89, 10], [80, 10]), opening([25, 10], [10, 10])];
+    for _ in 0..2 {
+        let result = apply(&src, &edits).unwrap();
+        assert_turn(&src, &result, true);
+        let spans = &result["pages"][0]["barriers"][0]["spans"];
+        assert_eq!(spans[0]["start"]["x"], 90.);
+        assert_eq!(spans[0]["end"]["x"], 89.);
+        assert_eq!(spans[1]["end"]["x"], 25.);
+        edits.reverse();
+    }
+}
+
+#[test]
+fn a_short_remnant_requires_the_full_perpendicular_end_face_and_both_owners() {
+    let door = opening([80, 10], [89, 10]);
+    for (index, x, y) in [
+        (0, 90, 9), // only part of the end face is seated
+        (0, 91, 8), // skewed edge
+        (1, 89, 8), // polygon folds back into the wall
+    ] {
+        let mut src = measured_turn();
+        src["pages"][0]["cornerJunctions"][0]["polygon"][index] = json!({"x":x,"y":y});
+        let result = apply(&src, std::slice::from_ref(&door)).unwrap();
+        assert_turn(&src, &result, false);
+    }
+    let src = measured_turn();
+    for change in [
+        json!({"op":"removeWall","page":3,"id":"down"}),
+        json!({"op":"editWall","page":3,"id":"down","thickness":4.,
+               "start":{"x":102,"y":12},"end":{"x":102,"y":80}}),
+    ] {
+        let result = apply(&src, &[door.clone(), change]).unwrap();
+        assert_turn(&src, &result, false);
     }
 }
 

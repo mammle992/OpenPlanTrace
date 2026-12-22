@@ -127,7 +127,7 @@ fn linked_openings(placed: &Value) -> BTreeSet<&str> {
         .collect()
 }
 fn issues(p: &PageScan, placed: &Value) -> Vec<Issue> {
-    use openplantrace_rs::placement::WallStatus;
+    use openplantrace_rs::placement::{WallReason, WallStatus};
     let mut issues = vec![];
     let mut add = |id: String, reason: String, points: Vec<Point>| {
         if issues.len() < 4096 {
@@ -205,7 +205,10 @@ fn issues(p: &PageScan, placed: &Value) -> Vec<Issue> {
         if let Some(w) = walls.get(&d.wall_id) {
             add(
                 format!("wall/{}", d.wall_id),
-                format!("Wall · {:?} · {:?}", d.status, d.reason),
+                match d.reason {
+                    WallReason::ConnectedWallNeedsReview => "Wall · Check both ends against the drawing. Look for a gap, a duplicate wall or a line from furniture before joining.".into(),
+                    _ => format!("Wall · {:?} · {:?}", d.status, d.reason),
+                },
                 vec![w.start, w.end],
             );
         }

@@ -31,16 +31,20 @@ Keep the native scan with the packet. Validation checks the scan and compares th
 
 ## Read the page in its own frame
 
-1. Require `schemaVersion` equal to `openplantrace.integration.v1`. The producer also records `engineVersion`, `scanSchema` and `placementSchema`. Version 0.76.0-dev.1 emits native v84 and placement v3. Reject unsupported schemas. Surface warnings from both the document and the selected page.
+1. Require `schemaVersion` equal to `openplantrace.integration.v1`. The producer also records `engineVersion`, `scanSchema` and `placementSchema`. Version 0.76.0-dev.2 emits native v85 and placement v3. Older scans retain their original revision when reopened. Reject unsupported schemas. Surface warnings from both the document and the selected page.
 2. Select the original page via one-based `pageNumber` or zero-based `pageIndex`. Array position is unreliable on selected-page scans. Treat IDs as local to a scan and page. Rescans with other settings or engine versions can change them.
 3. PDF coordinates in `CroppedRotatedPdfPoints` follow the displayed crop with rotation already applied. DXF coordinates in `DrawingUnits` follow the scanner's normalized drawing canvas. The origin is top left with X to the right and Y down. Use `width` and `height` for the preview. Do not apply PDF rotation again.
 4. Confirm a known dimension. Missing `unitsToMillimeters` means `requiresCalibration` is true. A paper point is not a real-world millimeter. For a known distance in millimeters divided by its length in this frame, pass the resulting factor as `--units-to-mm` when scanning. Check `scaleSource` even for inferred scales. For a bottom-left metric frame, map each point to `(x * factor, (height - y) * factor)` and account for the reflection when interpreting winding and swing sides.
 
 ## Review paired jambs
 
-Check `hostWalls.attachments` for openings that resolve on a single host axis. On v84, a second collection, `hostWalls.pairedJambAttachments`, can associate two measured wall ends of different thicknesses with a door or window. Each record names both jambs and the threshold connection. Keep both wall axes. Do not bridge the opening with material.
+Check `hostWalls.attachments` for openings that resolve on a single host axis. From v84, a second collection, `hostWalls.pairedJambAttachments`, can associate two measured wall ends of different thicknesses with a door or window. Each record names both jambs and the threshold connection. Keep both wall axes. Do not bridge the opening with material.
 
 A paired opening still appears in `hostWalls.unresolved` with `pairedAttachmentId` and reason `paired_jambs_no_single_axis`. Match by `openingId` and count it once. If a consumer needs a single host, keep the pair in review. When neither kind of attachment is available, inspect the source.
+
+From v85, the optional `hostWalls.reviewJambLinks` array suggests where to look when an observed door or window has no placement hosts. Match `openingId` to the existing unresolved opening. Each suggestion gives the original `start`, `end`, `width` and two `jambs` in that order. Each jamb identifies its material node, wall and host. Its measured `tip` may differ slightly from the observation. The shared depth across the wall faces is `commonDepth`.
+
+Draw these suggestions as review hints only. Every suggestion has `requiresReview: true` and `contributesWallMaterial: false`. It adds no threshold, cut, room boundary or extra opening. When the field is absent, leave the unresolved observations available for inspection.
 
 The viewer's corrected JSON has schema `openplantrace.reviewed.v1`. It is a separate review record. Corrections do not update this integration packet. Never treat an original attachment as proof for edited material.
 

@@ -533,7 +533,7 @@ mod tests {
     fn shared_face_and_two_rail_chains_attach_actual_jambs_to_existing_hosts() {
         let (page, native) = fixture();
         let before = reconstruct(&page);
-        let after = reconstruct_with_source(&page, &native);
+        let after = reconstruct_with_source(&page, &native, 84);
         assert_eq!(after["hosts"], before["hosts"]);
         assert_eq!(after["attachments"], before["attachments"]);
         assert_eq!(before["unresolved"][0]["reason"], "different_thickness");
@@ -561,22 +561,29 @@ mod tests {
             let (mut page, native) = fixture();
             *page.pointer_mut(ptr).unwrap() = value;
             assert!(
-                rows(&reconstruct_with_source(&page, &native)["pairedJambAttachments"]).is_empty(),
+                rows(&reconstruct_with_source(&page, &native, 84)["pairedJambAttachments"])
+                    .is_empty(),
                 "{ptr}"
             );
         }
         let (mut page, native) = fixture();
         page["cornerJunctions"] = json!([{"materialAdded":true,"polygon":[p(13.,-0.2),p(14.,-0.2),p(14.,0.2),p(13.,0.2)]}]);
-        assert!(rows(&reconstruct_with_source(&page, &native)["pairedJambAttachments"]).is_empty());
+        assert!(
+            rows(&reconstruct_with_source(&page, &native, 84)["pairedJambAttachments"]).is_empty()
+        );
     }
 
     #[test]
     fn incomplete_original_cap_or_frame_rail_is_not_interpolated() {
         let (page, mut native) = fixture();
         native.primitives[1] = line("right-cap", p(20.1, -0.9), p(20.1, 0.9));
-        assert!(rows(&reconstruct_with_source(&page, &native)["pairedJambAttachments"]).is_empty());
+        assert!(
+            rows(&reconstruct_with_source(&page, &native, 84)["pairedJambAttachments"]).is_empty()
+        );
         let (page, mut native) = fixture();
         native.primitives[3] = line("lo-b", p(15.1, -0.9), p(20., -0.9));
-        assert!(rows(&reconstruct_with_source(&page, &native)["pairedJambAttachments"]).is_empty());
+        assert!(
+            rows(&reconstruct_with_source(&page, &native, 84)["pairedJambAttachments"]).is_empty()
+        );
     }
 }

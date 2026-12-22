@@ -42,10 +42,9 @@ fn project_placement(scan: &Scan, mut result: Value) -> Result<Value, String> {
             .filter(|p| p.page_number as u64 == number)
             .ok_or("placement does not match source page")?;
         let pdf = source.pdf_input.is_some();
-        let hosts = if crate::model::native_scan_revision(&scan.schema_version)
-            .is_some_and(|revision| revision >= 84)
-        {
-            host_walls::reconstruct_with_source(page, source)
+        let revision = crate::model::native_scan_revision(&scan.schema_version).unwrap_or_default();
+        let hosts = if revision >= 84 {
+            host_walls::reconstruct_with_source(page, source, revision)
         } else {
             host_walls::reconstruct(page)
         };

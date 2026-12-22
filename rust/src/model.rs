@@ -2,8 +2,8 @@
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, Mul, Sub};
 
-pub const CURRENT_NATIVE_SCAN: &str = "openplantrace.rust.scan.v84";
-pub(crate) const CURRENT_REVISION: u8 = 84;
+pub const CURRENT_NATIVE_SCAN: &str = "openplantrace.rust.scan.v85";
+pub(crate) const CURRENT_REVISION: u8 = 85;
 
 /// Native scan revisions are consecutive. Accept only exact, published names.
 /// The bounded revision is shared by compact decoding, validation and projections.
@@ -30,7 +30,7 @@ fn native_scan_revision_checks_the_whole_name() {
             Some(n)
         );
     }
-    for suffix in ["", "0", "05", "85", "+5", "5 ", "6.0", "65537"] {
+    for suffix in ["", "0", "05", "86", "+5", "5 ", "6.0", "65537"] {
         assert_eq!(
             native_scan_revision(&format!("openplantrace.rust.scan.v{suffix}")),
             None

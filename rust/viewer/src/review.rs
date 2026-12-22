@@ -75,6 +75,7 @@ struct Review {
     scan: Bytes,
     placement: Bytes,
     has_digest: bool,
+    native_schema: String,
     notes: decisions::Notebook,
     edits: edits::Session,
     fresh: bool,
@@ -492,11 +493,12 @@ async fn open_review(state: Viewer, mut form: Multipart, browser: bool) -> Resul
         let edits=edits::Session::new(&placement);
         let fresh=!ext.eq_ignore_ascii_case("json");
         let has_digest=scan.source_sha256.is_some();
+        let native_schema=scan.schema_version.clone();
         drop(scan);
         let placement_bytes=serde_json::to_vec(&placement).map_err(|e|e.to_string())?;
         drop(placement);
         let materials=serde_json::to_vec(&view).map_err(|e|e.to_string())?;
-        Ok::<_,String>((Review{id,name,notes,edits,fresh,view,layers,has_digest,scan:scan_bytes.into(),placement:placement_bytes.into(),materials:materials.into(),source,supplied_underlay}, _permit))
+        Ok::<_,String>((Review{id,name,notes,edits,fresh,view,layers,has_digest,native_schema,scan:scan_bytes.into(),placement:placement_bytes.into(),materials:materials.into(),source,supplied_underlay}, _permit))
     }).await.map_err(|e|error(StatusCode::INTERNAL_SERVER_ERROR,e))?
         .map_err(|e|error(StatusCode::UNPROCESSABLE_ENTITY,e))?;
     *state.reviews.current.write().await = Some(Arc::new(review));
@@ -616,15 +618,24 @@ pub(super) async fn show(
     let fallback = ReviewLayer::default();
     let layer = review.layers.get(&p.page_number).unwrap_or(&fallback);
     let (summary, overlay) = (&layer.summary, &layer.overlay);
+    let suffix = |count: usize| if count == 1 { "" } else { "s" };
     let inventory = if layer.panels {
-        format!("<span>{} ready panels</span>", p.ready_wall_count)
+        format!(
+            "<span>{} ready panel{}</span>",
+            p.ready_wall_count,
+            suffix(p.ready_wall_count)
+        )
     } else {
         format!(
-            "<span>{} ready walls</span><span>{} walls needing review</span><span>{} evidence-only walls</span><span>{} opening observations</span>",
+            "<span>{} ready wall{}</span><span>{} wall{} needing review</span><span>{} evidence-only wall{}</span><span>{} opening observation{}</span>",
             p.ready_wall_count,
+            suffix(p.ready_wall_count),
             p.review_wall_count,
+            suffix(p.review_wall_count),
             p.evidence_only_wall_count,
-            p.openings.len()
+            suffix(p.evidence_only_wall_count),
+            p.openings.len(),
+            suffix(p.openings.len())
         )
     };
     let legend = if layer.panels {

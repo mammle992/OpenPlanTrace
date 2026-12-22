@@ -400,7 +400,7 @@ fn replay(
         });
     }
     let placement: Value = serde_json::from_slice(&review.placement).map_err(|e| e.to_string())?;
-    let mut packet = corrections::apply(&placement, &edits)?;
+    let mut packet = corrections::apply_for_scan(&placement, &edits, &review.native_schema)?;
     drop(placement);
     packet["scanSha256"] = json!(digest);
     packet["reviewRevision"] = json!(revision);

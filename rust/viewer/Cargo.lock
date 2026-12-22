@@ -861,7 +861,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openplantrace-rs"
-version = "0.76.0-dev.1"
+version = "0.76.0-dev.2"
 dependencies = [
  "flate2",
  "hayro",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "openplantrace-viewer"
-version = "0.76.0-dev.1"
+version = "0.76.0-dev.2"
 dependencies = [
  "axum",
  "openplantrace-rs",

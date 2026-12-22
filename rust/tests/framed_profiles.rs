@@ -144,6 +144,44 @@ fn painted_profiles_distinguish_dark_ink_from_a_local_eraser() {
 }
 
 #[test]
+fn a_remote_interior_knockout_keeps_the_frame_but_never_its_erased_stock() {
+    let original = scan("");
+    assert_eq!(original.pages[0].openings.len(), 2);
+    for (mask, sample) in [
+        ("1 g 32 90 4 5 re f", [35., 92.]),
+        ("1 g 212 83 2 3 re f", [213., 85.]),
+    ] {
+        let erased = scan(mask);
+        let openings = &erased.pages[0].openings;
+        assert_eq!(openings, &original.pages[0].openings, "{mask}");
+        assert!(
+            openings
+                .iter()
+                .all(|o| o.requires_review && o.host_wall_ids.is_empty())
+        );
+        let page = &export::placement(&erased)["pages"][0];
+        assert_eq!(material_count(page, sample), 0, "{mask}");
+        assert_eq!(sections(&erased).len() + 1, sections(&original).len());
+    }
+}
+
+#[test]
+fn a_mask_on_a_face_or_reveal_still_withholds_the_affected_frame() {
+    for mask in [
+        "1 g 30 83 2 3 re f",
+        "1 g 30 84 10 3 re f",
+        "1 g 67 58 2 4 re f",
+        "1 g 32 88 2 3 re f 32 95 2 3 re f",
+    ] {
+        let erased = scan(mask);
+        assert!(
+            erased.pages[0].openings.iter().all(|o| o.start.x > 105.),
+            "{mask}"
+        );
+    }
+}
+
+#[test]
 fn an_erased_window_rail_cannot_support_the_chain() {
     for mask in [
         "1 g 85 58 4 4 re f",
