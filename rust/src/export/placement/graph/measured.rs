@@ -345,6 +345,43 @@ pub(in crate::export::placement) fn measured_with_returns<'a>(
         page: page.page_number,
         ..Graph::default()
     };
+    // Layered sections have a final, replay-checked graph. Preserve exact
+    // tips and thresholds, including nonmaterial links around framed turns.
+    // Running the earlier section contact collector would duplicate joins.
+    if let Some(pass) = page
+        .exterior_connections
+        .as_ref()
+        .filter(|p| p.revision == 2)
+        && crate::placement::connections::v78::applicable(page)
+    {
+        let vertices: HashMap<_, _> = pass
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), g.node(n.position)))
+            .collect();
+        for e in &pass.edges {
+            let (Some(&a), Some(&b)) = (
+                vertices.get(e.start_node_id.as_str()),
+                vertices.get(e.end_node_id.as_str()),
+            ) else {
+                continue;
+            };
+            if e.kind == ConnectionKind::Wall {
+                if let [id] = e.wall_ids.as_slice() {
+                    g.run(a, b, id, &[]);
+                }
+            } else {
+                let portals: Vec<_> = e.opening_ids.iter().map(String::as_str).collect();
+                if let Some(row) = g.link(a, b, &portals) {
+                    row["connectionId"] = json!(e.id);
+                    row["connectionKind"] = json!(e.kind);
+                    row["materialWallIds"] = json!(e.wall_ids);
+                    row["sourceIds"] = json!(e.source_ids);
+                }
+            }
+        }
+        return g.finish();
+    }
     // The paired-face pass already owns every final material span and
     // threshold. Reuse its exact splits. In particular a bay with a tee
     // along the opening contains two edges sharing the same aperture ID.

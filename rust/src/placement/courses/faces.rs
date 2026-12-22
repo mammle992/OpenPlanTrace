@@ -92,9 +92,14 @@ fn supported_tips(pairs: &[FacePair]) -> usize {
     n
 }
 
-pub(super) fn collect(primitives: &[Primitive], width: f64, height: f64) -> Vec<FacePair> {
+pub(super) fn collect(
+    primitives: &[Primitive],
+    width: f64,
+    height: f64,
+    allow_detached_detail: bool,
+) -> Result<Vec<FacePair>, &'static str> {
     if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
-        return vec![];
+        return Err("invalid_page_size");
     }
     let inside = |p: Point| (0.0..=width).contains(&p.x) && (0.0..=height).contains(&p.y);
     let mut strokes = vec![];
@@ -117,27 +122,56 @@ pub(super) fn collect(primitives: &[Primitive], width: f64, height: f64) -> Vec<
         }
         strokes.push(Stroke { a, b, pen, index });
         if strokes.len() > MAX_STROKES {
-            return vec![];
+            return Err("stroke_budget");
         }
     }
     let Some(heaviest) = strokes.iter().map(|l| l.pen).max_by(f64::total_cmp) else {
-        return vec![];
+        return Err("no_visible_faces");
     };
     strokes.retain(|l| l.pen >= 0.99 * heaviest);
     if strokes.len() < 8 {
-        return vec![];
+        return Err("insufficient_heavy_faces");
+    }
+    match pair_strokes(&strokes, width.min(height)) {
+        Err("competing_face_pairs") if allow_detached_detail => {
+            // Do not reweigh the eligible pens on a subset. A competing rail
+            // on the floor itself must still bar every ambiguous pair.
+            let (axis, stop, plan) = super::isolation::plain_detail_separator(primitives, heaviest)
+                .ok_or("competing_face_pairs")?;
+            let mut halves = [vec![], vec![]];
+            for s in strokes {
+                halves[usize::from([s.a.x, s.a.y][axis] > stop)].push(s);
+            }
+            if !matches!(
+                pair_strokes(&halves[1 - plan], width.min(height)),
+                Err("competing_face_pairs")
+            ) {
+                return Err("competing_face_pairs");
+            }
+            pair_strokes(&halves[plan], width.min(height))
+        }
+        r => r,
+    }
+}
+
+fn pair_strokes(strokes: &[Stroke], short: f64) -> Result<Vec<FacePair>, &'static str> {
+    if strokes.len() < 8 {
+        return Err("insufficient_heavy_faces");
     }
     let mut used = vec![false; strokes.len()];
     let mut pairs = vec![];
     for (i, &x) in strokes.iter().enumerate() {
         for (j, &y) in strokes.iter().enumerate().skip(i + 1) {
-            let Some(mut pair) = paired(x, y, width.min(height)) else {
+            let Some(mut pair) = paired(x, y, short) else {
                 continue;
             };
             // Multiple possible pairings (e.g. three window rails) do not
             // establish a unique structural thickness. Abstain on conflict.
-            if used[i] || used[j] || pairs.len() >= MAX_PAIRS {
-                return vec![];
+            if used[i] || used[j] {
+                return Err("competing_face_pairs");
+            }
+            if pairs.len() >= MAX_PAIRS {
+                return Err("face_pair_budget");
             }
             used[i] = true;
             used[j] = true;
@@ -145,7 +179,7 @@ pub(super) fn collect(primitives: &[Primitive], width: f64, height: f64) -> Vec<
                 for (k, &l) in strokes.iter().enumerate() {
                     if cap(l, &pair, at) {
                         if used[k] || pair.caps[end].is_some() {
-                            return vec![];
+                            return Err("ambiguous_jamb_cap");
                         }
                         used[k] = true;
                         pair.caps[end] = Some(l.index);
@@ -161,9 +195,9 @@ pub(super) fn collect(primitives: &[Primitive], width: f64, height: f64) -> Vec<
         || used.iter().filter(|&&x| x).count() * 8 < used.len() * 7
         || supported_tips(&pairs) < 2
     {
-        return vec![];
+        return Err("insufficient_paired_support");
     }
-    pairs
+    Ok(pairs)
 }
 
 #[cfg(test)]
@@ -216,7 +250,7 @@ mod tests {
             let quarter = std::f64::consts::FRAC_PI_2;
             for angle in [0., 0.41, quarter, 2. * quarter, 3. * quarter] {
                 let lines = draw(&plan(), scale, angle);
-                let pairs = collect(&lines, 600. * scale, 600. * scale);
+                let pairs = collect(&lines, 600. * scale, 600. * scale, true).unwrap();
                 assert_eq!(pairs.len(), 5);
                 assert_eq!(pairs[0].faces, [0, 1]);
                 assert_eq!(pairs[1].faces, [2, 3]);
@@ -239,7 +273,7 @@ mod tests {
             if erased {
                 lines[1].stroke_width = None;
             }
-            let pairs = collect(&lines, 600., 600.);
+            let pairs = collect(&lines, 600., 600., true).unwrap_or_default();
             assert!(pairs.iter().all(|p| !p.faces.contains(&0)));
         }
     }
@@ -249,12 +283,12 @@ mod tests {
         let p = Point::new;
         let mut source = plan();
         source.push((p(0., 0.), p(50., 0.)));
-        assert!(collect(&draw(&source, 1., 0.), 600., 600.).is_empty());
+        assert!(collect(&draw(&source, 1., 0.), 600., 600., true).is_err());
         let mut grid = vec![];
         for q in [20., 30., 90., 100.] {
             grid.push((p(q, 0.), p(q, 145.)));
             grid.push((p(0., q), p(145., q)));
         }
-        assert!(collect(&draw(&grid, 1., 0.73), 600., 600.).is_empty());
+        assert!(collect(&draw(&grid, 1., 0.73), 600., 600., true).is_err());
     }
 }

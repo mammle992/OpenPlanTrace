@@ -51,6 +51,296 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn original_drawing_and_single_page_require_independent_matches_on_replay() {
+    let s = Scratch::new();
+    s.run(
+        &[
+            "scan",
+            "test.dxf",
+            "--json",
+            "scan.json",
+            "--compact-scan-gzip",
+            "scan.json.gz",
+            "--integration-json",
+            "packet.json",
+            "--placement",
+            "placement.json",
+            "--compact-json",
+        ],
+        true,
+    );
+    let mut altered = fs::read(s.0.join("test.dxf")).unwrap();
+    altered.push(b'\n');
+    fs::write(s.0.join("revision.dxf"), altered).unwrap();
+    for artifact in ["scan.json", "scan.json.gz", "packet.json", "placement.json"] {
+        for (drawing, page, valid) in [
+            ("test.dxf", "1", true),
+            ("test.dxf", "2", false),
+            ("test.dxf", "0", false),
+            ("revision.dxf", "1", false),
+            ("missing.dxf", "1", false),
+        ] {
+            s.run(
+                &[
+                    "validate",
+                    artifact,
+                    "--deep",
+                    "--source-scan",
+                    "scan.json.gz",
+                    "--source-file",
+                    drawing,
+                    "--source-page",
+                    page,
+                ],
+                valid,
+            );
+        }
+    }
+}
+
+#[test]
+fn conflicting_properties_cannot_be_hidden_by_last_key_wins() {
+    let s = Scratch::new();
+    s.run(
+        &[
+            "scan",
+            "test.dxf",
+            "--json",
+            "scan.json",
+            "--placement",
+            "placement.json",
+            "--compact-json",
+        ],
+        true,
+    );
+    for name in ["scan.json", "placement.json"] {
+        let value = fs::read_to_string(s.0.join(name)).unwrap();
+        let duplicate = value.replacen(
+            r#""pageNumber":"#,
+            r#""page\u004eumber":42,"pageNumber":"#,
+            1,
+        );
+        assert_ne!(value, duplicate);
+        fs::write(s.0.join("conflict.json"), duplicate).unwrap();
+        s.run(
+            &[
+                "validate",
+                "conflict.json",
+                "--deep",
+                "--source-scan",
+                "scan.json",
+            ],
+            false,
+        );
+        if name == "scan.json" {
+            s.run(&["validate", "conflict.json", "--deep"], false);
+            s.run(
+                &[
+                    "material-view",
+                    "conflict.json",
+                    "--material-json",
+                    "unsafe.json",
+                ],
+                false,
+            );
+            assert!(!s.0.join("unsafe.json").exists());
+        }
+    }
+}
+
+#[test]
+fn validation_diagnostics_cannot_be_written_into_missing_inputs() {
+    let s = Scratch::new();
+    for path in ["missing.json", "./missing.json", "missing.json/error.json"] {
+        s.run(&["validate", "missing.json", "--json", path], false);
+        assert!(!s.0.join("missing.json").exists());
+    }
+    s.run(&["scan", "test.dxf", "--json", "scan.json"], true);
+    s.run(
+        &[
+            "validate",
+            "scan.json",
+            "--source-scan",
+            "missing.json",
+            "--json",
+            "./missing.json",
+        ],
+        false,
+    );
+    assert!(!s.0.join("missing.json").exists());
+    s.run(
+        &[
+            "validate",
+            "scan.json",
+            "--json",
+            "first.json",
+            "--json",
+            "second.json",
+        ],
+        false,
+    );
+    assert!(!s.0.join("first.json").exists() && !s.0.join("second.json").exists());
+    s.run(
+        &["scan", "test.dxf", "--placement", "orphan/placement.json"],
+        true,
+    );
+    s.run(
+        &[
+            "validate",
+            "orphan/placement.json",
+            "--json",
+            "orphan/scan.json",
+        ],
+        false,
+    );
+    assert!(!s.0.join("orphan/scan.json").exists());
+    s.run(&["validate", "missing.json", "--json", "error.json"], false);
+    let error: Value = serde_json::from_slice(&fs::read(s.0.join("error.json")).unwrap()).unwrap();
+    assert_eq!(error["valid"], false);
+}
+
+#[cfg(windows)]
+#[test]
+fn ambiguous_windows_destinations_are_rejected_before_publication() {
+    let s = Scratch::new();
+    for path in [
+        "alias.json.",
+        "alias.json ",
+        "alias.json:hidden",
+        "NUL.json",
+        "COM1.txt",
+    ] {
+        s.run(
+            &[
+                "scan",
+                "test.dxf",
+                "--json",
+                path,
+                "--stage-profile",
+                "time.json",
+            ],
+            false,
+        );
+        assert!(!s.0.join("alias.json").exists());
+        assert!(!s.0.join("time.json").exists());
+    }
+    s.run(&["scan", "test.dxf", "--out", "bundle."], false);
+    assert!(!s.0.join("bundle").exists());
+    s.run(
+        &[
+            "scan",
+            "test.dxf",
+            "--json",
+            "company.json",
+            "--stage-profile",
+            "time.json",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn batch_reports_preserve_missing_sources_and_cannot_hide_conflicting_scale() {
+    let s = Scratch::new();
+    for args in [
+        vec!["--json", "missing.pdf"],
+        vec!["--markdown", "./missing.pdf"],
+        vec!["--json", "missing.pdf/error.json"],
+        vec!["--units-to-mm", "10", "--units-to-mm", "9"],
+    ] {
+        let mut command = vec!["batch", "test.dxf", "missing.pdf", "--out-dir", "out"];
+        command.extend(args);
+        s.run(&command, false);
+        assert!(!s.0.join("missing.pdf").exists());
+        assert!(!s.0.join("out").exists());
+    }
+    s.run(&["batch", "missing.pdf", "--out-dir", "missing.pdf"], false);
+    assert!(!s.0.join("missing.pdf").exists());
+    s.run(
+        &["batch", "test.dxf", "missing.pdf", "--out-dir", "out"],
+        false,
+    );
+    let result: Value =
+        serde_json::from_slice(&fs::read(s.0.join("out/batch.json")).unwrap()).unwrap();
+    assert_eq!(result["scanned"], 1);
+    assert_eq!(result["total"], 2);
+    assert_eq!(result["passed"], false);
+    assert!(!s.0.join("missing.pdf").exists());
+}
+
+#[test]
+fn source_scan_must_match_native_and_both_compact_representations() {
+    let s = Scratch::new();
+    s.run(
+        &[
+            "scan",
+            "test.dxf",
+            "--json",
+            "native.json",
+            "--compact-scan",
+            "compact.json",
+            "--compact-scan-gzip",
+            "compact.json.gz",
+            "--placement",
+            "placement.json",
+        ],
+        true,
+    );
+    // Both are valid native scans of the same bytes. Explicit scale is part
+    // of their semantics, even when the input digest and source IDs agree.
+    s.run(
+        &[
+            "scan",
+            "test.dxf",
+            "--units-to-mm",
+            "3.125",
+            "--json",
+            "rescaled.json",
+        ],
+        true,
+    );
+    s.run(&["validate", "rescaled.json", "--deep"], true);
+    for artifact in [
+        "native.json",
+        "compact.json",
+        "compact.json.gz",
+        "placement.json",
+    ] {
+        for source in ["native.json", "compact.json.gz"] {
+            s.run(
+                &["validate", artifact, "--deep", "--source-scan", source],
+                true,
+            );
+        }
+        s.run(
+            &[
+                "validate",
+                artifact,
+                "--source-scan",
+                "rescaled.json",
+                "--deep",
+            ],
+            false,
+        );
+        s.run(
+            &["validate", artifact, "--source-scan", "missing.json"],
+            false,
+        );
+    }
+    s.run(
+        &[
+            "validate",
+            "compact.json",
+            "--source-scan",
+            "rescaled.json",
+            "--source-scan",
+            "native.json",
+        ],
+        false,
+    );
+}
+
+#[test]
 fn draft_never_overwrites_a_scan_or_publishes_only_one_of_two_reports() {
     let s = Scratch::new();
     s.run(&["scan", "test.dxf", "--json", "scan.json"], true);

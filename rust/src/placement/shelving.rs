@@ -4,6 +4,8 @@ use super::{WallDecision, WallReason, WallStatus};
 use crate::model::{BodyEvidence, PageScan, Point, Shape, Wall};
 use std::collections::BTreeMap;
 
+pub(crate) mod casework;
+
 pub(crate) fn demote(page: &PageScan, decisions: &mut [WallDecision]) -> bool {
     // Restrict this veto to sheets consisting entirely of unclassified
     // solid bars. A floor plan with mixed evidence must remain untouched.

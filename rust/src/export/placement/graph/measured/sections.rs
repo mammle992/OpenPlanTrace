@@ -4,6 +4,7 @@
 use super::super::assembly::{apertures, intersects_aperture};
 use super::{Graph, HashMap, PageScan, Point, Wall, json, point_key, roundoff};
 use crate::model::{BodyEvidence, Primitive, Shape, inside, segment_iter};
+use crate::placement::recovery::junctions;
 use crate::placement::{WallReason, WallStatus};
 
 #[cfg(test)]
@@ -12,6 +13,36 @@ mod tests;
 // Per-arm precision in PDF points, also enforced by the independent graph
 // validator. This is only used with a single fully witnessed corner outline.
 const OUTLINE_PRECISION: f64 = 1e-7;
+
+// The placement replay verifies each section's source proof. Keep each
+// family tied to its own receipt, even on mixed vector/raster pages.
+fn witnessed(w: &Wall, reason: WallReason) -> bool {
+    let (prefix, body) = match reason {
+        WallReason::SourceBoundedWallSection => return w.id.starts_with("measured-section:"),
+        WallReason::RepeatedLayerSection if w.source_ids.len() >= 4 => {
+            ("layer-section:", BodyEvidence::ParallelFaces)
+        }
+        WallReason::SparseWallSection => ("sparse-body:", BodyEvidence::FilledBody),
+        WallReason::OverprintedCore => ("overprinted-core:", BodyEvidence::FilledBody),
+        WallReason::VerifiedWallSection
+            if matches!(w.source_ids.as_slice(), [a,b] if a!=b)
+                && w.body == BodyEvidence::ParallelFaces =>
+        {
+            ("verified-body:", BodyEvidence::ParallelFaces)
+        }
+        WallReason::VerifiedWallSection => ("verified-body:", BodyEvidence::FilledBody),
+        WallReason::OutlinedRasterSection => ("outlined-raster:", BodyEvidence::ParallelFaces),
+        WallReason::CompoundWallSection if w.source_ids.windows(2).any(|p| p[0] != p[1]) => {
+            ("compound-body:", BodyEvidence::ParallelFaces)
+        }
+        _ => return false,
+    };
+    w.id.starts_with(prefix) && w.body == body
+}
+
+fn legacy_pair(a: &Wall, b: &Wall) -> bool {
+    a.id.starts_with("measured-section:") && b.id.starts_with("measured-section:")
+}
 
 pub(super) struct Joint<'a> {
     ids: [&'a str; 2],
@@ -34,6 +65,16 @@ struct Sheet<'a> {
 }
 
 impl<'a> Sheet<'a> {
+    fn matched_pens(&self, w: &Wall) -> bool {
+        if !w.id.starts_with("verified-body:") || w.body != BodyEvidence::ParallelFaces {
+            return true;
+        }
+        let [a, b] = w.source_ids.as_slice() else {
+            return false;
+        };
+        let pen = |id: &str| self.source.get(id).and_then(|p| p.stroke_width);
+        a != b && pen(a).is_some_and(|t| t.is_finite() && t > 0. && pen(b) == Some(t))
+    }
     fn new(page: &'a PageScan) -> Self {
         let source = page.primitives.iter().map(|p| (p.id.as_str(), p)).collect();
         let masks = page
@@ -100,7 +141,7 @@ impl<'a> Sheet<'a> {
             .budget
             .checked_sub(self.masks.len() + points.len() * 5)?;
         let (dx, dy) = (b.thickness * 0.5, a.thickness * 0.5);
-        let e = if key.starts_with("pdf:") && key.contains(":path:") {
+        let e = if legacy_pair(a, b) && key.starts_with("pdf:") && key.contains(":path:") {
             OUTLINE_PRECISION
         } else {
             roundoff(a).max(roundoff(b))
@@ -147,32 +188,57 @@ pub(super) fn collect<'a>(
     page: &'a PageScan,
     walls: &HashMap<&'a str, &'a Wall>,
 ) -> Vec<Joint<'a>> {
+    // A short through cell may host a perpendicular stem. The same
+    // exception must never turn arbitrary short strokes into hosts.
+    let profiles = page
+        .finish_visibility
+        .as_ref()
+        .filter(|v| v.profile_junctions.is_some());
+    let through = profiles
+        .and_then(|v| v.profile_junctions.as_deref())
+        .unwrap_or_default();
     let sections: Vec<_> = page
         .placement_decisions
         .iter()
         .flatten()
         .filter_map(|d| {
-            if d.reason != WallReason::SourceBoundedWallSection
-                || d.status != WallStatus::Ready
-                || !d.wall_id.starts_with("measured-section:")
+            if d.status != WallStatus::Ready
                 || !d.opening_ids.is_empty()
                 || d.placement_extent.is_some()
             {
                 return None;
             }
             let w = *walls.get(d.wall_id.as_str())?;
-            (w.curve.is_none()
+            (witnessed(w, d.reason)
+                && w.curve.is_none()
                 && w.thickness > 0.
                 && (1..=32).contains(&w.source_ids.len())
-                && w.start.distance(w.end) > w.thickness)
-                .then_some(w)
+                && (w.start.distance(w.end) > w.thickness
+                    || (d.reason == WallReason::SourceBoundedWallSection
+                        && through.iter().any(|s| junctions::matches(s, w)))))
+            .then_some(w)
         })
         .collect();
     if !(2..=1024).contains(&sections.len()) || page.primitives.len() > 100_000 {
         return Vec::new();
     }
     let mut sheet = Sheet::new(page);
+    let sections: Vec<_> = sections
+        .into_iter()
+        .filter(|w| sheet.matched_pens(w))
+        .collect();
     let mut out = Vec::new();
+    let profiled: Vec<_> = sections
+        .iter()
+        .map(|w| {
+            profiles.is_some_and(|v| {
+                v.profile_sections
+                    .iter()
+                    .chain(through)
+                    .any(|s| junctions::matches(s, w))
+            })
+        })
+        .collect();
     let mut visits = HashMap::new();
     for (i, &a) in sections.iter().enumerate() {
         for (p, back) in [(a.start, a.end), (a.end, a.start)] {
@@ -188,6 +254,12 @@ pub(super) fn collect<'a>(
                 let ideal = p + u * tb;
                 let along = (ideal - b.start).dot(axis);
                 let delta = (ideal - b.start).cross(axis).abs();
+                // A recovered section may only meet the actual placed face.
+                // The legacy drafting allowance is not a gap-filling rule.
+                let legacy = legacy_pair(a, b);
+                if !legacy && delta > eps {
+                    continue;
+                }
                 // Some PDF transforms round the two separately drawn faces
                 // to single precision before the scanner sees the coordinates.
                 // Never use that allowance for a corner or for raster sources.
@@ -247,6 +319,16 @@ pub(super) fn collect<'a>(
                         sources,
                     });
                 } else if i < j && delta <= 2. * OUTLINE_PRECISION {
+                    // v83 requires a visible, replayed material corner here.
+                    // A native outline can survive an opaque erasure.
+                    if profiled[i] || profiled[j] {
+                        continue;
+                    }
+                    // A stack of independent rails proves only the placed
+                    // faces. One of its rails cannot prove an entire elbow.
+                    if !legacy && (a.source_ids.len() != 1 || b.source_ids.len() != 1) {
+                        continue;
+                    }
                     let (q, v) = if (along + ta).abs() <= 2. * OUTLINE_PRECISION {
                         (b.start, axis * -1.)
                     } else if (remaining + ta).abs() <= 2. * OUTLINE_PRECISION {
@@ -259,11 +341,11 @@ pub(super) fn collect<'a>(
                     // Do not privilege the first arm. Require the consensus
                     // point to satisfy both arms and the original outline.
                     let other = q + v * ta;
-                    let tolerance = if a
-                        .source_ids
-                        .iter()
-                        .chain(&b.source_ids)
-                        .all(|s| s.starts_with("pdf:") && s.contains(":path:"))
+                    let tolerance = if legacy
+                        && a.source_ids
+                            .iter()
+                            .chain(&b.source_ids)
+                            .all(|s| s.starts_with("pdf:") && s.contains(":path:"))
                     {
                         OUTLINE_PRECISION
                     } else {

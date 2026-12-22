@@ -91,7 +91,9 @@ impl Args {
                 "--out-dir" | "--out" if options.out.is_none() => {
                     options.out = Some(next()?.into())
                 }
-                "--manifest" => options.manifest = Some(next()?.into()),
+                "--manifest" if options.manifest.is_none() => {
+                    options.manifest = Some(next()?.into())
+                }
                 "--json" if options.json.is_none() => options.json = Some(next()?.into()),
                 "--markdown" if options.md.is_none() => options.md = Some(next()?.into()),
                 "--parallel" => {
@@ -100,10 +102,12 @@ impl Args {
                 "--retries" => {
                     options.retries = Some(next()?.parse().map_err(|_| "invalid --retries")?)
                 }
-                "--units-to-mm" => {
+                "--units-to-mm" if options.scale.is_none() => {
                     options.scale = Some(next()?.parse().map_err(|_| "invalid --units-to-mm")?)
                 }
-                "--geo-transform" => options.transform = Some(super::transform(&next()?)?),
+                "--geo-transform" if options.transform.is_none() => {
+                    options.transform = Some(super::transform(&next()?)?)
+                }
                 key if threshold_name(key).is_some() => {
                     threshold_option(key, &next()?, &mut options.thresholds)?;
                 }
@@ -342,6 +346,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     let out = args
         .out
         .ok_or("batch requires --out-dir or manifest outputDirectory")?;
+    for dest in std::iter::once(&out)
+        .chain(args.json.iter())
+        .chain(args.md.iter())
+    {
+        super::outputs::check_destination(dest)?;
+    }
     let mut unique = BTreeMap::new();
     let mut found = Vec::new();
     for path in args.inputs {
@@ -357,6 +367,21 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     let files: Vec<_> = unique.into_values().collect();
     if files.is_empty() {
         return Err("no batch inputs found".into());
+    }
+    // A batch publishes diagnostics even for missing inputs. Keep those
+    // original locations free for the drawing, including any missing parent.
+    let missing: Vec<_> = files
+        .iter()
+        .filter(|path| !path.exists())
+        .map(PathBuf::as_path)
+        .collect();
+    if !missing.is_empty() {
+        for dest in std::iter::once(&out)
+            .chain(args.json.iter())
+            .chain(args.md.iter())
+        {
+            super::outputs::check_report_target(dest, missing.iter().copied())?;
+        }
     }
     let output = std::path::absolute(&out).map_err(|e| e.to_string())?;
     let default_report = output.join("batch.json");

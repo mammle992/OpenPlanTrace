@@ -1,0 +1,5 @@
+[profile.dev]
+# Cargo's test profile inherits these settings. Keep stack trace line numbers
+# without retaining full Windows debug symbols or incremental object files.
+debug = "line-tables-only"
+incremental = false

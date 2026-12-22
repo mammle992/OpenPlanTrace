@@ -1,0 +1,26 @@
+{
+  "schema": "opt.truth.v2",
+  "sourceId": "01-insulated-wall",
+  "sourceSha256": "91d91f26a7357bbfe901f016637cb6fe71d05f3e8c264e9946928f55cd168a9d",
+  "page": 1,
+  "route": "vector",
+  "crop": [0, 0, 240, 200],
+  "transform": [1, 0, 0, 1, 0, 0],
+  "unitStatus": "unknown",
+  "scope": "partial",
+  "walls": [
+    {
+      "id": "assembly",
+      "faces": [
+        [[22, 100], [178, 100]],
+        [[22, 120], [178, 120]]
+      ]
+    }
+  ],
+  "clear": [
+    {
+      "id": "context-aperture",
+      "polygon": [[140, 58], [160, 58], [160, 60], [140, 60]]
+    }
+  ]
+}

@@ -1,48 +1,78 @@
-# Rust scanner and viewer
+# Build the scanner and viewer
 
-The [quick start](../README.md) uses Rust 1.99 or newer. This development version is **0.74.0-dev.9**. Run these commands from the repository root.
+The [Windows quick start](../README.md) covers the browser workflow. This page covers building **0.76.0-dev.1** from source and running the command line. Use the full checkout, including `docs/`, `samples/` and `tools/`. The Rust build embeds schemas and viewer assets. Run these commands from the folder containing the top-level README. The two Rust crates have separate Cargo manifests.
 
-## Review a plan
+## Build once
 
-```sh
-cargo run --release --locked --manifest-path rust/viewer/Cargo.toml -- --root . --port 5077
-```
-
-Open the loopback address printed by the viewer. The review uses server-rendered Rust and SVG. Upload a drawing or an existing native scan. When attaching a PDF to a saved scan, check that its revision and page numbers match. Download the results before replacing the review. The older interface at `/legacy` uses JavaScript and may fetch PDF.js.
-
-## Save and validate a scan
+Install [Rust with Cargo](https://rust-lang.org/tools/install/) 1.99 or newer. On Windows, use the MSVC toolchain with Visual Studio C++ Build Tools and a Windows SDK. Close and reopen PowerShell after installation. The first build needs internet access for crates.
 
 ```sh
+cargo build --release --locked --manifest-path rust/viewer/Cargo.toml
 cargo build --release --locked --manifest-path rust/Cargo.toml --bin openplantrace-rs
 ```
 
-The executable is `rust/target/release/openplantrace-rs` (append `.exe` on Windows). With that directory on your PATH, try
+With Cargo's default output directories, these are the PowerShell commands to run the two programs. The first command runs until you stop it with Ctrl+C. Run the other commands after stopping it or in a second terminal opened in the same folder.
 
-```sh
-openplantrace-rs scan samples/self-test/01-insulated-wall.pdf --out wall-demo
-openplantrace-rs validate wall-demo/scan.json --deep
-openplantrace-rs validate wall-demo/placement.json --deep
-openplantrace-rs material-view wall-demo/scan.json.gz --material-svg wall-demo/material.svg --material-json wall-demo/material.json
+```powershell
+.\rust\viewer\target\release\openplantrace-viewer.exe --port 0
 ```
 
-Use a new directory for each run. Existing output paths are protected from overwrites. For a long PDF, use `--scan-page N` with a one-based page number. The scanner selects its input route per page. It retains native vector coordinates and can also use local raster evidence on mixed pages. Supply `--units-to-mm N` only when you know how many real millimetres one drawing unit represents.
+Open the full address the viewer prints. The [review guide](viewer/README.md) covers corrections and saving. The viewer binds to the local computer. The native viewer works offline after the build. The optional legacy browser interface can fetch PDF.js.
 
-## Interpret the result
+```powershell
+.\rust\target\release\openplantrace-rs.exe --version
+.\rust\target\release\openplantrace-rs.exe scan .\samples\self-test\01-insulated-wall.pdf --out first-scan
+.\rust\target\release\openplantrace-rs.exe validate .\first-scan\placement.json --deep
+```
 
-- **Native scan v74** holds the source primitives and wall decisions. `scan.json.gz` contains the same scan compressed. Earlier revisions replay with their own rules. A successful deep check verifies the stored evidence and derived geometry. It cannot verify that a particular stroke is a wall in the real building.
-- **Placement v3** contains `pages[].barriers` for physical wall spans. Use the material export for the full painted result. `wallGraph` also includes nonmaterial connections. A threshold at an opening and a joint between precast panels must stay clear.
-- **Openings** retain measured endpoints, supporting walls and symbol evidence. `SwingUnresolved` means the door is located but the swing direction needs review. A corner window can have two arms. A bay window can share a graph vertex with a partition along its chord.
-- **Rooms** are in `pages[].placementRoomReconstruction`. Compare each polygon and its door connections against the original. A drawing caption is a review hint. Printed areas, area measured to wall axes and net floor area have separate fields. Unknown scale leaves geometry in drawing units. A closed wall cycle can still contain missing partitions.
-- **Structure v2** is a derived view. Older public JSON Schema contracts under `docs/schemas` use independent version numbers.
+If you have the Windows package, open PowerShell in the extracted folder that contains both executables and run these commands instead.
 
-## Run the tests
+```powershell
+.\openplantrace-rs.exe --version
+.\openplantrace-rs.exe scan .\samples\self-test\01-insulated-wall.pdf --out first-scan
+.\openplantrace-rs.exe validate .\first-scan\placement.json --deep
+```
+
+On Linux or macOS, the equivalent source-build commands use forward slashes and omit `.exe`. The 0.76 test results here were collected on Windows x64.
 
 ```sh
-cargo test --locked --manifest-path rust/Cargo.toml
+./rust/viewer/target/release/openplantrace-viewer --port 0
+./rust/target/release/openplantrace-rs scan samples/self-test/01-insulated-wall.pdf --out first-scan
+./rust/target/release/openplantrace-rs validate first-scan/placement.json --deep
+```
+
+If you set `CARGO_TARGET_DIR`, both executables go under its `release` subfolder instead. For a repeat scan, choose an unused output directory. For the Windows package, put your own PDF in the extracted folder and substitute its filename below. Keep the quotes around paths containing spaces.
+
+```powershell
+.\openplantrace-rs.exe scan ".\My floor plan.pdf" --scan-page 1 --out second-scan
+```
+
+The first page is 1. Omit `--scan-page` to scan the whole document. OPT selects vector, raster or mixed processing per page. Keep large jobs on a writable local disk. Supply `--units-to-mm` only if you know how many real millimetres each drawing unit represents. Verify the scale independently.
+
+## Read the output
+
+| File | Contents |
+| --- | --- |
+| `scan.json` and `scan.json.gz` | Native v84 source evidence and decisions. Reopen the uncompressed JSON in the viewer with the exact original PDF. |
+| `placement.json` | Proposed wall spans, openings, connection graph and reconstructed rooms. |
+| `connections.svg` | Zoomable graph of connections and unresolved ends. Graph links across openings add no wall material. |
+| `walls.svg`, `openings.svg` | Separate inspection views. Use **Placement material** in the viewer to check the solid wall shape. |
+
+The original placement remains distinct from a corrected copy. For applications consuming proposed walls and openings, see the [integration example](INTEGRATION.md). Successful validation checks file consistency. Compare the result against the original drawing before applying it.
+
+## Test this checkout
+
+```sh
+cargo test --release --locked --manifest-path rust/Cargo.toml
 cargo test --release --locked --manifest-path rust/viewer/Cargo.toml
+```
+
+Optional scoring tests require Python 3.11 or newer. The scanner itself runs in Rust.
+
+```sh
 python -B -m unittest discover -s rust/qa -p "test_score*.py"
 ```
 
-The Python checks are optional QA tools. Scanning runs in Rust. The Rust integration test [paired_network.rs](tests/paired_network.rs) creates a PDF in memory and tests rotations, scale, competing furniture marks, opening protection and replay of altered data. [Current QA report](../docs/validation.md)
+[Validation results](../docs/validation.md) · [Synthetic examples](../samples/self-test/README.md) · [Raster runtime notices](THIRD-PARTY-RASTER-NOTICES.md)
 
-Optional model commands use `--features onnx`. Model weights and training drawings are excluded from this repository. See the [runtime notices](THIRD-PARTY-RASTER-NOTICES.md) before distributing a binary.
+Optional model commands require the `onnx` feature and your own suitable model weights. Training drawings and trained models are excluded.

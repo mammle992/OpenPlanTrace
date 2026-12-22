@@ -161,6 +161,8 @@ pub(super) fn page(
     closure_contacts: bool,
     v70: bool,
     v72: bool,
+    v81: bool,
+    v84: bool,
 ) -> Value {
     let complete = projection == Projection::Complete;
     let mut profile = crate::stage_profile::scope("placement_export_effective_page");
@@ -407,12 +409,13 @@ pub(super) fn page(
             .map(|n| (n.id.as_str(), n.position))
             .collect();
         for edge in &graph.edges {
+            let layered = edge.evidence == crate::placement::connections::v78::THRESHOLD;
             let stepped = matches!(
                 edge.evidence.as_str(),
                 STEPPED_APERTURE_THRESHOLD | CORNER_GLAZING_THRESHOLD
             );
             if edge.kind != ConnectionKind::DoorThreshold
-                && !(stepped && edge.kind == ConnectionKind::WindowThreshold)
+                && !((stepped || layered) && edge.kind == ConnectionKind::WindowThreshold)
             {
                 continue;
             }
@@ -429,7 +432,7 @@ pub(super) fn page(
                         })
                     }),
                 );
-                if (stepped || edge.evidence == FRAMED_DOOR_THRESHOLD)
+                if (stepped || layered || edge.evidence == FRAMED_DOOR_THRESHOLD)
                     && let (Some(&start), Some(&end)) = (
                         nodes.get(edge.start_node_id.as_str()),
                         nodes.get(edge.end_node_id.as_str()),
@@ -445,6 +448,18 @@ pub(super) fn page(
         .iter()
         .map(|o| {
             let mut row = json!(o);
+            // A measured support pair is only a proposal until the final graph
+            // verifies a clear route between the two jambs (including turns).
+            if matches!(
+                o.evidence,
+                crate::model::OpeningEvidence::SampledJambSwing
+                    | crate::model::OpeningEvidence::StaggeredGlazedSlider
+                    | crate::model::OpeningEvidence::RecessedGlazingFrame
+            ) && !placement_thresholds.contains_key(o.id.as_str())
+            {
+                row["placementHostWallIds"] = json!([]);
+                return row;
+            }
             if matches!(
                 o.evidence,
                 crate::model::OpeningEvidence::AuthoredShortSwingDoor
@@ -533,7 +548,8 @@ pub(super) fn page(
             &mut openings,
         ));
     }
-    if verified_contacts && complete {
+    let survey = v81 && final_geometry && super::host_walls::survey::eligible(page, &openings);
+    if verified_contacts && (complete || survey) {
         for o in page
             .openings
             .iter()
@@ -549,19 +565,9 @@ pub(super) fn page(
         }
     }
     profile.next("placement_export_graph_and_packet");
-    if !complete {
-        // The material consumer reads only these fields. Geometry, source
-        // finishes, bearing material and opening thresholds above are shared
-        // with the complete placement projection, without a second algorithm.
-        let mut packet = json!({"pageNumber": page.page_number});
-        packet["barriers"] = Value::Array(barriers);
-        packet["openings"] = Value::Array(openings);
-        if with_enclosures {
-            packet["cornerJunctions"] = Value::Array(corner_records(page.page_number, &joints));
-        }
-        return packet;
-    }
-    let graph = if final_geometry {
+    let mut graph = if !complete && !survey {
+        Value::Null
+    } else if final_geometry {
         graph::measured_with_returns(
             page,
             &ready,
@@ -582,6 +588,41 @@ pub(super) fn page(
     } else {
         graph::selected(page, &ready, &decisions, &joints)
     };
+    // A raster survey proves an aperture between two wall tips. It cannot
+    // establish that a newly enclosed outline has no internal partitions.
+    // Keep those review links out of automatic room reconstruction.
+    let rooms = (complete && final_geometry).then(|| {
+        profile.next("placement_export_room_reconstruction");
+        if structural_recovery {
+            rooms::reconstruct_current(page, &graph, &openings, closure_contacts, v70)
+        } else {
+            rooms::reconstruct(page, &graph, &openings)
+        }
+    });
+    let corners = with_enclosures.then(|| corner_records(page.page_number, &joints));
+    if survey && let Some(input) = &page.pdf_input {
+        let sample =
+            (page.width / input.render_width as f64).min(page.height / input.render_height as f64);
+        super::host_walls::survey::attach(
+            &mut graph,
+            &ready_ids,
+            &barriers,
+            corners.as_deref().unwrap_or_default(),
+            &mut openings,
+            0.5 * sample,
+        );
+    }
+    if !complete {
+        // Keep the same jamb-to-jamb cuts in both projections. Only a
+        // surveyed aperture needs its final graph for material presentation.
+        let mut packet = json!({"pageNumber": page.page_number});
+        packet["barriers"] = Value::Array(barriers);
+        packet["openings"] = Value::Array(openings);
+        if let Some(corners) = corners {
+            packet["cornerJunctions"] = Value::Array(corners);
+        }
+        return packet;
+    }
     let mut packet = json!({
         "pageNumber": page.page_number, "width": page.width, "height": page.height,
         "unitsToMillimeters": page.units_to_millimeters, "scaleSource": page.scale_source,
@@ -589,29 +630,25 @@ pub(super) fn page(
         "roomConnections": page.room_connections, "rooms": page.rooms, "objects": page.objects,
         "objectGroups": page.object_groups, "readyForUnattendedPlacement": false
     });
-    if final_geometry {
-        profile.next("placement_export_room_reconstruction");
-        packet["placementRoomReconstruction"] = if structural_recovery {
-            rooms::reconstruct_current(page, &graph, &openings, closure_contacts, v70)
-        } else {
-            rooms::reconstruct(page, &graph, &openings)
-        };
+    if let Some(rooms) = rooms {
+        packet["placementRoomReconstruction"] = rooms;
     }
     if connected_cores {
         profile.next("placement_export_source_floor_areas");
-        net_areas::attach(
+        net_areas::attach_versioned(
             page,
             &mut packet["placementRoomReconstruction"],
             &barriers,
             structural_contacts,
+            v84,
         );
     }
     packet["wallGraph"] = graph;
     packet["walls"] = Value::Array(walls);
     packet["barriers"] = Value::Array(barriers);
     packet["openings"] = Value::Array(openings);
-    if with_enclosures {
-        packet["cornerJunctions"] = Value::Array(corner_records(page.page_number, &joints));
+    if let Some(corners) = corners {
+        packet["cornerJunctions"] = Value::Array(corners);
         packet["exteriorEnclosures"] =
             json!(page.exterior_enclosures.as_deref().unwrap_or_default());
     }

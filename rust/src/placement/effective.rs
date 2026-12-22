@@ -92,6 +92,9 @@ pub(crate) fn corner_joints(page: &PageScan) -> Vec<super::stroked::CornerJoint>
         .collect();
     super::stroked::corner_joints(page)
         .into_iter()
-        .filter(|j| j.wall_ids.iter().all(|id| !bounded.contains(id.as_str())))
+        .filter(|j| {
+            j.wall_ids.iter().all(|id| !bounded.contains(id.as_str()))
+                || super::raster::apertures::measured_turn(page, j)
+        })
         .collect()
 }

@@ -12,9 +12,12 @@ fn source() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/golden/semantic-smoke.dxf")
 }
 fn temp(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "{tag}-{}-{}",
+        "{tag}-{}-{}-{}",
         std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -628,6 +631,7 @@ fn placement_separates_door_hosts_from_ready_barriers_and_checks_edited_exports(
 
     // Previous Rust scans carried reviewed physical walls and no placement authority.
     scan["schemaVersion"] = json!("openplantrace.rust.scan.v2");
+    scan.as_object_mut().unwrap().remove("sourceSha256");
     scan["pages"][0]
         .as_object_mut()
         .unwrap()

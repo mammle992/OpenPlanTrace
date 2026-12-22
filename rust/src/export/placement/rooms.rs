@@ -254,6 +254,75 @@ struct Face {
 }
 
 impl Face {
+    /// Peeling a dangling branch must not silently merge the rooms on its
+    /// sides. A portal inside the walk or a full partition stopping just
+    /// short of the opposite face is evidence of unresolved subdivision.
+    /// An ordinary free return into open space is allowed.
+    fn unresolved_divider(
+        &self,
+        graph: &Graph,
+        widths: &HashMap<&str, f64>,
+        work: &mut usize,
+    ) -> Option<bool> {
+        charge(work, graph.edges.len() + self.walk.len())?;
+        let on_walk: HashSet<_> = self.walk.iter().map(|h| h / 2).collect();
+        let mut degrees = vec![0usize; graph.nodes.len()];
+        for edge in &graph.edges {
+            for tip in edge.ends {
+                degrees[tip] += 1;
+            }
+        }
+        for (i, edge) in graph.edges.iter().enumerate() {
+            if on_walk.contains(&i) {
+                continue;
+            }
+            let [a, b] = edge.ends.map(|k| graph.nodes[k]);
+            let portal = !edge.evidence.portals.is_empty();
+            let width = edge
+                .evidence
+                .walls
+                .iter()
+                .filter_map(|id| widths.get(id))
+                .copied()
+                .fold(0., f64::max);
+            if !portal
+                && (!edge.evidence.solid
+                    || width <= 0.
+                    || a.distance(b) <= width
+                    || edge.ends.iter().all(|k| degrees[*k] != 1))
+            {
+                continue;
+            }
+            charge(work, self.polygon.len() * 4)?;
+            let mid = (a + b) * 0.5;
+            if !inside(mid, &self.polygon) {
+                continue;
+            }
+            if portal {
+                return Some(true);
+            }
+            for ([p, q], idx) in [([a, b], edge.ends[0]), ([b, a], edge.ends[1])] {
+                if degrees[idx] != 1 {
+                    continue;
+                }
+                let u = (p - q).unit();
+                for (&x, &y) in self.polygon.iter().zip(self.polygon.iter().cycle().skip(1)) {
+                    if (y - x).unit().dot(u).abs() > 0.02 {
+                        continue;
+                    }
+                    let v = crate::model::on_segment(p, x, y).0 - p;
+                    // At a stepped exterior the closest transverse axis can
+                    // terminate just outside the divider's face. Flag that
+                    // ambiguity for review without joining the two walls.
+                    if v.dot(u) > 0. && v.norm() <= 2. * width && v.cross(u).abs() <= width {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        Some(false)
+    }
+
     fn contains_island(&self, faces: &[Face], work: &mut usize) -> Option<bool> {
         for other in faces {
             charge(work, 1)?;
@@ -613,7 +682,14 @@ fn project(
             Some("MultipleAreaAnnotations")
         } else if f.contains_island(&faces, &mut work)? {
             Some("NestedBoundary")
-        } else if missing.len() >= 2 || framed && !missing.is_empty() {
+        } else if missing.len() >= 2
+            || framed && !missing.is_empty()
+            || page
+                .exterior_connections
+                .as_ref()
+                .is_some_and(|pass| pass.revision == 2)
+                && f.unresolved_divider(graph, &thickness, &mut work)?
+        {
             Some("UnresolvedInteriorPartitions")
         } else if let Some(result) = &paired {
             result.as_ref().err().copied()

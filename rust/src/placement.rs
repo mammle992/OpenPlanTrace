@@ -5,11 +5,12 @@ pub(crate) mod authored_scope;
 pub(crate) mod bearing_spine_stock;
 pub mod connections;
 pub(crate) mod courses;
-pub(crate) mod shelving;
 mod effective;
 pub mod enclosures;
+pub(crate) mod erased_fill;
 mod exterior;
 mod exterior_cores;
+pub(crate) mod shelving;
 pub(crate) use exterior_cores::white_stock::{append_white_overhead, rewind_white_overhead};
 pub(crate) use exterior_cores::{append_finite_batts, rewind_finite_batts};
 pub(crate) use exterior_cores::{append_white_stock, rewind_white_stock};
@@ -21,6 +22,7 @@ mod inner_painted_runs;
 pub(crate) mod interior_returns;
 pub(crate) mod measured_flanks;
 pub(crate) mod native_sections;
+pub(crate) mod nested_interiors;
 mod one_mitre_stock;
 mod opening_flanks;
 mod outlined_insulation;
@@ -30,13 +32,18 @@ pub(crate) mod paired_fill;
 mod repeated_hatch;
 mod sandwich;
 mod semantic_faces;
-pub(crate) mod slabs;
-pub(crate) mod recovery;
+pub(crate) use semantic_faces::masonry_layer;
+pub(crate) mod overprinted_cores;
 pub(crate) mod panel_layout;
 mod panel_sheet_scope;
+pub(crate) mod recovery;
 pub(crate) mod seams;
+pub(crate) mod sections;
+pub(crate) mod slabs;
 pub(crate) mod slider;
+mod sparse_recovery;
 pub(crate) mod structural_faces;
+mod verified_recovery;
 pub use effective::effective_wall;
 pub(crate) use effective::{corner_joints, effective_page, observation_page};
 pub(crate) mod adaptive_faces;
@@ -111,6 +118,14 @@ pub enum WallStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WallReason {
+    VisiblePartitionFragment,
+    InterruptedPartition,
+    RepeatedLayerSection,
+    CompoundWallSection,
+    SparseWallSection,
+    OverprintedCore,
+    VerifiedWallSection,
+    OutlinedRasterSection,
     PairedWallNetwork,
     RepeatedFurnitureGrid,
     SupportedRoomBoundary,
@@ -174,6 +189,9 @@ pub enum WallReason {
     SourceBoundedOpposedLeaves,
     SourceBoundedRasterSupport,
     SourceBoundedRasterAnchors,
+    SourceBoundedRasterPerimeter,
+    SourceBoundedRasterNetwork,
+    SourceBoundedRasterRim,
     SourceBoundedOutlineStock,
     SourceBoundedRasterSolid,
     SourceBoundedFaintFaces,
@@ -568,10 +586,32 @@ pub(crate) fn select_local(page: &PageScan, revision: u8) -> Result<Vec<WallDeci
     if revision >= 68 {
         raster::anchored::select(page, &mut decisions, revision >= 72);
     }
-    if revision >= 74 {
-        shelving::demote(page, &mut decisions);
-    }
+    finalize_local(page, &mut decisions, revision);
     Ok(decisions)
+}
+
+/// Apply recoveries before exclusions. Live scans and archive replay must
+/// leave the same decisions for all subsequent opening and graph passes.
+pub(crate) fn finalize_local(page: &PageScan, decisions: &mut [WallDecision], revision: u8) {
+    if revision >= 77 {
+        raster::apertures::recover(page, decisions);
+    }
+    if revision >= 78 {
+        raster::surveyed::recover(page, decisions);
+    }
+    if revision >= 79 {
+        raster::network::recover(page, decisions, revision);
+    }
+    if revision >= 80 {
+        raster::rim::clip(page, decisions);
+    }
+    if revision >= 74 {
+        shelving::demote(page, decisions);
+    }
+    if revision >= 77 {
+        shelving::casework::demote(page, decisions, revision >= 78);
+        erased_fill::demote(page, decisions);
+    }
 }
 
 pub(crate) fn review_drafting_and_returns(page: &PageScan, decisions: &mut [WallDecision]) {

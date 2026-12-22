@@ -305,6 +305,12 @@ struct Graphics {
     fill_ink: Option<visibility::NativeInk>,
     // Unlayered bodies can use dark tint evidence. Never give an ICC alternate
     // authority to attest exact black pens, patterns, or material identity.
+    // Named aliases are narrower than ICC alternate spaces. Only the new
+    // exposure ledger may use an alias that resolves to a native device.
+    core_pen: Option<strokes::Device>,
+    core_outline: bool,
+    core_device: Option<strokes::Device>,
+    core_ink: Option<visibility::NativeInk>,
     stock_rgb: bool,
     stock_dark: bool,
     panel_rgb_pen: bool,
@@ -317,8 +323,17 @@ struct Graphics {
     panel_intent: bool,
     black_pen: bool,
     black_fill: bool,
+    // A dark component value in the decoder's process or alternate space.
+    // Never promote this weaker observation to a native black ink receipt.
+    profile_dark: bool,
+    profile_pen_dark: bool,
+    profile_state_safe: bool,
+    profile_group_alpha: f64,
     pen_width: f64,
     pen_state_safe: bool,
+    // A smoothness hint only affects shading. Accept it for checking the
+    // survival of source rails without granting global lineweight evidence.
+    finish_pen_safe: bool,
     undashed_pen: bool,
     projecting_cap: bool,
     miter_limit: f64,
@@ -356,6 +371,10 @@ impl Graphics {
             stroke_ink: Some(visibility::NativeInk::Gray([0])),
             fill_device: Some(strokes::Device::Gray),
             fill_ink: Some(visibility::NativeInk::Gray([0])),
+            core_pen: None,
+            core_outline: false,
+            core_device: None,
+            core_ink: None,
             stock_rgb: false,
             stock_dark: true,
             panel_rgb_pen: false,
@@ -368,8 +387,13 @@ impl Graphics {
             panel_intent: true,
             black_pen: true,
             black_fill: true,
+            profile_dark: true,
+            profile_pen_dark: true,
+            profile_state_safe: true,
+            profile_group_alpha: 1.,
             pen_width: 1.,
             pen_state_safe: true,
+            finish_pen_safe: true,
             undashed_pen: true,
             projecting_cap: false,
             miter_limit: 10.,
@@ -389,6 +413,36 @@ impl Graphics {
             solid_fill_safe: true,
             uncertain_clip: None,
         }
+    }
+    /// A one-bit stencil marks with the *current* nonstroking colour.
+    /// Its other samples are transparent, even with inverted decode. This
+    /// only proves absence of erasure on an independently observed rail.
+    fn dark_stencil(&self, image: &Dictionary) -> bool {
+        use visibility::NativeInk;
+        self.panel_state_safe
+            && self.default_rendering_intent
+            && !self.panel_overprint
+            && !self.masked
+            && !self.finish_clip_unsafe
+            && self.uncertain_clip.is_none()
+            && self.fill_alpha == 1.
+            && self.fill
+            && self.solid_fill_safe
+            && self.fill_device.is_some()
+            && matches!(
+                self.fill_ink,
+                Some(NativeInk::Gray([0]) | NativeInk::Rgb([0, 0, 0]))
+            )
+            && image.get(b"ImageMask").ok().and_then(|v| v.as_bool().ok()) == Some(true)
+            && image
+                .get(b"BitsPerComponent")
+                .ok()
+                .and_then(|v| v.as_i64().ok())
+                == Some(1)
+            && !image.has(b"ColorSpace")
+            && !image.has(b"Mask")
+            && !image.has(b"SMask")
+            && !image.has(b"SMaskInData")
     }
     fn opaque_native_ink(&self) -> Option<visibility::NativeInk> {
         if self.fill_device.is_some()
@@ -580,6 +634,7 @@ struct Draw<'a> {
     partition_batt_visibility: partition_batt_fragments::Tracker,
     partition_ends: partition_batt_fragments::Tracker,
     placement_paint: visibility::RectangularFills,
+    partition_paint: visibility::RectangularFills,
     placement_polygon_paint: visibility::VisibleFills,
     composite: composite::Tracker,
     neutral_strips: composite::Tracker,
@@ -597,6 +652,9 @@ struct Draw<'a> {
     material_strokes: usize,
     warnings: &'a mut Warnings,
     operations: usize,
+    // The work limit is document-wide, while primitive provenance is
+    // page-local. Include every nested form invocation in the ordinal.
+    page_start_operations: usize,
     decoded: usize,
     point_work: usize,
     path_count: u64,
@@ -768,19 +826,26 @@ impl<'a> Draw<'a> {
         }
         self.stroke_widths.observe(self.items.len(), &shape, sub, g);
         if local_pen::eligible(layer, &id, sub, g) {
-            self.stroke_widths.local.observe(self.items.len(), &shape, g);
+            self.stroke_widths
+                .local
+                .observe(self.items.len(), &shape, g);
         }
         self.emit(id, layer, shape)
     }
     fn cover(&mut self, bounds: Option<Rect>) {
         if let Some(r) = bounds {
+            // Unknown paint can cover a rail or swing without obscuring the
+            // adjoining wall. Include its clipped extent in symbol checks.
+            let first = self.finish_history.event_count();
             self.finish_history.record_bounds(
                 self.path_count * 2 + 1,
                 Point::new(r.l, r.t),
                 Point::new(r.r, r.b),
             );
+            self.finish_history.note_profile_cover(first);
         }
         self.placement_paint.unknown(bounds);
+        self.partition_paint.unknown(bounds);
         self.placement_polygon_paint.unknown(bounds);
         self.composite.unknown(bounds);
         self.neutral_strips.unknown(bounds);
@@ -876,6 +941,21 @@ impl<'a> Draw<'a> {
             tracker.paint(&paint_id, layer, subs, g, fill, stroke);
         }
         let events_before = self.finish_history.event_count();
+        let accepted_profile_pen = stroke
+            && !fill
+            && g.stroke
+            && g.profile_pen_dark
+            && !g.white_pen
+            && !g.masked
+            && !g.panel_overprint
+            && g.profile_state_safe
+            && g.stroke_alpha == 1.
+            && g.profile_group_alpha >= 0.5
+            && !g.finish_clip_unsafe
+            && g.uncertain_clip.is_none();
+        if accepted_profile_pen {
+            self.finish_history.note_profile_pen(self.path_count * 2);
+        }
         finish::paint(
             &mut self.finish_history,
             subs,
@@ -885,21 +965,172 @@ impl<'a> Draw<'a> {
             even_odd,
             self.path_count * 2,
         );
+        // Distinguish an actual frame cover from a conservative full-Form
+        // bound for a hairline. Use the hairline's finite path bounds here.
+        if fill || (stroke && !accepted_profile_pen && g.pen_width > 0.) {
+            self.finish_history.note_profile_cover(events_before);
+        }
+        if stroke
+            && !accepted_profile_pen
+            && (g.pen_width == 0. || self.finish_history.event_count() == events_before)
+            && (g.stroke_alpha > 0. || !g.pen_state_safe || g.masked)
+        {
+            // Some dark, translucent strokes produce no general eraser
+            // event. Bound those marks here too. Keep the Form clip so a
+            // repeated sheet outside the viewport cannot hide a real jamb.
+            let [a, b, c, d, _, _] = g.ctm.0;
+            let margin = g.pen_width.max(0.) * 0.5 * g.miter_limit.max(2_f64.sqrt());
+            for path in subs {
+                if let Some(r) = path.bounds() {
+                    let mut bds = [
+                        r.l - margin * a.hypot(c),
+                        r.t - margin * b.hypot(d),
+                        r.r + margin * a.hypot(c),
+                        r.b + margin * b.hypot(d),
+                    ];
+                    if let Some(c) = g.clip.or(g.uncertain_clip) {
+                        bds = [
+                            bds[0].max(c.l),
+                            bds[1].max(c.t),
+                            bds[2].min(c.r),
+                            bds[3].min(c.b),
+                        ];
+                        if bds[0] > bds[2] || bds[1] > bds[3] {
+                            continue;
+                        }
+                    }
+                    self.finish_history
+                        .note_profile_hairline(self.path_count * 2, bds);
+                }
+            }
+        }
+        // Tag only exact, opaque, uncluttered footprints in the
+        // existing visibility history. Its bounds-only events never qualify.
+        if self.finish_history.event_count() == events_before + 1
+            && !g.masked
+            && !g.finish_clip_unsafe
+            && g.uncertain_clip.is_none()
+            && g.default_rendering_intent
+            && g.finish_pen_safe
+            && g.panel_state_safe
+            && !g.panel_overprint
+            && g.concave_clips.is_empty()
+        {
+            use visibility::NativeInk;
+            // A neutral overprint inside a joint preserves solid ink. Tag the
+            // event only. It can never supply the underlying wall evidence.
+            if fill
+                && !stroke
+                && layer.is_none()
+                && g.profile_dark
+                && g.profile_state_safe
+                && g.profile_group_alpha == 1.
+                && material::paint_rectangle(subs).is_some()
+                && g.opaque_native_ink().is_some_and(|ink| match ink {
+                    NativeInk::Gray([v]) => f64::from_bits(v) <= 0.35,
+                    NativeInk::Rgb([r, g, b]) => r == g && g == b && f64::from_bits(r) <= 0.35,
+                    _ => false,
+                })
+            {
+                self.finish_history.note_profile_inset(self.path_count * 2);
+            }
+            let white = |ink| match ink {
+                Some(NativeInk::Gray([v])) => f64::from_bits(v) == 1.,
+                Some(NativeInk::Rgb(v)) => v.map(f64::from_bits) == [1.; 3],
+                Some(NativeInk::Cmyk(v)) => v.map(f64::from_bits) == [0.; 4],
+                _ => false,
+            };
+            if (fill
+                && !stroke
+                && g.fill_alpha == 1.
+                && g.solid_fill_safe
+                && white(g.fill_ink)
+                && material::paint_rectangle(subs).is_some())
+                || (stroke
+                    && !fill
+                    && g.stroke_alpha == 1.
+                    && g.pen_width > 0.
+                    && !g.projecting_cap
+                    && g.undashed_pen
+                    && g.white_pen
+                    && white(g.stroke_ink)
+                    && matches!(subs,[s] if s.ps.len()==2 && !s.closed && s.curves == 0))
+            {
+                self.finish_history.partition_mask(events_before);
+            }
+        }
+        // Keep the original footprint for panel and hatch tests. A visible
+        // dark overlay can rule out a specific fill while leaving a repeated
+        // set of structural rails intact. Never exempt fills or white paint.
+        if !fill
+            && stroke
+            && !g.pen_state_safe
+            && g.finish_pen_safe
+            && !g.masked
+            && !g.finish_clip_unsafe
+            && g.stroke
+            && !g.white_pen
+            && g.stroke_alpha == 1.
+            && g.uncertain_clip.is_none()
+        {
+            self.finish_history.layer_ink(events_before);
+        }
         // Smoothness changes how a curve is approximated, not its ink.
         // An opaque dark pen therefore cannot erase earlier dark material.
-        if !fill && stroke && g.stroke && !g.white_pen && !g.masked
-            && g.panel_state_safe && !g.panel_overprint && !g.pen_state_safe
-            && g.stroke_alpha == 1. && !g.finish_clip_unsafe
+        if !fill
+            && stroke
+            && g.stroke
+            && !g.white_pen
+            && !g.masked
+            && g.panel_state_safe
+            && !g.panel_overprint
+            && !g.pen_state_safe
+            && g.stroke_alpha == 1.
+            && !g.finish_clip_unsafe
             && g.panel_intent
         {
             if g.panel_outline {
                 self.finish_history.panel_pen(events_before);
-            } else if g.panel_gray_pen && g.pen_width > 0. && g.undashed_pen
+            } else if g.core_outline {
+                self.finish_history.protect_core_pen(events_before);
+            } else if g.panel_gray_pen
+                && g.pen_width > 0.
+                && g.undashed_pen
                 && g.uncertain_clip.is_none()
-                && let [s] = subs && s.curves == 0 && !s.closed
-                && let [a,b] = s.ps.as_slice()
+                && let [s] = subs
+                && s.curves == 0
+                && !s.closed
+                && let [a, b] = s.ps.as_slice()
             {
                 self.finish_history.panel_tick(events_before, *a, *b);
+            }
+        }
+        // Closed voids may be omitted by the solid shape importer. Authenticate
+        // only a second, identical dark outline before considering these cells.
+        if layer.is_none()
+            && g.panel_state_safe
+            && !g.panel_overprint
+            && !g.masked
+            && !g.finish_clip_unsafe
+            && g.panel_intent
+            && g.uncertain_clip.is_none()
+            && (4..=64).contains(&subs.len())
+            && subs.iter().map(|s| s.ps.len()).sum::<usize>() <= 512
+            && subs
+                .iter()
+                .all(|s| s.curves == 0 && s.ps.len() >= 3 && g.contains_subpath(s, true))
+        {
+            if fill
+                && !stroke
+                && g.solid_fill_safe
+                && g.fill_alpha == 1.
+                && g.fill_ink
+                    .is_some_and(visibility::NativeInk::compound_contrast)
+            {
+                self.finish_history.compound_fill(self.path_count * 2);
+            } else if stroke && !fill && g.stroke_alpha == 1. && g.panel_outline && g.undashed_pen {
+                self.finish_history
+                    .compound_outline(self.path_count * 2, subs.iter().map(|s| s.ps.as_slice()));
             }
         }
         // Separate v14 evidence: preserve the frozen rectangular tracker while
@@ -927,11 +1158,26 @@ impl<'a> Draw<'a> {
             // A combined operation may cover the crossing with different stroke ink.
             let ink = if stroke { None } else { g.opaque_native_ink() };
             self.placement_paint.paint(subs, g, even_odd, ink);
+            // A combined fill/stroke at a wall junction can still preserve the
+            // underlying solid. Only a dark outline on a layered equal-ink
+            // transverse rectangle qualifies. Keep ordinary paint strict.
+            let joined = stroke
+                && layer.is_some_and(crate::layers::is_named_wall)
+                && g.stroke_alpha == 1.
+                && g.stroke_ink
+                    .is_some_and(visibility::NativeInk::panel_outline);
+            self.partition_paint.paint(
+                subs,
+                g,
+                even_odd,
+                if joined { g.opaque_native_ink() } else { ink },
+            );
             self.stroke_widths.paint(subs, g, even_odd, stroke);
         }
         let erasing_stroke = stroke && g.white_pen && g.stroke_alpha == 1. && g.material_state_safe;
         if erasing_stroke {
             self.placement_paint.white_stroke(subs, g);
+            self.partition_paint.white_stroke(subs, g);
         }
         if stroke && g.white_pen && g.stroke_alpha != 0. {
             self.stroke_widths.footprints.white_stroke(subs, g);
@@ -1028,8 +1274,14 @@ impl<'a> Draw<'a> {
         };
         if subs.len() == 2 {
             paired_stock::observe(
-                &mut self.finish_history, &paint_id, self.path_count * 2,
-                subs, g, layer, fill, stroke,
+                &mut self.finish_history,
+                &paint_id,
+                self.path_count * 2,
+                subs,
+                g,
+                layer,
+                fill,
+                stroke,
             );
         }
         let mut first_id = Some(paint_id);
@@ -1069,13 +1321,83 @@ impl<'a> Draw<'a> {
                 self.warnings
                     .add("Ambiguous compound PDF fill not emitted as solid")
             }
+            if solid
+                && inside
+                && !stroke
+                && subs.len() == 1
+                && layer.is_none()
+                && g.profile_dark
+                && g.profile_state_safe
+                && g.profile_group_alpha >= 0.5
+                && g.solid_fill_safe
+                && g.fill_alpha == 1.
+                && !g.masked
+                && !g.finish_clip_unsafe
+                && g.uncertain_clip.is_none()
+                && !g.panel_overprint
+                && sub.curves == 0
+                && ps.len() == 4
+            {
+                self.finish_history.note_profile_arrow(events_before);
+            }
+            if solid
+                && subs.len() == 1
+                && !stroke
+                && layer.is_none()
+                && g.profile_dark
+                && g.profile_state_safe
+                && g.profile_group_alpha >= 0.5
+                && g.solid_fill_safe
+                && g.fill_alpha == 1.
+                && !g.masked
+                && !g.finish_clip_unsafe
+                && g.uncertain_clip.is_none()
+                && !g.panel_overprint
+                && sub.curves == 0
+                && (8..=64).contains(&ps.len())
+            {
+                if inside {
+                    self.finish_history.note_profile(self.path_count * 2);
+                } else if let Some(points) = clip::trim_profile(ps, g) {
+                    self.finish_history.note_profile(self.path_count * 2);
+                    self.emit(
+                        id,
+                        layer,
+                        Shape::Polyline {
+                            points,
+                            closed: true,
+                            filled: true,
+                        },
+                    )?;
+                    continue;
+                }
+            }
             if solid && inside {
+                if !stroke
+                    && sub.curves == 0
+                    && !g.finish_clip_unsafe
+                    && g.fill_alpha == 1.
+                    && g.panel_state_safe
+                    && !g.panel_overprint
+                    && (g.solid_fill_safe || g.core_ink.is_some())
+                    && g.panel_intent
+                    && (g.stock_dark
+                        || g.fill_ink
+                            .or(g.core_ink)
+                            .is_some_and(visibility::NativeInk::panel_outline)
+                        || (layer.is_some_and(crate::placement::masonry_layer)
+                            && g.fill_ink.is_some_and(visibility::NativeInk::saturated)))
+                {
+                    self.finish_history
+                        .record_core(&id, self.path_count * 2, ps);
+                }
                 if layer.is_none()
                     && !stroke
                     && sub.curves == 0
                     && !g.finish_clip_unsafe
                     && g.fill_alpha == 1.
-                    && g.panel_state_safe && !g.panel_overprint
+                    && g.panel_state_safe
+                    && !g.panel_overprint
                     && g.solid_fill_safe
                     && g.panel_intent
                     && (g.stock_dark || g.fill_ink.is_some_and(visibility::NativeInk::process_dark))
@@ -1083,7 +1405,8 @@ impl<'a> Draw<'a> {
                     if subs.len() == 1 {
                         self.finish_history.panel_ink(self.path_count * 2);
                     }
-                    self.finish_history.record_panel(&id, self.path_count * 2, ps);
+                    self.finish_history
+                        .record_panel(&id, self.path_count * 2, ps);
                 }
                 if !stroke && layer.is_some() && subs.len() == 1 {
                     self.composite.observe(&id, sub, g, layer);
@@ -1127,6 +1450,25 @@ impl<'a> Draw<'a> {
                     }
                     self.placement_paint
                         .add((id.clone(), g.opaque_native_ink()), corners);
+                    if layer.is_some() {
+                        self.partition_paint
+                            .add((id.clone(), g.opaque_native_ink()), corners);
+                        if self.finish_history.event_count() == events_before + 1
+                            && !g.finish_clip_unsafe
+                            && g.uncertain_clip.is_none()
+                            && g.panel_state_safe
+                            && !g.panel_overprint
+                            && g.opaque_native_ink()
+                                .is_some_and(visibility::NativeInk::dark_tint)
+                            && (!stroke
+                                || g.stroke_ink
+                                    .is_some_and(visibility::NativeInk::panel_outline))
+                            && layer.is_some_and(crate::layers::is_named_wall)
+                        {
+                            self.finish_history
+                                .partition_body(events_before, &id, corners);
+                        }
+                    }
                 }
                 if g.fill_alpha == 1.
                     && g.material_state_safe
@@ -1260,7 +1602,7 @@ impl<'a> Draw<'a> {
             Some(b"Type1" | b"MMType1" | b"TrueType" | b"Type0")
         );
         if has_text && let Some(overlay) = &mut self.pen_overlay {
-            overlay.text(g,known_font);
+            overlay.text(g, known_font);
         }
         if has_text {
             self.remainder_text(g, known_font);
@@ -1293,13 +1635,23 @@ impl<'a> Draw<'a> {
                 return Ok(());
             }
         }
-        if known_font && has_text && g.tr == 0 && g.fill && g.fill_alpha == 1.
-            && g.panel_state_safe && !g.panel_overprint && g.panel_intent && !g.masked && g.solid_fill_safe
+        if known_font
+            && has_text
+            && g.tr == 0
+            && g.fill
+            && g.fill_alpha == 1.
+            && g.panel_state_safe
+            && !g.panel_overprint
+            && g.panel_intent
+            && !g.masked
+            && g.solid_fill_safe
             && (g.stock_dark || g.fill_ink.is_some_and(visibility::NativeInk::process_dark))
         {
             // A known dark glyph cannot clear an opaque dark section.
             self.finish_history.panel_pen(first_event);
-        } else if known_origin && known_font && has_text
+        } else if known_origin
+            && known_font
+            && has_text
             && self.finish_history.event_count() == first_event + 1
             && let Some(bounds) = panel_text::bounds(self.doc, font, g, *tm, values)
         {
@@ -1400,7 +1752,10 @@ impl<'a> Draw<'a> {
                         };
                         if let Some(c) = superscript {
                             value.push(c);
-                            last.id.push_str(&format!(",{}", self.operations));
+                            last.id.push_str(&format!(
+                                ",{}",
+                                self.operations - self.page_start_operations
+                            ));
                             run.next = next - up * raised;
                             run.last = at - up * raised;
                             run.count += 1;
@@ -1421,7 +1776,10 @@ impl<'a> Draw<'a> {
                                 value.push(' ')
                             }
                             value.push_str(&text);
-                            last.id.push_str(&format!(",{}", self.operations));
+                            last.id.push_str(&format!(
+                                ",{}",
+                                self.operations - self.page_start_operations
+                            ));
                             run.next = next;
                             run.last = at;
                             run.count += 1;
@@ -1432,7 +1790,11 @@ impl<'a> Draw<'a> {
             }
             if !joined && !text.trim().is_empty() {
                 self.emit(
-                    format!("pdf:p{}:text:{}", self.page, self.operations),
+                    format!(
+                        "pdf:p{}:text:{}",
+                        self.page,
+                        self.operations - self.page_start_operations
+                    ),
                     layer,
                     Shape::Text {
                         at,
@@ -1465,11 +1827,13 @@ impl<'a> Draw<'a> {
             self.partition_batt_visibility.unknown(covered);
             self.partition_ends.unknown(covered);
             if let Some(bounds) = covered {
+                let first = self.finish_history.event_count();
                 self.finish_history.record_bounds(
                     self.path_count * 2 + 1,
                     Point::new(bounds.l, bounds.t),
                     Point::new(bounds.r, bounds.b),
                 );
+                self.finish_history.note_profile_cover(first);
             }
         }
         if g.fill_alpha > 0. {
@@ -1511,7 +1875,11 @@ impl<'a> Draw<'a> {
         };
         if let Some(r) = visible {
             self.emit(
-                format!("pdf:p{}:image:{}", self.page, self.operations),
+                format!(
+                    "pdf:p{}:image:{}",
+                    self.page,
+                    self.operations - self.page_start_operations
+                ),
                 layer,
                 Shape::Image {
                     min: Point::new(r.l, r.t),
@@ -1798,7 +2166,23 @@ impl<'a> Draw<'a> {
                         g.fill_device
                     };
                     let black = selected.is_some_and(|s| s.exact_black(a));
+                    let profile_dark = match space {
+                        b"DeviceGray" | b"G" => {
+                            numbers(a).is_some_and(|[v]| (0.0..=0.35).contains(&v))
+                        }
+                        b"DeviceRGB" | b"RGB" => numbers(a).is_some_and(|rgb: [f64; 3]| {
+                            rgb.iter().all(|v| (0.0..=0.35).contains(v))
+                        }),
+                        _ => black,
+                    };
                     if stroke {
+                        if direct.is_some() {
+                            g.core_pen = None;
+                        }
+                        g.core_outline = g
+                            .core_pen
+                            .and_then(|d| visibility::NativeInk::from_operands(d, a))
+                            .is_some_and(visibility::NativeInk::panel_outline);
                         g.stroke_device = selected;
                         g.stroke_ink =
                             selected.and_then(|d| visibility::NativeInk::from_operands(d, a));
@@ -1812,9 +2196,11 @@ impl<'a> Draw<'a> {
                                 None
                             }
                         });
-                        g.panel_outline = panel_pen.is_some_and(visibility::NativeInk::panel_outline);
+                        g.panel_outline =
+                            panel_pen.is_some_and(visibility::NativeInk::panel_outline);
                         g.panel_gray_pen = panel_pen.is_some_and(paired_stock::gray);
                         g.black_pen = black;
+                        g.profile_pen_dark = profile_dark;
                         g.white_pen = match space {
                             b"DeviceGray" | b"G" => numbers(a) == Some([1.]),
                             b"DeviceRGB" | b"RGB" => numbers(a) == Some([1., 1., 1.]),
@@ -1826,6 +2212,12 @@ impl<'a> Draw<'a> {
                         }
                         g.stroke = ink
                     } else {
+                        if direct.is_some() {
+                            g.core_device = None;
+                        }
+                        g.core_ink = g
+                            .core_device
+                            .and_then(|d| visibility::NativeInk::from_operands(d, a));
                         g.fill_device = selected;
                         g.fill_ink =
                             selected.and_then(|d| visibility::NativeInk::from_operands(d, a));
@@ -1846,6 +2238,7 @@ impl<'a> Draw<'a> {
                             })
                             .is_some_and(visibility::NativeInk::dark_tint);
                         g.black_fill = black;
+                        g.profile_dark = profile_dark;
                         // Only valid, bounded components in a device colour space authorize a solid receipt.
                         g.solid_fill_safe = matches!(
                             space,
@@ -1870,18 +2263,24 @@ impl<'a> Draw<'a> {
                         None
                     };
                     if code == "CS" {
+                        g.core_pen = None;
+                        g.core_outline = false;
                         g.stroke_device = device;
                         g.stroke_ink = None;
                         g.panel_rgb_pen = false;
                         g.panel_outline = device.is_some();
                         g.panel_gray_pen = false;
                         g.black_pen = device.is_some();
+                        g.profile_pen_dark = device.is_some();
                     } else {
+                        g.core_device = None;
+                        g.core_ink = None;
                         g.fill_device = device;
                         g.fill_ink = None;
                         g.stock_dark = false;
                         g.stock_rgb = false;
                         g.black_fill = device.is_some();
+                        g.profile_dark = device.is_some();
                     }
                     if code == "CS" {
                         g.white_pen = false;
@@ -1957,9 +2356,19 @@ impl<'a> Draw<'a> {
                             b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"G" | b"RGB" | b"CMYK"
                         );
                         if code == "CS" {
+                            if device.is_none()
+                                && alias.and_then(|o| o.as_name().ok()) == Some(space)
+                            {
+                                g.core_pen = strokes::Device::native(self.doc, res, space);
+                            }
                             g.stroke_space = Cow::Owned(space.to_vec());
                             g.stroke = known
                         } else {
+                            if device.is_none()
+                                && alias.and_then(|o| o.as_name().ok()) == Some(space)
+                            {
+                                g.core_device = strokes::Device::native(self.doc, res, space);
+                            }
                             g.fill_space = Cow::Owned(space.to_vec());
                             g.solid_fill_safe = known;
                             g.fill = known
@@ -1969,7 +2378,8 @@ impl<'a> Draw<'a> {
                 // Color management can remap otherwise identical component values.
                 "ri" => {
                     g.default_rendering_intent = false;
-                    g.panel_intent = matches!(a, [v] if v.as_name().ok() == Some(b"RelativeColorimetric"));
+                    g.panel_intent =
+                        matches!(a, [v] if v.as_name().ok() == Some(b"RelativeColorimetric"));
                 }
                 "gs" => {
                     let ext = a
@@ -1979,22 +2389,30 @@ impl<'a> Draw<'a> {
                         .and_then(|o| dict(self.doc, o));
                     // Stroke adjustment cannot alter a fill. Alpha-is-shape
                     // and overprinting must both be off for this evidence.
-                    let known_state = a.len() == 1
-                        && ext.is_some_and(|state| {
-                            state.iter().all(|(key, v)| match key.as_slice() {
-                                b"Type" => v.as_name().ok() == Some(b"ExtGState"),
-                                b"ca" | b"CA" => num(v).is_some_and(|a| (0.0..=1.).contains(&a)),
-                                b"BM" => v.as_name().ok() == Some(b"Normal"),
-                                b"SMask" => v.as_name().ok() == Some(b"None"),
-                                b"SA" => v.as_bool().is_ok(),
-                                // Smoothness tolerance does not change straight fill geometry.
-                                b"SM" => num(v).is_some_and(|n| (0.0..=1.).contains(&n)),
-                                b"OPM" => matches!(v.as_i64().ok(), Some(0 | 1)),
-                                b"OP" | b"op" => v.as_bool().is_ok(),
-                                b"AIS" => v.as_bool().ok() == Some(false),
-                                _ => false,
+                    let recognized = |allow_shape: bool| {
+                        a.len() == 1
+                            && ext.is_some_and(|state| {
+                                state.iter().all(|(key, v)| match key.as_slice() {
+                                    b"Type" => v.as_name().ok() == Some(b"ExtGState"),
+                                    b"ca" | b"CA" => {
+                                        num(v).is_some_and(|a| (0.0..=1.).contains(&a))
+                                    }
+                                    b"BM" => v.as_name().ok() == Some(b"Normal"),
+                                    b"SMask" => v.as_name().ok() == Some(b"None"),
+                                    b"SA" => v.as_bool().is_ok(),
+                                    // Smoothness tolerance does not change straight fill geometry.
+                                    b"SM" => num(v).is_some_and(|n| (0.0..=1.).contains(&n)),
+                                    b"OPM" => matches!(v.as_i64().ok(), Some(0 | 1)),
+                                    b"OP" | b"op" => v.as_bool().is_ok(),
+                                    b"AIS" => v.as_bool().is_ok_and(|shape| !shape || allow_shape),
+                                    _ => false,
+                                })
                             })
-                        });
+                    };
+                    // For ordinary non-knockout profiles alpha-as-shape
+                    // does not erase a solid fill. Keep other ledgers strict.
+                    g.profile_state_safe &= recognized(true);
+                    let known_state = recognized(false);
                     // Only an explicit reset of both overprint controls can
                     // re-enable the optional panel inventory. Other unknown
                     // graphics state retains its veto until graphics restore.
@@ -2007,7 +2425,8 @@ impl<'a> Draw<'a> {
                             _ => {}
                         }
                     }
-                    g.stock_state_safe &= known_state && !g.panel_overprint && ext.is_some_and(|d| !d.has(b"SM"));
+                    g.stock_state_safe &=
+                        known_state && !g.panel_overprint && ext.is_some_and(|d| !d.has(b"SM"));
                     g.material_state_safe &= a.len() == 1
                         && ext.is_some_and(|state| {
                             state.iter().all(|(key, value)| match key.as_slice() {
@@ -2021,7 +2440,7 @@ impl<'a> Draw<'a> {
                             })
                         });
                     if let Some(ext) = ext {
-                        g.pen_state_safe &= a.len() == 1
+                        let valid_pen = a.len() == 1
                             && ext.iter().all(|(key, value)| match key.as_slice() {
                                 b"Type" => value.as_name().ok() == Some(b"ExtGState"),
                                 b"ca" | b"CA" => {
@@ -2033,6 +2452,8 @@ impl<'a> Draw<'a> {
                                 // Stroke adjustment only changes device snapping, not
                                 // the presence or color of ink in page coordinates.
                                 b"SA" => value.as_bool().is_ok(),
+                                // Shading smoothness does not mask or dash a solid pen.
+                                b"SM" => num(value).is_some_and(|v| (0.0..=1.).contains(&v)),
                                 b"AIS" => value.as_bool().ok() == Some(false),
                                 b"OPM" => matches!(value.as_i64().ok(), Some(0 | 1)),
                                 b"OP" | b"op" => value.as_bool().ok() == Some(false),
@@ -2044,6 +2465,8 @@ impl<'a> Draw<'a> {
                                 }),
                                 _ => false,
                             });
+                        g.finish_pen_safe &= valid_pen;
+                        g.pen_state_safe &= valid_pen && !ext.has(b"SM");
                         if let Ok(value) = ext.get(b"LW") {
                             g.pen_width = num(value).unwrap_or(0.);
                         }
@@ -2073,6 +2496,7 @@ impl<'a> Draw<'a> {
                         }
                     } else {
                         g.pen_state_safe = false;
+                        g.finish_pen_safe = false;
                     }
                 }
                 "BT" => {
@@ -2201,7 +2625,15 @@ impl<'a> Draw<'a> {
                             continue;
                         }
                         match s.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) {
-                            Some(b"Image") => self.image(&g, layer)?,
+                            Some(b"Image") => {
+                                let first = self.finish_history.event_count();
+                                self.image(&g, layer)?;
+                                if g.dark_stencil(&s.dict) {
+                                    // Retain the normal cover for all other passes, including
+                                    // patterned insulation, filled walls and panel evidence.
+                                    self.finish_history.layer_ink(first);
+                                }
+                            }
                             Some(b"Form") => {
                                 if self.stack.len() >= 24
                                     || id.is_some_and(|id| self.stack.contains(&id))
@@ -2210,10 +2642,33 @@ impl<'a> Draw<'a> {
                                 }
                                 let mut child = g.clone();
                                 if s.dict.has(b"Group") {
+                                    child.profile_group_alpha *= g.fill_alpha;
+                                    child.profile_state_safe &= !g.masked
+                                        && !g.panel_overprint
+                                        && s.dict
+                                            .get(b"Group")
+                                            .ok()
+                                            .and_then(|v| dict(self.doc, v))
+                                            .is_some_and(|info| {
+                                                info.get(b"S").and_then(Object::as_name).ok()
+                                                    == Some(b"Transparency")
+                                                    && info.iter().all(|(key, v)| {
+                                                        match key.as_slice() {
+                                                            b"S" | b"CS" => true,
+                                                            b"Type" => {
+                                                                v.as_name().ok() == Some(b"Group")
+                                                            }
+                                                            b"I" => v.as_bool().is_ok(),
+                                                            b"K" => v.as_bool().ok() == Some(false),
+                                                            _ => false,
+                                                        }
+                                                    })
+                                            });
                                     child.material_state_safe = false;
                                     child.stock_state_safe = false;
                                     child.panel_state_safe = false;
                                     child.pen_state_safe = false;
+                                    child.finish_pen_safe = false;
                                 }
                                 if let Ok(o) = s.dict.get(b"Matrix") {
                                     let m = obj(self.doc, o)
@@ -2256,13 +2711,17 @@ impl<'a> Draw<'a> {
                                     .ok()
                                     .and_then(|o| dict(self.doc, o))
                                     .or(res);
-                                let mut entered=false;
+                                let mut entered = false;
                                 if let Some(group) = s.dict.get(b"Group").ok() {
                                     if let Some(existing) = &mut self.pen_overlay {
                                         existing.veto();
-                                    } else if let Some(group)=dict(self.doc,group) {
-                                        self.pen_overlay=local_pen::Overlay::begin(group,&g,&self.finish_history);
-                                        entered=self.pen_overlay.is_some();
+                                    } else if let Some(group) = dict(self.doc, group) {
+                                        self.pen_overlay = local_pen::Overlay::begin(
+                                            group,
+                                            &g,
+                                            &self.finish_history,
+                                        );
+                                        entered = self.pen_overlay.is_some();
                                     }
                                 }
                                 self.stack.push(id.unwrap_or((0, 0)));
@@ -2424,6 +2883,7 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             partition_batt_visibility: partition_batt_fragments::Tracker::default(),
             partition_ends: partition_batt_fragments::Tracker::interior_ends(),
             placement_paint: visibility::VisibleFills::new(page_bounds),
+            partition_paint: visibility::VisibleFills::new(page_bounds),
             placement_polygon_paint: visibility::VisibleFills::new(page_bounds),
             composite: composite::Tracker::new(page_bounds),
             neutral_strips: composite::Tracker::strips(page_bounds),
@@ -2441,6 +2901,7 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             material_strokes: 0,
             warnings: &mut warnings,
             operations,
+            page_start_operations: operations,
             decoded,
             point_work,
             path_count: 0,
@@ -2518,6 +2979,15 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             .into_iter()
             .map(|(id, _)| id)
             .collect();
+        let junctions: Vec<_> = draw
+            .partition_paint
+            .ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| placement_paint_ids.binary_search(id).is_err())
+            .collect();
+        draw.finish_history.unmasked_partition_ids =
+            crate::finish_visibility::supported_junctions(number, &draw.items, &junctions);
         let short_pocket_cuts = draw.pocket_stock.finish_short(&draw.items, number);
         let (pocket_stock, pocket_door_cuts) =
             draw.pocket_stock
@@ -2587,6 +3057,29 @@ mod tests {
         b
     }
     #[test]
+    fn device_alias_may_prove_ink_but_never_a_whiteout() {
+        let res = dictionary! {"ColorSpace"=>dictionary!{"Dark"=>"DeviceRGB"}};
+        for (ops, full, inset) in [
+            ("", 1, 0),
+            ("1 g 40 50 3 3 re f", 0, 0),
+            ("1 g 30 50 40 0.2 re f", 0, 1),
+        ] {
+            let body = format!("/Dark cs 0 0 0 scn 30 50 40 3 re f {ops}");
+            let mut doc = read(&bytes(&body, 0, res.clone(), Pdf::with_version("1.6"))).unwrap();
+            let v = doc.pages[0]
+                .finish_history
+                .take()
+                .unwrap()
+                .certify_with_optional(1, vec![], vec![]);
+            assert_eq!(
+                (v.visible_core_ids.len(), v.inset_core_ids.len()),
+                (full, inset),
+                "{ops}"
+            );
+        }
+    }
+
+    #[test]
     fn optional_wall_panels_require_reset_of_both_overprint_controls() {
         let res = dictionary! {"ExtGState"=>dictionary!{
             "Active"=>dictionary!{"OP"=>true, "op"=>true},
@@ -2604,7 +3097,10 @@ mod tests {
         ] {
             let body = format!("{ops} 0 g 30 50 40 3 re f");
             let mut doc = read(&bytes(&body, 0, res.clone(), Pdf::with_version("1.6"))).unwrap();
-            let v = doc.pages[0].finish_history.take().unwrap()
+            let v = doc.pages[0]
+                .finish_history
+                .take()
+                .unwrap()
                 .certify_with_optional(1, vec![], vec![]);
             assert_eq!(v.visible_panels.len(), expected, "{ops}");
             assert!(v.dark_stock_ids.is_empty(), "legacy receipt for {ops}");
@@ -2622,11 +3118,19 @@ mod tests {
             ("1 G 0.5 w 50 54 m 50 53 l S", 0),
             ("0.3 G 0.3 w 40 54 m 44 51 46 53 48 54 c S", 1),
             ("1 G 0.3 w 40 54 m 44 51 46 53 48 54 c S", 0),
-            ("0.3 G 0.3 w 40 54 m 44 51 46 53 48 54 c S 1 g 50 50 2 3 re f", 0),
+            (
+                "0.3 G 0.3 w 40 54 m 44 51 46 53 48 54 c S 1 g 50 50 2 3 re f",
+                0,
+            ),
         ] {
-            let body = format!("/State gs 0 g 30 50 m 70 50 l 70 53 l f 30 50 m 30 53 l 70 53 l f 1 J {pen}");
+            let body = format!(
+                "/State gs 0 g 30 50 m 70 50 l 70 53 l f 30 50 m 30 53 l 70 53 l f 1 J {pen}"
+            );
             let mut doc = read(&bytes(&body, 0, res.clone(), Pdf::with_version("1.6"))).unwrap();
-            let v = doc.pages[0].finish_history.take().unwrap()
+            let v = doc.pages[0]
+                .finish_history
+                .take()
+                .unwrap()
                 .certify_with_optional(1, vec![], vec![]);
             assert_eq!(v.visible_panels.len(), expected, "{pen}");
         }
@@ -2949,6 +3453,19 @@ mod tests {
             ("half alpha pen", "/Faint gs", "", None),
             ("custom blending", "/Blend gs", "", None),
             ("inactive overprint mode", "/Mode gs", "", Some(3.)),
+            (
+                "smoothness alone cannot certify lineweight",
+                "/Smooth gs",
+                "",
+                None,
+            ),
+            ("invalid smoothness", "/Malformed gs", "", None),
+            (
+                "erased under smoothness",
+                "/Smooth gs",
+                "1 g 44 38 4 4 re f",
+                None,
+            ),
             ("active overprint", "/Over gs", "", None),
             ("dash in graphics state", "/Dash gs", "", None),
         ] {
@@ -2956,6 +3473,7 @@ mod tests {
                 "Faint"=>dictionary!{"CA"=>0.5},
                 "Blend"=>dictionary!{"BM"=>"Multiply"},
                 "Mode"=>dictionary!{"OPM"=>1}, "Over"=>dictionary!{"OP"=>true},
+                "Smooth"=>dictionary!{"SM"=>0.02}, "Malformed"=>dictionary!{"SM"=>1.2},
                 "Dash"=>dictionary!{"D"=>vec![Object::Array(vec![3.into(),2.into()]), 0.into()]}
             }};
             let doc = read(&bytes(
@@ -3084,6 +3602,94 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(doc.pages[0].primitives[0].stroke_width, None);
+    }
+
+    #[test]
+    fn two_contacts_and_outlines_cannot_bridge_erased_partition() {
+        use crate::input::{DrawingFormat, load_bytes};
+        use crate::placement::{WallReason, WallStatus};
+        for outline in ["", "0 G 0.35 w 20 117 m 100 117 l S 20 123 m 100 123 l S"] {
+            for cut in ["", "1 g 56 115 8 10 re f"] {
+                let mut pdf = Pdf::with_version("1.6");
+                let wall = pdf.add_object(
+                    dictionary! {"Type"=>"OCG","Name"=>Object::string_literal("A-WALL")},
+                );
+                let res = dictionary! {"Properties"=>dictionary!{"Wall"=>wall}};
+                let ops = format!(
+                    "/OC /Wall BDC 0.25 g 17 55 6 130 re f 97 55 6 130 re f \
+                     20 117 80 6 re f {outline} EMC {cut}"
+                );
+                let doc = load_bytes(DrawingFormat::Pdf, &bytes(&ops, 0, res, pdf)).unwrap();
+                let scan =
+                    crate::pipeline::scan_document(doc, &Default::default(), None, true).unwrap();
+                let page = &scan.pages[0];
+                let i = page
+                    .walls
+                    .iter()
+                    .position(|w| w.start.y == w.end.y)
+                    .unwrap();
+                let d = &page.placement_decisions.as_ref().unwrap()[i];
+                if cut.is_empty() {
+                    assert_eq!(d.status, WallStatus::Ready);
+                } else {
+                    assert_eq!(d.status, WallStatus::Review);
+                    assert_eq!(d.reason, WallReason::InterruptedPartition);
+                    let mut pieces = page
+                        .walls
+                        .iter()
+                        .zip(page.placement_decisions.as_ref().unwrap())
+                        .filter(|(_, d)| d.reason == WallReason::VisiblePartitionFragment)
+                        .map(|(w, d)| {
+                            assert_eq!(d.status, WallStatus::Ready);
+                            [w.start.x.min(w.end.x), w.start.x.max(w.end.x)]
+                        })
+                        .collect::<Vec<_>>();
+                    pieces.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                    assert_eq!(pieces, [[10., 46.], [54., 90.]]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partition_receipts_keep_painted_junctions_but_retire_later_knockouts() {
+        for (after, keep) in [
+            ("", true),
+            ("1 1 1 rg 43 48 6 12 re f", false),
+            ("1 G 5 w 43 48 m 43 60 l S", false),
+            ("1 g 43 58 6 12 re f", true),
+            ("0.25 g 40 50 30 8 re f", false),
+            ("1 g 43 48 6 12 re f 0 G 0.25 g 60 54 8 90 re B", false),
+        ] {
+            let mut pdf = Pdf::with_version("1.6");
+            let wall = pdf
+                .add_object(dictionary! {"Type"=>"OCG","Name"=>Object::string_literal("A-WALL")});
+            let res = dictionary! {"Properties"=>dictionary!{"Wall"=>wall}};
+            let ops = format!(
+                "1 g 43 48 6 12 re f /OC /Wall BDC 0 G 0.25 g 0.55 w \
+                 20 50 80 8 re B 60 54 8 90 re B EMC {after}"
+            );
+            let mut doc = read(&bytes(&ops, 90, res, pdf)).unwrap();
+            let page = &mut doc.pages[0];
+            let id = &page.primitives[0].id;
+            assert!(!page.placement_paint_ids.as_ref().unwrap().contains(id));
+            // The second bar is a later donor. It cannot claim the
+            // earlier bar as a legitimate overpaint in reverse order.
+            assert!(
+                crate::finish_visibility::supported_junctions(
+                    1,
+                    &page.primitives[..2],
+                    std::slice::from_ref(&page.primitives[1].id),
+                )
+                .is_empty()
+            );
+            let visible =
+                page.finish_history
+                    .take()
+                    .unwrap()
+                    .certify_with_optional(1, vec![], vec![]);
+            assert_eq!(visible.unmasked_partition_ids.contains(id), keep, "{after}");
+        }
     }
 
     #[test]
@@ -3236,6 +3842,33 @@ mod tests {
         assert_eq!(receipts("", true), 0);
     }
     #[test]
+    fn only_black_one_bit_stencils_can_preserve_existing_layer_ink() {
+        let mut state = Graphics::new(
+            Mat::ID,
+            Rect {
+                l: 0.,
+                t: 0.,
+                r: 200.,
+                b: 200.,
+            },
+        );
+        let stencil = dictionary! {"ImageMask" => true, "BitsPerComponent" => 1};
+        assert!(state.dark_stencil(&stencil));
+        for invalid in [
+            dictionary! {"BitsPerComponent" => 1},
+            dictionary! {"ImageMask" => true, "BitsPerComponent" => 8},
+            dictionary! {"ImageMask" => true, "BitsPerComponent" => 1, "SMask" => "Other"},
+            dictionary! {"ImageMask" => true, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray"},
+        ] {
+            assert!(!state.dark_stencil(&invalid));
+        }
+        state.fill_ink = Some(visibility::NativeInk::Gray([1f64.to_bits()]));
+        assert!(!state.dark_stencil(&stencil));
+        state.fill_ink = Some(visibility::NativeInk::Rgb([0; 3]));
+        state.panel_state_safe = false;
+        assert!(!state.dark_stencil(&stencil));
+    }
+    #[test]
     fn image_overpaint_retires_only_touched_prior_insulation_tiles() {
         let mut pdf = Pdf::with_version("1.6");
         let pattern = pdf.add_object(Stream::new(
@@ -3383,6 +4016,30 @@ mod tests {
         let tiles = &pdf.pages[0].material_tiles;
         assert_eq!(tiles.len(), 1);
         assert_eq!(tiles[0].id, "pdf:p1:path:1:subpath:1:material");
+    }
+
+    #[test]
+    fn crop_roundoff_preserves_only_the_visible_orthogonal_fill() {
+        for (edge, expected) in [("19.9996", true), ("19.9", false)] {
+            let content = format!(
+                "q 20 40 70 50 re W n 0 g {edge} 41 m 80 41 l 80 45 l 25 45 l 25 84 l 80 84 l 80 88 l {edge} 88 l h f Q"
+            );
+            let doc = simple(&content, 0);
+            let ps = &doc.pages[0].primitives;
+            assert_eq!(ps.len(), usize::from(expected));
+            if expected {
+                let Shape::Polyline {
+                    points,
+                    filled: true,
+                    ..
+                } = &ps[0].shape
+                else {
+                    panic!()
+                };
+                assert!(points.iter().all(|p| p.x >= 10.));
+                assert_eq!(points.iter().filter(|p| p.x == 10.).count(), 2);
+            }
+        }
     }
 
     #[test]

@@ -708,10 +708,14 @@ pub(crate) fn corner_joints(page: &PageScan) -> Vec<CornerJoint> {
         .filter(|d| d.status == WallStatus::Ready)
         .map(|d| d.wall_id.as_str())
         .collect();
-    source_corner_joints(page)
+    let mut out = source_corner_joints(page)
         .into_iter()
         .filter(|j| j.wall_ids.iter().all(|id| ready.contains(id.as_str())))
-        .collect()
+        .collect();
+    // A pen corner on a withheld wall cannot displace a measured return.
+    super::repeated_hatch::corners::project(page, &mut out);
+    let _ = super::recovery::junctions::project(page, &mut out, usize::MAX);
+    out
 }
 
 /// Bounded replay for the connection report. The older physical-placement
@@ -851,6 +855,8 @@ pub(crate) fn connection_corner_joints(
             .ok_or("raster corner work overflow")?,
     )?;
     out.extend(super::raster::corner_joints(page));
+    let remaining = super::repeated_hatch::corners::project_with_budget(page, &mut out, budget)?;
+    super::recovery::junctions::project(page, &mut out, remaining)?;
     Ok(out)
 }
 

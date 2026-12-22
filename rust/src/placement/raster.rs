@@ -1,11 +1,15 @@
 //! Pixel-derived strips require material contrast and a building-scale connected network.
 pub(crate) mod anchored;
+pub(crate) use anchored::apertures;
+pub(crate) use anchored::surveyed;
 mod bounded_course;
 mod companion;
 mod intact_piers;
 mod isolated_course;
+pub(crate) mod network;
 mod offset_pair;
 mod preview10;
+pub(crate) mod rim;
 pub(crate) mod supported;
 mod views;
 pub(crate) use bounded_course::select as select_bounded_courses;
@@ -838,6 +842,9 @@ pub(crate) fn corner_joints(page: &PageScan) -> Vec<super::stroked::CornerJoint>
                     | WallReason::SourceBoundedRasterCompanion
                     | WallReason::SourceBoundedRasterOffsetPair
                     | WallReason::SourceBoundedRasterAnchors
+                    | WallReason::SourceBoundedRasterPerimeter
+                    | WallReason::SourceBoundedRasterNetwork
+                    | WallReason::SourceBoundedRasterRim
             )
         })
         .map(|d| d.wall_id.as_str())
@@ -858,12 +865,24 @@ pub(crate) fn corner_joints(page: &PageScan) -> Vec<super::stroked::CornerJoint>
             })
         })
     };
+    let clipped_outline = apertures::perimeter(page);
+    // This network has its own finite axis links. A second rectangular
+    // overlap joint would create spurious tails at inclined T junctions.
+    if apertures::network_scale(page).is_some() {
+        return vec![];
+    }
     let mut out = vec![];
     for (position, &a) in walls.iter().enumerate() {
         for &b in &walls[position + 1..] {
             let u = (a.end - a.start).unit();
             let v = (b.end - b.start).unit();
-            if let Some(proof) = measured_contact(a, b) {
+            if let Some(mut proof) = measured_contact(a, b) {
+                if clipped_outline
+                    && let Some((turn, tips)) = apertures::terminal_turn(a, b, tolerance * 0.5)
+                {
+                    proof.position = turn;
+                    proof.axis_points = tips;
+                }
                 let center = proof.position;
                 let na = Point::new(-u.y, u.x) * (a.thickness * 0.5);
                 // This internal quadrilateral only carries the shared center;
@@ -1039,9 +1058,12 @@ mod tests {
                 raster_parallel_strips: vec![],
                 raster_solid_strips: vec![],
                 raster_faint_strips: vec![],
+                raster_outline_strips: vec![],
                 raster_glazing: vec![],
                 pixel_swings: vec![],
                 raster_cased_windows: vec![],
+                raster_survey_windows: vec![],
+                survey_doors: vec![],
                 raster_jamb_stocks: vec![],
                 raster_narrow_courses: vec![],
                 raster_section_courses: vec![],
@@ -1053,6 +1075,60 @@ mod tests {
                 bands,
             }),
         }
+    }
+
+    #[test]
+    fn clipped_raster_perimeter_links_only_measured_body_contacts() {
+        let p = Point::new;
+        let mut input = page(vec![
+            band(p(10., 20.), p(230., 20.), 10., "face:1"),
+            band(p(10., 20.), p(10., 160.), 10., "face:2"),
+            band(p(230., 20.), p(230., 160.), 10., "face:3"),
+            band(p(10., 160.), p(158., 160.), 10., "face:4"),
+        ]);
+        for b in &mut input.pdf_input.as_mut().unwrap().bands {
+            b.mean_luma = 32.;
+        }
+        let mut walls = vec![];
+        observe(&input, &mut walls, &Options::default());
+        let mut scan: PageScan = serde_json::from_value(serde_json::json!({
+            "pageNumber":1,"width":240.,"height":180.,"calibrationSourceIds":[],
+            "primitives":[{"id":"raster:face:return","layer":null,"shape":{
+                "kind":"line","start":p(203.,165.),"end":p(230.,165.)
+            }}],
+            "walls":walls,"openings":[],"nodes":[],"edges":[],"rooms":[],
+            "objects":[],"objectGroups":[],"roomConnections":[],"drawingFeatures":[],
+            "roomAnnotations":[],"semantics":crate::semantics::PageSemantics::default(),
+            "warnings":[],"pdfInput":input.pdf_input
+        }))
+        .unwrap();
+        let mut decisions = crate::placement::select(&scan).unwrap();
+        let legacy = decisions.clone();
+        crate::placement::finalize_local(&scan, &mut decisions, 76);
+        assert_eq!(decisions, legacy);
+        crate::placement::finalize_local(&scan, &mut decisions, 77);
+        assert_eq!(decisions.len(), 4);
+        assert!(decisions.iter().all(|d| {
+            d.reason == WallReason::SourceBoundedRasterPerimeter && d.placement_extent.is_some()
+        }));
+        scan.placement_decisions = Some(decisions);
+        let measured = crate::placement::effective_page(&scan);
+        let turns = crate::placement::corner_joints(&measured);
+        assert_eq!(turns.len(), 3);
+        assert!(
+            turns
+                .iter()
+                .all(|j| !j.adds_material && j.contact_points.is_some())
+        );
+        for joint in &turns {
+            for (id, tip) in joint.wall_ids.iter().zip(joint.contact_points.unwrap()) {
+                let wall = measured.walls.iter().find(|w| w.id == *id).unwrap();
+                assert!(tip == wall.start || tip == wall.end);
+            }
+        }
+        let mut unsafe_turn = turns.into_iter().next().unwrap();
+        unsafe_turn.adds_material = true;
+        assert!(!apertures::measured_turn(&measured, &unsafe_turn));
     }
 
     #[test]

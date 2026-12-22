@@ -26,13 +26,15 @@ fn project(e: &mut extract::Extracted, [w, h]: [f64; 2], turns: u8) {
             *end = rotate(*end);
             // Raster rails are undirected. Several consumers walk from
             // low to high pixel index to measure finite window frames.
-            if start.x > end.x || start.y > end.y {
+            let d = *end - *start;
+            if (if d.x.abs() > d.y.abs() { d.x } else { d.y }) < 0. {
                 std::mem::swap(start, end);
             }
         }
     }
     for b in &mut e.bands {
-        let vertical = b.start.x == b.end.x;
+        let d = b.end - b.start;
+        let vertical = d.x.abs() < d.y.abs();
         b.start = rotate(b.start);
         b.end = rotate(b.end);
         // Faces, samples and pen extents share a low-to-high cross axis.
@@ -51,6 +53,7 @@ pub(super) fn extract(
     page: [f64; 2],
     turns: u8,
     display_mask: Option<&[bool]>,
+    pure_raster: bool,
 ) -> Result<extract::Extracted, String> {
     let [w, h] = [img.width, img.height];
     let source_size = if turns % 2 == 1 {
@@ -59,7 +62,17 @@ pub(super) fn extract(
         page
     };
     let measure = |im: &RasterImage, [x, y]: [f64; 2], mask: Option<&[bool]>| {
-        extract::extract_with_residual_hatch(im.width, im.height, &im.rgba, x, y, mask, true, true)
+        extract::extract_with_residual_hatch(
+            im.width,
+            im.height,
+            &im.rgba,
+            x,
+            y,
+            mask,
+            true,
+            true,
+            pure_raster,
+        )
     };
     if turns == 0 {
         return measure(img, page, display_mask);
@@ -145,7 +158,7 @@ mod tests {
             } else {
                 [w as f64, h as f64]
             };
-            let extracted = extract(&mut img, dims, turns, None).unwrap();
+            let extracted = extract(&mut img, dims, turns, None, true).unwrap();
             assert!(!extracted.bands.is_empty());
             if turns == 0 {
                 reference = extracted.bands.clone();

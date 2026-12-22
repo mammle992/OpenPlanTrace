@@ -118,6 +118,71 @@ fn mixed_replay_requires_original_image_pixels_and_opposite_faces() {
 }
 
 #[test]
+fn mixed_frame_survey_must_be_entirely_clear_of_native_ink() {
+    let mut info = metadata(500, 400);
+    let mut sources = vec![image(500., 400.), line("native", 5., 8., 60., 8.)];
+    for (x, y, u, v) in [
+        (42., 35., 130., 35.),
+        (210., 35., 442., 35.),
+        (42., 320., 300., 320.),
+        (380., 320., 442., 320.),
+        (41., 36., 41., 319.),
+        (443., 36., 443., 319.),
+    ] {
+        let a = Point::new(x, y);
+        let b = Point::new(u, v);
+        let face_source_ids = [-5., 5.].map(|d| {
+            let id = format!("raster:trace:outline:{}", sources.len());
+            let normal = if x == u {
+                Point::new(d, 0.)
+            } else {
+                Point::new(0., d)
+            };
+            sources.push(source(
+                &id,
+                Shape::Line {
+                    start: a + normal,
+                    end: b + normal,
+                },
+            ));
+            id
+        });
+        info.bands.push(RasterBand {
+            start: a,
+            end: b,
+            face_source_ids,
+            thickness: 10.,
+            width_pixels: 10.,
+            dark_fraction: 0.,
+            mean_luma: 255.,
+            boundary_coverage: [1., 1.],
+            hatch: None,
+        });
+    }
+    for (id, y) in FRAME_RAILS.into_iter().zip([32., 35.]) {
+        sources.push(line(id, 136.4, y, 203.6, y));
+    }
+    info.raster_source_ids = sources[2..].iter().map(|p| p.id.clone()).collect();
+    info.raster_source_ids.sort();
+    let check = |info: &PdfInput, sources: &[Primitive], version| {
+        validate_for_revision(info, sources, 500., 400., version)
+    };
+    check(&info, &sources, 84).unwrap();
+    assert!(check(&info, &sources, 83).is_err());
+    // Neither wall face is covered. This native stroke crosses the gap.
+    sources[1] = line("native", 170., 25., 170., 45.);
+    assert!(
+        check(&info, &sources, 84)
+            .unwrap_err()
+            .contains("mixed raster survey")
+    );
+    // A separate line within the enclosure must not be used to imply an
+    // unoccluded plan either.
+    sources[1] = line("native", 260., 110., 300., 110.);
+    assert!(check(&info, &sources, 84).is_err());
+}
+
+#[test]
 fn image_scaling_uses_short_axis_roundoff_in_both_directions() {
     for (w, h, x, y) in [
         (2200., 200., 3200, 290),
@@ -209,7 +274,7 @@ fn mixed_exclusion_is_local_to_ink_and_preserves_native_sources() {
     paint(&mut pixels, 90, 180, 100, 365);
     let run = |sources: &[Primitive], pixels: &[u8]| {
         let m = support::eligible(&info, sources, 600., 400.).unwrap();
-        extract::extract_with_residual_hatch(w, h, pixels, 600., 400., Some(&m), true, true)
+        extract::extract_with_residual_hatch(w, h, pixels, 600., 400., Some(&m), true, true, false)
             .unwrap()
     };
     let original = run(&sources, &pixels);

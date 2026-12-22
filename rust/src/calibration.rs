@@ -9,9 +9,45 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) fn scales_agree(a: f64, b: f64) -> bool {
     (a - b).abs() <= 0.03 * a.max(b)
 }
+mod consensus;
+mod marked;
 #[cfg(test)]
 mod tests;
+pub(crate) use consensus::{check_override, safe_factor};
+pub(crate) use marked::bind_native_dimensions;
+
 pub fn dimensions(primitives: &[Primitive], s: &PageSemantics) -> Option<(f64, Vec<String>)> {
+    let (scale, sources) = consensus::choose(primitives, s)?;
+    marked::corroborate(primitives, s, scale, sources)
+}
+
+pub(crate) fn for_scan_revision(
+    primitives: &[Primitive],
+    s: &PageSemantics,
+    revision: u8,
+) -> Option<(f64, Vec<String>)> {
+    if revision >= 84 {
+        dimensions(primitives, s)
+    } else {
+        for_revision(primitives, s, revision >= 76)
+    }
+}
+
+pub(crate) fn for_revision(
+    primitives: &[Primitive],
+    s: &PageSemantics,
+    strict: bool,
+) -> Option<(f64, Vec<String>)> {
+    if strict {
+        consensus::choose(primitives, s)
+    } else {
+        historical(primitives, s)
+    }
+}
+
+// Replay through v75. This used the first encountered observation as its
+// reference. Retain its exact order, ratio parsing and median arithmetic.
+fn historical(primitives: &[Primitive], s: &PageSemantics) -> Option<(f64, Vec<String>)> {
     if !s.diagnostics.is_empty() {
         return None;
     }

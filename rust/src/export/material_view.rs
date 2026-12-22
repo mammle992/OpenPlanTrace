@@ -195,6 +195,26 @@ pub fn project_with_placement(scan: &Scan) -> Result<(serde_json::Value, Materia
     Ok((placement, view))
 }
 
+/// Display a separately replayed correction. It carries no scan readiness.
+pub(crate) fn project_corrected(
+    scan: &Scan,
+    reviewed: &serde_json::Value,
+) -> Result<MaterialView, String> {
+    let packet =
+        Packet::deserialize(reviewed).map_err(|e| format!("invalid reviewed geometry: {e}"))?;
+    let mut view = project_packet(scan, packet)?;
+    view.schema_version = "openplantrace.reviewed.material-view.v1";
+    view.warnings
+        .push("Manual review copy. Check scale, gaps and room boundaries before use.".into());
+    for (i, p) in view.pages.iter_mut().enumerate() {
+        let r = &reviewed["pages"][i];
+        p.units_to_millimeters = r["unitsToMillimeters"].as_f64();
+        p.scale_source = r["scaleSource"].as_str().map(String::from);
+        p.ready_wall_count = r["barriers"].as_array().map_or(0, Vec::len);
+    }
+    Ok(view)
+}
+
 fn project_packet(scan: &Scan, packet: Packet) -> Result<MaterialView, String> {
     if packet.pages.len() != scan.pages.len() {
         return Err("placement presentation page inventory differs from scan".into());

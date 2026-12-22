@@ -10,6 +10,10 @@ const SEAM: f64 = 0.5;
 const BREAK: f64 = 91.5;
 
 fn sheet(turns: usize, closed: bool) -> Scan {
+    sheet_with_scale(turns, closed, None)
+}
+
+fn sheet_with_scale(turns: usize, closed: bool, scale: Option<f64>) -> Scan {
     let rotate = |mut p: Point| {
         for _ in 0..turns {
             p = Point::new(800. - p.y, p.x);
@@ -141,7 +145,31 @@ fn sheet(turns: usize, closed: bool) -> Scan {
         pages: vec![page],
         warnings: vec![],
     };
-    crate::pipeline::scan_document(doc, &Options::default(), None, true).unwrap()
+    crate::pipeline::scan_document(doc, &Options::default(), scale, true).unwrap()
+}
+
+#[test]
+fn mixed_scale_detail_captions_never_calibrate_panel_sheet() {
+    let unknown = sheet(1, false);
+    let forced = sheet_with_scale(1, false, Some(10.));
+    validate(&unknown).unwrap();
+    validate(&forced).unwrap();
+    let p = &unknown.pages[0];
+    let q = &forced.pages[0];
+    assert_eq!(p.units_to_millimeters, None);
+    assert_eq!(q.units_to_millimeters, Some(10.));
+    assert_eq!(q.scale_source.as_deref(), Some("ExplicitOverride"));
+    assert!(p.calibration_source_ids.is_empty() && q.calibration_source_ids.is_empty());
+    assert!(
+        q.warnings
+            .iter()
+            .any(|s| s.contains("printed scale evidence"))
+    );
+    assert_eq!(p.walls.len(), 10);
+    assert_eq!(
+        serde_json::to_value(&p.walls).unwrap(),
+        serde_json::to_value(&q.walls).unwrap()
+    );
 }
 
 #[test]

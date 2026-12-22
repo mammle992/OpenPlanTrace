@@ -1029,13 +1029,19 @@ fn requirements(
 pub(crate) fn certify_visible_finishes(
     page: &mut PageScan,
     decisions: &mut [WallDecision],
-    certify: impl FnOnce(u32, Vec<FinishRequirement>, Vec<FinishRequirement>) -> FinishVisibility,
+    certify: impl FnOnce(u32, Vec<FinishRequirement>, Vec<FinishRequirement>, bool) -> FinishVisibility,
 ) -> Result<(), String> {
     let plan = plan(page, decisions, MAX_WORK)?;
+    let mut optional = super::native_sections::requests(page);
+    let layered = optional.is_empty() && decisions.iter().all(|d| d.status != WallStatus::Ready);
+    if layered {
+        optional = super::nested_interiors::requests_v78(page);
+    }
     page.finish_visibility = Some(certify(
         page.page_number,
         queries(&plan)?,
-        super::native_sections::requests(page),
+        optional,
+        layered,
     ));
     apply(page, decisions, plan)
 }
@@ -1591,7 +1597,7 @@ mod tests {
                     );
                 }
                 let mut selected = baseline.clone();
-                certify_visible_finishes(&mut p, &mut selected, |number, queries, extra| {
+                certify_visible_finishes(&mut p, &mut selected, |number, queries, extra, _| {
                     assert!(extra.is_empty());
                     assert_eq!(queries, needs);
                     if scenario == 2 {
@@ -2334,6 +2340,7 @@ mod tests {
             engine_version: env!("CARGO_PKG_VERSION").into(),
             layer_profile: None,
             object_label_profile: None,
+            source_sha256: None,
             visual_classification: None,
             pages: vec![page],
             warnings: vec![],
@@ -2409,6 +2416,7 @@ mod tests {
             engine_version: env!("CARGO_PKG_VERSION").into(),
             layer_profile: None,
             object_label_profile: None,
+            source_sha256: None,
             visual_classification: None,
             pages: vec![page],
             warnings: vec![],

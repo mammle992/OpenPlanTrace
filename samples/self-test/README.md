@@ -4,7 +4,7 @@ These five compact PDFs exercise a narrow part of the Rust scanner. They cover f
 
 Each file is one 240 by 200 unit page. An insulation assembly with two rows has thin closed finishes and a separate hinged door symbol for plan context. The scanner must distinguish observed wall geometry from material that is safe to place.
 
-| PDF | Expected result in the verified reference and public alpha |
+| PDF | Expected placement in 0.76 |
 | --- | --- |
 | `01-insulated-wall.pdf` | One finite ready wall assembly; both finish bands certified. |
 | `02-background-then-local-faces.pdf` | Same ready assembly. Normal background paint precedes both complete local faces; earlier remote closures remain protected. |
@@ -12,9 +12,11 @@ Each file is one 240 by 200 unit page. An insulation assembly with two rows has 
 | `04-erased-remote-closure.pdf` | Full assembly stays under review because a required remote contour closure was erased. Later local faces cannot repair it. |
 | `05-compound-paint-erases-closure.pdf` | Full assembly stays under review. A second internal subpath boundary does not make an opaque painted union transparent. |
 
-With Rust 0.74.0-dev.9 the first two files each yield one ready barrier of thickness 20. The three erased examples yield no ready barriers. All five retain a separate door symbol. These results exercise the visibility of material at the time of export.
+With OPT 0.76.0-dev.1 the first two files each yield one ready barrier of thickness 20. The three erased examples yield no ready barriers. All five retain a separate door symbol. These results exercise the visibility of material at the time of export.
 
-From the repository root, run
+In the viewer, select a PDF in **Drawing or native scan**, leave the second field empty and click **Open and review**. A sample can have a door symbol and zero ready wall segments.
+
+For the command line, use these commands from the source checkout. The Windows package has a separate example in its getting started guide.
 
 ```sh
 cargo run --release --locked --manifest-path rust/Cargo.toml -- scan samples/self-test/01-insulated-wall.pdf --out scan-sample-01

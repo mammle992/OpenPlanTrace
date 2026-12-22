@@ -5,6 +5,8 @@ use super::{PlacementExtent, WallDecision, WallReason, WallStatus};
 use crate::input::raster::PdfRoute;
 use crate::model::{BodyEvidence, PageScan, Point, Primitive, Shape, Wall};
 
+pub(super) mod corners;
+
 #[derive(Clone, Copy)]
 struct Segment<'a> {
     source: &'a Primitive,
@@ -35,6 +37,8 @@ struct Run<'a> {
     pitch: f64,
     faces: [&'a Primitive; 2],
     ids: Vec<&'a str>,
+    // A train ends on any interruption of pitch, including across a pane.
+    train: (bool, usize),
 }
 
 impl Run<'_> {
@@ -211,6 +215,7 @@ fn evidence<'a>(
                         },
                         faces: [p, q],
                         ids: train.iter().map(|m| m.id).collect(),
+                        train: (marks[i].rising, i),
                     });
                 }
             }
@@ -221,7 +226,170 @@ fn evidence<'a>(
     (!sections.is_empty()).then_some(sections)
 }
 
-pub(super) fn select(page: &PageScan, decisions: &mut [WallDecision]) {
+// At a T return, one drawn face can stop and restart while the opposite face
+// and both diagonals run straight through. Keep the longest placement intact.
+// Authorize a separate extension only up to the next proven pair of faces.
+fn continuations(
+    wall: &Wall,
+    runs: &[Run<'_>],
+    segments: &[Segment<'_>],
+    masks: &[(Point, Point)],
+    decision: &WallDecision,
+    work: &mut usize,
+) -> Option<Vec<(Wall, Vec<String>)>> {
+    let seed = runs.first()?;
+    let t = seed.t;
+    let tol = 0.001 * t;
+    let axis = seed.axis;
+    let twin = |a: &Run<'_>, b: &Run<'_>| {
+        a.train.0 != b.train.0
+            && a.start.distance(b.start) < tol
+            && a.end.distance(b.end) < tol
+            && a.faces.iter().zip(b.faces).all(|(x, y)| x.id == y.id)
+            && (a.pitch - b.pitch).abs() < 0.025 * a.pitch
+    };
+    let Some(cross) = runs.iter().find(|r| twin(seed, r)) else {
+        return Some(vec![]);
+    };
+    let mut out = Vec::new();
+    for sign in [1., -1.] {
+        let tip = |r: &Run<'_>| if sign > 0. { r.end } else { r.start };
+        let base = |r: &Run<'_>| if sign > 0. { r.start } else { r.end };
+        let mut prev = seed;
+        let u = axis * sign;
+        loop {
+            let a = tip(prev);
+            let mut choices = runs.iter().filter(|r| {
+                let gap = u.dot(base(r) - a);
+                r.train == seed.train
+                    && gap > tol
+                    && gap < t
+                    && runs.iter().any(|s| s.train == cross.train && twin(r, s))
+            });
+            let Some(next) = choices.next() else { break };
+            if choices.next().is_some() {
+                break;
+            }
+            let b = base(next);
+            let Some(side) = (0..2).find(|&j| prev.faces[j].id != next.faces[j].id) else {
+                break;
+            };
+            // A polyline can leave the axis and return, reusing its ID on
+            // disjoint segments. Only a single unbroken line can witness it.
+            if prev.faces[1 - side].id != next.faces[1 - side].id
+                || !matches!(prev.faces[1 - side].shape, Shape::Line { .. })
+            {
+                break;
+            }
+            let offset = if side == 0 { -t * 0.5 } else { t * 0.5 };
+            let first = a + Point::new(-axis.y, axis.x) * offset;
+            let last = first + (b - a);
+            // Require the actual short, closing pen across the inside of the
+            // junction. Never interpolate based on distance alone.
+            *work = work.checked_sub(segments.len() + masks.len())?;
+            let mut joint = None;
+            let mut bridge = [Vec::new(), Vec::new()];
+            for s in segments {
+                let x = (s.a - a).dot(u);
+                let y = (s.b - a).dot(u);
+                if x.max(y) < -tol || x.min(y) > a.distance(b) + tol {
+                    continue;
+                }
+                let h = (s.a - a).cross(u);
+                let k = (s.b - a).cross(u);
+                if native(s.source)
+                    && matches!(s.source.shape, Shape::Line { .. })
+                    && s.source
+                        .stroke_width
+                        .is_none_or(|v| v > 0. && v <= 0.22 * t)
+                    && ((x - y).abs() - t).abs() <= 0.016 * t
+                    && (h.min(k) + 0.5 * t).abs() <= 0.016 * t
+                    && (h.max(k) - 0.5 * t).abs() <= 0.016 * t
+                    && x.max(y) > tol
+                    && x.min(y) < a.distance(b) - tol
+                {
+                    let ids = &mut bridge[usize::from((x - y) * (h - k) > 0.)];
+                    if ids.len() >= 6 {
+                        return None;
+                    }
+                    ids.push(&s.source.id);
+                }
+                if native(s.source)
+                    && s.source
+                        .stroke_width
+                        .is_some_and(|p| p > 0. && p <= 0.22 * t)
+                    && matches!(s.source.shape, Shape::Line { .. })
+                    && ((s.a.distance(first) < tol && s.b.distance(last) < tol)
+                        || (s.b.distance(first) < tol && s.a.distance(last) < tol))
+                {
+                    if joint.replace(&s.source.id).is_some() {
+                        return None;
+                    }
+                } else if (x - y).abs() < tol
+                    || ((s.a - s.b).cross(u).abs() < tol && (s.a - a).cross(u).abs() < 0.45 * t)
+                {
+                    if h.min(k) < 0.5 * t - tol && h.max(k) > -0.5 * t + tol {
+                        return None;
+                    }
+                }
+            }
+            let Some(joint) = joint else { break };
+            if bridge.iter().any(Vec::is_empty) {
+                break;
+            }
+            for &(lo, hi) in masks {
+                let d = (hi - lo) * 0.5;
+                let c = (lo + hi) * 0.5 - a;
+                let dx = u.x.abs() * d.x + u.y.abs() * d.y;
+                let dy = u.x.abs() * d.y + u.y.abs() * d.x;
+                if u.cross(c).abs() < 0.5 * t + dy
+                    && u.dot(c) + dx > 0.
+                    && u.dot(c) - dx < a.distance(b)
+                {
+                    return None;
+                }
+            }
+            let mut body = wall.clone();
+            body.start = a;
+            body.end = tip(next);
+            body.source_ids = next.faces.map(|p| p.id.clone()).to_vec();
+            body.source_ids.push(joint.clone());
+            // Bound the witness inventory and keep it local to this joint.
+            let witnesses = [prev, next];
+            if decision.support_source_ids.len() > 512
+                || witnesses.iter().any(|r| r.ids.len() > 256)
+            {
+                break;
+            }
+            let mut proof = decision.support_source_ids.clone();
+            proof.extend(body.source_ids.iter().cloned());
+            proof.extend(bridge.into_iter().flatten().cloned());
+            for r in witnesses {
+                let other = runs.iter().find(|s| s.train == cross.train && twin(r, s))?;
+                if other.ids.len() > 256 {
+                    return None;
+                }
+                proof.extend(r.faces.map(|p| p.id.clone()));
+                proof.extend(r.ids.iter().chain(&other.ids).map(|id| (*id).to_owned()));
+            }
+            out.push((body, proof));
+            prev = next;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+fn select(page: &PageScan, decisions: &mut [WallDecision]) {
+    select_version(page, decisions, &mut vec![], false);
+}
+
+pub(super) fn select_version(
+    page: &PageScan,
+    decisions: &mut [WallDecision],
+    more: &mut Vec<(Wall, Vec<String>)>,
+    extend: bool,
+) {
     if page
         .pdf_input
         .as_ref()
@@ -329,7 +497,8 @@ pub(super) fn select(page: &PageScan, decisions: &mut [WallDecision]) {
     }
     // A short pier on either side of a window can corroborate the local
     // material family, even when only the longer peer is itself placed.
-    for r in observations.iter().map(|runs| &runs[0]) {
+    for runs in &observations {
+        let r = &runs[0];
         // Elevations and repeated detail strips can have the same hatch. Require
         // both an orthogonal plan family and independent door-scale quarter arcs.
         let Some((gap, peer)) = observations
@@ -373,6 +542,13 @@ pub(super) fn select(page: &PageScan, decisions: &mut [WallDecision]) {
         });
         d.status = WallStatus::Ready;
         d.reason = WallReason::HatchedWallFaces;
+        if extend
+            && runs.len() >= 4
+            && let Some(rows) =
+                continuations(&page.walls[r.index], runs, &segments, &masks, d, &mut work)
+        {
+            more.extend(rows);
+        }
     }
 }
 
@@ -449,6 +625,98 @@ mod tests {
             "imageCoverage":0.,"renderWidth":0,"renderHeight":0,"threshold":0,"rasterSourceIds":[],"bands":[]
         })).unwrap());
         (page, d)
+    }
+
+    #[test]
+    fn crosshatch_can_continue_only_through_a_drawn_face_joint() {
+        for (scale, angle) in [(1., 0.), (0.3, FRAC_PI_2), (4., -0.4)] {
+            for variant in 0..8 {
+                let (mut page, mut decisions) = fixture(scale, angle);
+                let axis = (page.walls[0].end - page.walls[0].start).unit();
+                let n = Point::new(-axis.y, axis.x);
+                let origin = page.walls[0].start;
+                let at = |x: f64, y: f64| origin + (axis * x + n * y) * scale;
+                let line = |x, y, z, t| Shape::Line {
+                    start: at(x, y),
+                    end: at(z, t),
+                };
+                page.primitives[0].shape = line(0., -5., 100., -5.);
+                let mut add = |shape| {
+                    let mut p = page.primitives[1].clone();
+                    let id = format!("pdf:p1:path:{}:subpath:1", page.primitives.len() + 1);
+                    p.id = id.clone();
+                    p.shape = shape;
+                    page.primitives.push(p);
+                    id
+                };
+                page.walls[0]
+                    .source_ids
+                    .push(add(line(105., -5., 190., -5.)));
+                if variant != 1 {
+                    add(line(105., -5., 100., -5.));
+                }
+                for j in 0..19 {
+                    let x = j as f64 * 10.;
+                    if (10..14).contains(&j) && !(variant == 2 && j == 10) {
+                        add(line(x, -5., x + 10., 5.));
+                    }
+                    if variant != 3 {
+                        add(line(x, 5., x + 10., -5.));
+                    }
+                }
+                if variant == 4 {
+                    add(line(102., -5., 102., 5.));
+                }
+                if variant == 6 {
+                    add(line(100., -5., 100., 5.));
+                    add(line(105., 5., 105., -5.));
+                }
+                if variant == 5 {
+                    let c = at(102., 0.);
+                    let d = Point::new(scale, scale);
+                    add(Shape::Image {
+                        min: c - d,
+                        max: c + d,
+                    });
+                }
+                if variant == 7 {
+                    page.primitives[1].shape = Shape::Polyline {
+                        points: vec![
+                            at(0., 5.),
+                            at(100., 5.),
+                            at(102., 8.),
+                            at(105., 5.),
+                            at(190., 5.),
+                        ],
+                        filled: false,
+                        closed: false,
+                    };
+                }
+                let mut extra = vec![];
+                let mut legacy = decisions.clone();
+                select_version(&page, &mut legacy, &mut extra, false);
+                assert!(extra.is_empty());
+                select_version(&page, &mut decisions, &mut extra, true);
+                assert_eq!(
+                    extra.len(),
+                    usize::from(variant == 0),
+                    "angle {angle} variant {variant}"
+                );
+                if variant == 0 {
+                    assert!(extra[0].0.start.distance(at(100., 0.)) < 1e-7);
+                    assert!(extra[0].0.end.distance(at(190., 0.)) < 1e-7);
+                    assert!(
+                        decisions[0]
+                            .placement_extent
+                            .as_ref()
+                            .unwrap()
+                            .end
+                            .distance(extra[0].0.start)
+                            < 1e-7
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -534,6 +802,7 @@ mod tests {
             pitch: 10.,
             faces: sections[0].faces,
             ids: vec![],
+            train: (false, 0),
         };
         assert!(arm.nearby(&sections[0]).is_none());
         assert!(arm.nearby(&sections[1]).is_some());

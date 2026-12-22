@@ -2,8 +2,13 @@
 use crate::model::{PageScan, Point, Shape};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-mod stock;
+mod compound;
 mod panels;
+mod partition;
+mod profiles;
+pub use partition::{LayeredCut, PartitionCut};
+pub(crate) use partition::{layer_remainders, validate_layer_requests};
+mod stock;
 pub use panels::VisiblePanel;
 pub use stock::VisibleStroke;
 
@@ -74,11 +79,44 @@ pub struct FinishVisibility {
     pub composite_paint_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub neutral_strip_ids: Vec<String>,
+    /// Layered rectangles free of later knockout paint. Can retain an
+    /// independently supported partition across a painted junction only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmasked_partition_ids: Vec<String>,
+    /// Complete cross-cuts in an opaque named wall. The original remains
+    /// reviewable, only independently surviving intervals can be re-emitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_cuts: Vec<PartitionCut>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layered_partition_cuts: Vec<LayeredCut>,
+    /// Independent line weights for testing contact between a closed end
+    /// cap and a wall face. Never widen the physical material by this value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layer_pen_widths: BTreeMap<String, f64>,
     /// Visible portions of wall or stud pens with no whole-path lineweight.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_pens: Vec<crate::input::local_pen::Evidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visible_panels: Vec<VisiblePanel>,
+    /// Additional uninterrupted opaque quadrilateral fills. Does not authorize
+    /// placement without independent shape and connection evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_core_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inset_core_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compound_sections: Vec<VisibleStroke>,
+    /// Inscribed cells of a framed profile with no later paint crossing them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_sections: Vec<VisibleStroke>,
+    /// v83 tests the intervening material separately from both arms.
+    /// An empty inventory means that no junction passed those tests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_junctions: Option<Vec<VisibleStroke>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_symbol_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_fill_ids: Vec<String>,
 }
 impl FinishVisibility {
     pub fn unavailable() -> Self {
@@ -91,8 +129,19 @@ impl FinishVisibility {
             broad_strokes: vec![],
             composite_paint_ids: vec![],
             neutral_strip_ids: vec![],
+            unmasked_partition_ids: vec![],
+            partition_cuts: vec![],
+            layered_partition_cuts: vec![],
+            layer_pen_widths: BTreeMap::new(),
             local_pens: vec![],
             visible_panels: vec![],
+            visible_core_ids: vec![],
+            inset_core_ids: vec![],
+            compound_sections: vec![],
+            profile_sections: vec![],
+            profile_junctions: None,
+            profile_symbol_ids: vec![],
+            profile_fill_ids: vec![],
         }
     }
 }
@@ -139,6 +188,7 @@ pub fn receipt_for<'a>(page: &'a PageScan, q: &FinishRequirement) -> Option<&'a 
 
 #[derive(Clone, Debug)]
 struct Event {
+    layer_ink: bool,
     neutral_black: bool,
     order: u64,
     bounds: [f64; 4],
@@ -150,17 +200,31 @@ struct Event {
 /// Bounded temporary input evidence. It is deliberately not serialized in a scan.
 #[derive(Clone, Debug, Default)]
 pub struct PaintHistory {
+    layer_pens: Vec<VisibleStroke>,
     pub(crate) local: Vec<VisibleStroke>,
     // Optional tighter convex text clips for local pens only. Other finish
     // consumers retain the original event bounds and the same work budget.
     local_text_clips: BTreeMap<usize, Vec<Point>>,
     local_overlay: Option<usize>,
-    local_covers: Vec<(u64,[f64;4])>,
+    local_covers: Vec<(u64, [f64; 4])>,
     pub(crate) composite_paint_ids: Vec<String>,
     pub(crate) neutral_strip_ids: Vec<String>,
+    pub(crate) unmasked_partition_ids: Vec<String>,
+    partition: partition::Ledger,
     dark: Vec<(String, u64, [Point; 4])>,
     layerless_dark: Vec<(String, u64, [Point; 4])>,
     panels: panels::Candidates,
+    compound: compound::Ledger,
+    profile_orders: Vec<u64>,
+    profile_pens: Vec<u64>,
+    profile_symbol_ids: Vec<String>,
+    profile_fill_ids: Vec<String>,
+    profile_insets: Vec<u64>,
+    profile_arrows: Vec<u64>,
+    profile_covers: Vec<(usize, usize)>,
+    profile_hairlines: Vec<(u64, [f64; 4])>,
+    profile_sections: Vec<VisibleStroke>,
+    profile_junctions: Option<Vec<VisibleStroke>>,
     broad: Vec<(VisibleStroke, u64)>,
     orders: BTreeMap<String, u64>,
     events: Vec<Event>,
@@ -522,17 +586,59 @@ fn valid_contour(query: &FinishRequirement) -> bool {
 }
 
 impl PaintHistory {
+    pub(crate) fn layer_pen(&mut self, pen: VisibleStroke) {
+        if self.layer_pens.len() <= MAX_RECEIPTS {
+            self.layer_pens.push(pen);
+        }
+    }
+
+    fn intact_layer_pens(&self) -> Option<BTreeMap<String, f64>> {
+        if self.layer_pens.len() > MAX_RECEIPTS || self.exhausted {
+            return None;
+        }
+        // Dark overlays leave the pen in place. Any later possible eraser
+        // vetoes the whole pen, even when it only crosses part of the cap.
+        let covers: Vec<_> = self.events.iter().filter(|e| !e.layer_ink).collect();
+        let mut budget = MAX_WORK.checked_sub(covers.len().checked_mul(self.layer_pens.len())?)?;
+        let mut result = BTreeMap::new();
+        'pens: for pen in &self.layer_pens {
+            let Some(&order) = self.orders.get(&pen.source_id) else {
+                continue;
+            };
+            let rect = pen.footprint();
+            let bounds = bbox(&rect)?;
+            for e in &covers {
+                if e.order > order
+                    && overlaps(bounds, e.bounds)
+                    && event_hits(&rect, e, &mut budget).ok()?
+                {
+                    continue 'pens;
+                }
+            }
+            result.insert(pen.source_id.clone(), pen.width);
+        }
+        Some(result)
+    }
     pub(crate) fn event_count(&self) -> usize {
         self.events.len()
     }
-    pub(crate) fn local_cover(&mut self, order: u64, bounds: [f64;4]) {
+    pub(crate) fn layer_ink(&mut self, first: usize) {
+        for event in self.events.iter_mut().skip(first) {
+            event.layer_ink = true;
+        }
+    }
+    pub(crate) fn local_cover(&mut self, order: u64, bounds: [f64; 4]) {
         if self.local_covers.len() <= 4096 {
-            self.local_covers.push((order,bounds));
+            self.local_covers.push((order, bounds));
         }
     }
     pub(crate) fn single_text_overlay(&mut self, first: usize) {
-        if self.events.len()==first+1 && self.local_text_clips.contains_key(&first) {
-            self.local_overlay=Some(if self.local_overlay.is_some() {usize::MAX} else {first});
+        if self.events.len() == first + 1 && self.local_text_clips.contains_key(&first) {
+            self.local_overlay = Some(if self.local_overlay.is_some() {
+                usize::MAX
+            } else {
+                first
+            });
         }
     }
     pub fn record_ink(&mut self, id: String, order: u64) {
@@ -599,6 +705,7 @@ impl PaintHistory {
             return;
         }
         self.events.push(Event {
+            layer_ink: false,
             neutral_black,
             order,
             bounds: [
@@ -617,12 +724,18 @@ impl PaintHistory {
         self.record_paths(order, vec![r.clone()], false, r);
     }
     pub(crate) fn record_text_bounds(
-        &mut self, order: u64, min: Point, max: Point, clip: Vec<Point>,
+        &mut self,
+        order: u64,
+        min: Point,
+        max: Point,
+        clip: Vec<Point>,
     ) {
         let i = self.events.len();
         self.record_bounds(order, min, max);
-        if self.events.len() > i && self.local_text_clips.len() < 4096
-            && (3..=32).contains(&clip.len()) && clip.iter().all(|p| p.finite())
+        if self.events.len() > i
+            && self.local_text_clips.len() < 4096
+            && (3..=32).contains(&clip.len())
+            && clip.iter().all(|p| p.finite())
             && area(&clip).abs() > 1e-7
         {
             self.local_text_clips.insert(i, clip);
@@ -634,26 +747,50 @@ impl PaintHistory {
         requirements: Vec<FinishRequirement>,
     ) -> FinishVisibility {
         let mut budget = MAX_WORK;
-        self.certify_batch(page_number, requirements, 0, &mut budget)
+        self.certify_batch(page_number, requirements, 0, &mut budget, false)
     }
 
     /// A secondary analysis can spend the unused portion of the original
     /// work budget. Its entire batch is dropped if it runs out of capacity.
     /// Existing finish proofs, including their IDs, never depend on that work.
+    #[cfg(test)]
     pub(crate) fn certify_with_optional(
         self,
         page_number: u32,
         required: Vec<FinishRequirement>,
         optional: Vec<FinishRequirement>,
     ) -> FinishVisibility {
-        let mut result = self.prioritized(page_number, required, optional, MAX_WORK);
+        self.certify_for_placement(page_number, required, optional, false)
+    }
+    pub(crate) fn certify_for_placement(
+        self,
+        page_number: u32,
+        required: Vec<FinishRequirement>,
+        optional: Vec<FinishRequirement>,
+        layered: bool,
+    ) -> FinishVisibility {
+        let mut result = self.prioritized(page_number, required, optional, MAX_WORK, layered);
         if result.status == VisibilityStatus::Available {
+            if layered && !result.receipts.is_empty() {
+                result.layer_pen_widths = self.intact_layer_pens().unwrap_or_default();
+            }
             self.certify_dark(&mut result);
             result.broad_strokes = self.visible_broad().unwrap_or_default();
             result.local_pens = self.visible_local().unwrap_or_default();
             result.visible_panels = self.visible_panels().unwrap_or_default();
+            (result.visible_core_ids, result.inset_core_ids) =
+                self.visible_cores().unwrap_or_default();
+            result.partition_cuts = self.partition_cuts(page_number);
+            result.compound_sections = self.compound.sections;
+            result.profile_sections = self.profile_sections;
+            result.profile_junctions = self.profile_junctions;
+            result.profile_symbol_ids = self.profile_symbol_ids;
+            result.profile_fill_ids = self.profile_fill_ids;
             if self.neutral_strip_ids.len() <= 4096 {
                 result.neutral_strip_ids = self.neutral_strip_ids;
+            }
+            if self.unmasked_partition_ids.len() <= MAX_RECEIPTS {
+                result.unmasked_partition_ids = self.unmasked_partition_ids;
             }
             if self.composite_paint_ids.len() <= MAX_RECEIPTS {
                 result.composite_paint_ids = self.composite_paint_ids;
@@ -668,8 +805,9 @@ impl PaintHistory {
         required: Vec<FinishRequirement>,
         optional: Vec<FinishRequirement>,
         mut budget: usize,
+        layered: bool,
     ) -> FinishVisibility {
-        let mut primary = self.certify_batch(page_number, required, 0, &mut budget);
+        let mut primary = self.certify_batch(page_number, required, 0, &mut budget, false);
         if primary.status == VisibilityStatus::Available {
             // Keep the original wall and rectangular turn receipts independent
             // of additional work on mitres. Each split turn is appended after
@@ -684,12 +822,20 @@ impl PaintHistory {
                 if batch.is_empty() {
                     continue;
                 }
-                let extra =
-                    self.certify_batch(page_number, batch, primary.receipts.len(), &mut budget);
+                let extra = self.certify_batch(
+                    page_number,
+                    batch,
+                    primary.receipts.len(),
+                    &mut budget,
+                    layered,
+                );
                 if extra.status != VisibilityStatus::Available {
                     break;
                 }
                 primary.receipts.extend(extra.receipts);
+                primary
+                    .layered_partition_cuts
+                    .extend(extra.layered_partition_cuts);
             }
         }
         primary
@@ -701,6 +847,7 @@ impl PaintHistory {
         requirements: Vec<FinishRequirement>,
         offset: usize,
         budget: &mut usize,
+        layered: bool,
     ) -> FinishVisibility {
         let empty = |status| FinishVisibility {
             revision: 1,
@@ -711,8 +858,19 @@ impl PaintHistory {
             broad_strokes: vec![],
             composite_paint_ids: vec![],
             neutral_strip_ids: vec![],
+            unmasked_partition_ids: vec![],
+            partition_cuts: vec![],
+            layered_partition_cuts: vec![],
+            layer_pen_widths: BTreeMap::new(),
             local_pens: vec![],
             visible_panels: vec![],
+            visible_core_ids: vec![],
+            inset_core_ids: vec![],
+            compound_sections: vec![],
+            profile_sections: vec![],
+            profile_junctions: None,
+            profile_symbol_ids: vec![],
+            profile_fill_ids: vec![],
         };
         if self.exhausted {
             return empty(VisibilityStatus::BudgetExhausted);
@@ -722,6 +880,8 @@ impl PaintHistory {
         }
         let mut work = *budget;
         let mut receipts = vec![];
+        let mut layered_partition_cuts = vec![];
+        let mut split_budget = 3_000_000usize;
         let mut seen = vec![];
         for query in requirements {
             let Some(remaining) = work.checked_sub(
@@ -777,6 +937,9 @@ impl PaintHistory {
             };
             let mut obscured = false;
             for event in self.events.iter().filter(|e| e.order > anchor_order) {
+                if layered && event.layer_ink {
+                    continue;
+                }
                 if event.order > local_order
                     && overlaps(bounds, event.bounds)
                     && event_hits(&query.rectangle, event, &mut work).unwrap_or_else(|_| {
@@ -809,6 +972,14 @@ impl PaintHistory {
                 return empty(VisibilityStatus::BudgetExhausted);
             }
             if obscured {
+                if layered
+                    && query.contour_edges.is_empty()
+                    && layered_partition_cuts.len() < 256
+                    && let Some(cut) =
+                        self.layered_cut(page_number, &query, &source_orders, &mut split_budget)
+                {
+                    layered_partition_cuts.push(cut);
+                }
                 continue;
             }
             receipts.push(FinishReceipt {
@@ -834,8 +1005,19 @@ impl PaintHistory {
             broad_strokes: vec![],
             composite_paint_ids: vec![],
             neutral_strip_ids: vec![],
+            unmasked_partition_ids: vec![],
+            partition_cuts: vec![],
+            layered_partition_cuts,
+            layer_pen_widths: BTreeMap::new(),
             local_pens: vec![],
             visible_panels: vec![],
+            visible_core_ids: vec![],
+            inset_core_ids: vec![],
+            compound_sections: vec![],
+            profile_sections: vec![],
+            profile_junctions: None,
+            profile_symbol_ids: vec![],
+            profile_fill_ids: vec![],
         }
     }
 }
@@ -940,6 +1122,72 @@ fn closed_contour(edges: &[ContourEdge]) -> bool {
     seen.len() == adjacent.len()
 }
 
+pub(crate) fn transverse(first: &[Point; 4], second: &[Point; 4]) -> bool {
+    fn long_axis(corners: &[Point; 4]) -> Option<Point> {
+        let (a, b) = (corners[1] - corners[0], corners[3] - corners[0]);
+        let (long, short) = if a.norm() >= b.norm() { (a, b) } else { (b, a) };
+        (long.norm() >= 3.0 * short.norm()).then(|| long.unit())
+    }
+    long_axis(first)
+        .zip(long_axis(second))
+        .is_some_and(|(a, b)| a.dot(b).abs() <= 0.15)
+}
+
+/// Verify the geometry that justifies using the extra junction receipt.
+/// Paint order is the original PDF order, independent of JSON array order.
+pub(crate) fn supported_junctions(
+    page: u32,
+    primitives: &[crate::model::Primitive],
+    ids: &[String],
+) -> Vec<String> {
+    if ids.is_empty() || ids.len() > MAX_RECEIPTS {
+        return Vec::new();
+    }
+    let mut pending = HashMap::new();
+    let mut donors = Vec::new();
+    for p in primitives {
+        let Some(layer) = p.layer.as_deref() else {
+            continue;
+        };
+        let Some(body) = crate::placement::painted_rectangle(&p.shape) else {
+            continue;
+        };
+        let Some(order) = pdf_source_order(&p.id, page) else {
+            continue;
+        };
+        if ids.binary_search(&p.id).is_ok() {
+            pending.insert(p.id.as_str(), (order, body));
+        }
+        if crate::layers::is_named_wall(layer) {
+            if donors.len() >= MAX_RECEIPTS {
+                return Vec::new();
+            }
+            donors.push((order, body));
+        }
+    }
+    let mut budget = 1_000_000usize;
+    let mut supported = Vec::new();
+    for id in ids {
+        let Some(&(order, body)) = pending.get(id.as_str()) else {
+            continue;
+        };
+        for &(later, crossing) in &donors {
+            if budget == 0 {
+                return Vec::new();
+            }
+            budget -= 1;
+            if later > order
+                && transverse(&body, &crossing)
+                && crate::windows::rough_glazing::rectangles_overlap(body, crossing)
+            {
+                supported.push(id.clone());
+                break;
+            }
+        }
+    }
+    supported
+}
+
 pub(crate) fn validate(page: &PageScan) -> Result<(), String> {
     let inventory = page
         .finish_visibility
@@ -954,12 +1202,52 @@ pub(crate) fn validate(page: &PageScan) -> Result<(), String> {
     let sources: HashMap<_, _> = page.primitives.iter().map(|p| (p.id.as_str(), p)).collect();
     stock::validate_stock(inventory, page.page_number, &sources)?;
     panels::validate(inventory, page.page_number, &sources)?;
+    panels::validate_cores(inventory, page.page_number, &sources)?;
+    compound::validate(page, inventory)?;
+    profiles::validate(page, inventory)?;
+    partition::validate(page, inventory, &sources)?;
+    partition::validate_layers(page, inventory, &sources)?;
+    if !inventory.layer_pen_widths.is_empty()
+        && (inventory.status != VisibilityStatus::Available
+            || inventory.receipts.is_empty()
+            || inventory.layer_pen_widths.len() > MAX_RECEIPTS
+            || page.pdf_input.is_none()
+            || inventory.layer_pen_widths.iter().any(|(id, &width)| {
+                !width.is_finite()
+                    || width <= 0.
+                    || id.contains(":clip:")
+                    || pdf_source_order(id, page.page_number).is_none()
+                    || !sources.get(id.as_str()).is_some_and(|p| {
+                        matches!(p.shape,
+                Shape::Line { start, end } if start.distance(end) > 1e-6)
+                    })
+            }))
+    {
+        return Err("invalid native layer pen evidence".into());
+    }
     if !inventory.local_pens.is_empty()
         && (inventory.status != VisibilityStatus::Available
             || !crate::input::local_pen::validate(&inventory.local_pens, &sources)
-            || inventory.local_pens.iter().any(|s| pdf_source_order(&s.pen.source_id, page.page_number).is_none()))
+            || inventory
+                .local_pens
+                .iter()
+                .any(|s| pdf_source_order(&s.pen.source_id, page.page_number).is_none()))
     {
         return Err("invalid local pen evidence".into());
+    }
+    let unmasked = &inventory.unmasked_partition_ids;
+    if !unmasked.is_empty()
+        && (inventory.status != VisibilityStatus::Available
+            || unmasked.len() > MAX_RECEIPTS
+            || unmasked.windows(2).any(|v| v[0] >= v[1])
+            || unmasked.iter().any(|id| {
+                page.placement_paint_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.binary_search(id).is_ok())
+            })
+            || supported_junctions(page.page_number, &page.primitives, unmasked) != *unmasked)
+    {
+        return Err("invalid partition paint evidence".into());
     }
     let strips = &inventory.neutral_strip_ids;
     if !strips.is_empty() && (inventory.status!=VisibilityStatus::Available || !(3..=4096).contains(&strips.len()) ||
@@ -1094,6 +1382,23 @@ mod tests {
         );
     }
     #[test]
+    fn a_mask_on_the_cap_retires_the_whole_pen_contact() {
+        let mut h = history();
+        let id = "pdf:p1:path:1:subpath:1";
+        h.layer_pen(VisibleStroke {
+            source_id: id.into(),
+            start: Point::new(11., 20.),
+            end: Point::new(11., 100.),
+            width: 0.4,
+        });
+        let before = h.event_count();
+        cover(&mut h, 4, rect(10., 45., 12., 52.));
+        h.layer_ink(before);
+        assert_eq!(h.intact_layer_pens().unwrap()[id], 0.4);
+        cover(&mut h, 6, rect(10.9, 23., 11.1, 24.));
+        assert!(h.intact_layer_pens().unwrap().is_empty());
+    }
+    #[test]
     fn whole_band_rejects_later_interior_paint_even_when_all_boundary_ink_survives() {
         let mut h = history();
         cover(&mut h, 4, rect(10.1, 40., 11.9, 50.));
@@ -1104,15 +1409,38 @@ mod tests {
         let mut extra = query();
         extra.rectangle = rect(30., 40., 32., 85.);
         let expected = history().certify(1, vec![query()]);
-        let low = history().prioritized(1, vec![query()], vec![extra.clone()], 3);
+        let low = history().prioritized(1, vec![query()], vec![extra.clone()], 3, false);
         assert_eq!(expected, low);
-        let insufficient = history().prioritized(1, vec![query()], vec![extra.clone()], 1);
+        let insufficient = history().prioritized(1, vec![query()], vec![extra.clone()], 1, false);
         assert_eq!(insufficient.status, VisibilityStatus::BudgetExhausted);
         assert!(insufficient.receipts.is_empty());
         let both = history().certify_with_optional(1, vec![query()], vec![extra]);
         assert_eq!(both.receipts.len(), 2);
         assert_eq!(both.receipts[0], expected.receipts[0]);
         assert_eq!(both.receipts[1].id, "p1:finish-visibility:2");
+    }
+    #[test]
+    fn dark_strokes_are_exempt_only_for_the_layered_batch_and_never_exempt_other_paint() {
+        let mut h = history();
+        let first = h.event_count();
+        cover(&mut h, 4, rect(9., 40., 13., 41.));
+        h.layer_ink(first);
+        assert!(
+            h.clone()
+                .certify_with_optional(1, vec![], vec![query()])
+                .receipts
+                .is_empty()
+        );
+        let layered = h
+            .clone()
+            .certify_for_placement(1, vec![query()], vec![query()], true);
+        assert_eq!(layered.receipts.len(), 1);
+        cover(&mut h, 6, rect(9., 45., 13., 46.));
+        assert!(
+            h.certify_for_placement(1, vec![], vec![query()], true)
+                .receipts
+                .is_empty()
+        );
     }
     #[test]
     fn adjacent_tile_boundary_and_remote_same_path_cover_do_not_erase_local_band() {
@@ -1329,6 +1657,7 @@ mod tests {
     fn strict_edge_test_handles_unclipped_unknowns_and_only_actual_split_geometry() {
         let mut work = MAX_WORK;
         let event = Event {
+            layer_ink: false,
             neutral_black: false,
             order: 5,
             bounds: [10.4, -0.1, 10.6, 0.1],

@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "openplantrace-rs"
-version = "0.74.0-dev.9"
+version = "0.76.0-dev.1"
 dependencies = [
  "flate2",
  "hayro",

@@ -5,7 +5,7 @@ const HELP: &str = "OpenPlanTrace Rust
   scan INPUT [--out NEW_DIRECTORY] [--json FILE] [--structure FILE] [--placement FILE]
        [--connections FILE] [--connections-svg FILE] [--material-json FILE] [--material-svg FILE]
        [--geojson FILE --geo-transform a,b,c,d,e,f] [--local-features FILE] [--svg FILE] [--svg-dir DIRECTORY] [--page N]
-       [--scan-page N]
+       [--scan-page N] [--integration-json NEW.json]
        [--units-to-mm N] [--layer-profile FILE] [--layer-category PATTERN=CATEGORY] [--object-label-profile FILE] [--compact-json] [--no-svg]
        [--compact-scan FILE] [--compact-scan-gzip FILE.gz] [--stage-profile NEW_JSON_FILE]
   batch FILE_OR_DIRECTORY... --out-dir NEW_DIRECTORY [--recursive] [--parallel N] [--retries N]
@@ -27,7 +27,7 @@ const HELP: &str = "OpenPlanTrace Rust
   kvemo-report CROPS.jsonl [--json REPORT.json]
   kvemo-profile-template CROPS.jsonl [--json PROFILE.json]
   corrections-to-profile CORRECTIONS.json [--json PROFILE.json]
-  validate ARTIFACT [--deep] [--source-scan SCAN.json] [--batch-root DIRECTORY] [--json NEW_FILE]
+  validate ARTIFACT [--deep] [--source-scan SCAN.json] [--source-file ORIGINAL] [--source-page N] [--batch-root DIRECTORY] [--json NEW_FILE]
   expand-compact SCAN.json[.gz] [--json NEW_FILE]
   material-view SCAN.json[.gz] [--material-json NEW.json] [--material-svg NEW.svg] [--page N]
   --version
@@ -116,8 +116,11 @@ fn run(cmd: String, mut args: impl Iterator<Item = String>) -> Result<(), String
                     _ => return Err(format!("unknown or repeated option: {opt}")),
                 }
             }
-            if out.as_deref().is_some_and(std::path::Path::exists) {
-                return Err("output already exists; use a fresh directory".into());
+            if let Some(path) = out.as_deref() {
+                cli::outputs::check_destination(path)?;
+                if path.exists() {
+                    return Err("output already exists; use a fresh directory".into());
+                }
             }
             let staged_profile = profile_path
                 .as_deref()
@@ -190,10 +193,7 @@ fn run(cmd: String, mut args: impl Iterator<Item = String>) -> Result<(), String
                 Ok(())
             };
             match profile_path {
-                Some(_) if staged_profile.is_some() => {
-                    stage_profile::capture_staged(scan_and_export)
-                }
-                Some(path) => stage_profile::capture(&path, scan_and_export),
+                Some(_) => stage_profile::capture_staged(scan_and_export),
                 None => scan_and_export(),
             }
         }

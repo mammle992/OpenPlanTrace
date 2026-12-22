@@ -357,7 +357,7 @@ struct DimText<'a> {
     unit: Unit,
     mm: f64,
 }
-fn dimension_texts<'a>(texts: &[Text<'a>], page: &Page) -> Vec<DimText<'a>> {
+fn dimension_texts<'a>(texts: &[Text<'a>], model_scale: Option<f64>) -> Vec<DimText<'a>> {
     let relevant = |t: &Text| matches!(t.layer, LayerKind::Dimension | LayerKind::Unknown);
     let mut ordered: Vec<_> = texts.iter().filter(|t| relevant(t)).copied().collect();
     ordered.sort_by(|a, b| {
@@ -390,8 +390,7 @@ fn dimension_texts<'a>(texts: &[Text<'a>], page: &Page) -> Vec<DimText<'a>> {
             src.push(u.id);
             i += 1;
         }
-        if let Some((unit, mm)) = measurement(&s, t.layer == LayerKind::Dimension, page.units_to_mm)
-        {
+        if let Some((unit, mm)) = measurement(&s, t.layer == LayerKind::Dimension, model_scale) {
             out.push(DimText {
                 t,
                 text: s,
@@ -430,7 +429,8 @@ fn witness<'a>(
 }
 
 fn dimensions(
-    page: &Page,
+    page_number: u32,
+    model_scale: Option<f64>,
     texts: &[Text],
     lines: &[Line],
     line_index: &Index,
@@ -439,9 +439,9 @@ fn dimensions(
 ) -> Result<(Vec<Dimension>, usize), ()> {
     let mut out = Vec::new();
     let mut selected: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for d in dimension_texts(texts, page) {
+    for d in dimension_texts(texts, model_scale) {
         let mut dim = Dimension {
-            id: format!("page:{}:dimension:{}", page.number, out.len() + 1),
+            id: format!("page:{}:dimension:{}", page_number, out.len() + 1),
             text: d.text,
             unit: d.unit,
             measured_mm: d.mm,
@@ -1188,6 +1188,104 @@ pub(crate) fn wall_envelope(walls: &[Wall]) -> Option<Bounds> {
     main
 }
 
+/// Keep observation and calibration replay on exactly the same source
+/// inventory. The caller supplies the original walls before later appends.
+#[derive(Default)]
+struct DimensionInput<'a> {
+    texts: Vec<Text<'a>>,
+    lines: Vec<Line<'a>>,
+    too_many: bool,
+}
+
+impl<'a> DimensionInput<'a> {
+    fn add(&mut self, primitive: &'a Primitive, wall_sources: &BTreeSet<&str>) {
+        let layer = primitive.layer_kind();
+        if let Shape::Text { at, value, height } = &primitive.shape {
+            let explicit_title = primitive
+                .layer
+                .as_deref()
+                .unwrap_or("")
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|n| n.eq_ignore_ascii_case("title") || n.eq_ignore_ascii_case("titleblock"));
+            self.texts.push(Text {
+                id: &primitive.id,
+                at: *at,
+                h: height.abs().max(1.),
+                value,
+                layer,
+                explicit_title,
+            });
+            return;
+        }
+        if self.too_many
+            || wall_sources.contains(primitive.id.as_str())
+            || !matches!(
+                layer,
+                LayerKind::Unknown | LayerKind::Grid | LayerKind::Dimension
+            )
+            || matches!(
+                primitive.shape,
+                Shape::Polyline { filled: true, .. } | Shape::Dimension { .. }
+            )
+        {
+            return;
+        }
+        for (a, b) in segments(&primitive.shape) {
+            let len = a.distance(b);
+            if len > 1e-7 && len.is_finite() {
+                if self.lines.len() >= 100_000 {
+                    self.too_many = true;
+                    break;
+                }
+                self.lines.push(Line {
+                    id: &primitive.id,
+                    a,
+                    b,
+                    len,
+                    dir: (b - a) * (1. / len),
+                    layer,
+                });
+            }
+        }
+    }
+}
+
+pub(crate) fn unscaled_dimensions(
+    number: u32,
+    model_scale: Option<f64>,
+    ink: &[Primitive],
+    walls: &[Wall],
+) -> Result<Vec<Dimension>, ()> {
+    let wall_sources = walls
+        .iter()
+        .flat_map(|w| w.source_ids.iter().map(String::as_str))
+        .collect();
+    let mut input = DimensionInput::default();
+    for p in ink {
+        input.add(p, &wall_sources);
+        if input.too_many || input.texts.len() > 50_000 {
+            return Err(());
+        }
+    }
+    let mut index = Index::default();
+    for (i, l) in input.lines.iter().enumerate() {
+        let mut b = Bounds::from(l.a);
+        b.add(l.b);
+        index.add(i, &b);
+    }
+    let mut budget = 8_000_000;
+    let (dims, conflicts) = dimensions(
+        number,
+        model_scale,
+        &input.texts,
+        &input.lines,
+        &index,
+        None,
+        &mut budget,
+    )?;
+    (conflicts == 0).then_some(dims).ok_or(())
+}
+
 /// Interpret source text/geometry; never mutates the selected bodies, graph,
 /// room polygons, opening ownership or calibration. Inferred items are review
 /// candidates. Exhausted work budgets are explicit and discard partial matches.
@@ -1202,9 +1300,7 @@ pub fn interpret(
 ) -> PageSemantics {
     let scale = scale.filter(|s| s.is_finite() && *s > 0.);
     let mut out = PageSemantics::default();
-    let mut texts = Vec::new();
-    let mut lines = Vec::new();
-    let mut too_many = false;
+    let mut input = DimensionInput::default();
     let mut content = None;
     let mut all_ids = Vec::new();
     let wall_sources: BTreeSet<_> = walls
@@ -1216,7 +1312,6 @@ pub fn interpret(
             union(&mut content, &b);
             all_ids.push(primitive.id.clone());
         }
-        let layer = primitive.layer_kind();
         if let Shape::Dimension {
             start,
             end,
@@ -1276,51 +1371,13 @@ pub fn interpret(
             }
             continue;
         }
-        if let Shape::Text { at, value, height } = &primitive.shape {
-            let explicit_title = primitive
-                .layer
-                .as_deref()
-                .unwrap_or("")
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|n| n.eq_ignore_ascii_case("title") || n.eq_ignore_ascii_case("titleblock"));
-            texts.push(Text {
-                id: &primitive.id,
-                at: *at,
-                h: height.abs().max(1.),
-                value,
-                layer,
-                explicit_title,
-            });
-            continue;
-        }
-        if too_many
-            || wall_sources.contains(primitive.id.as_str())
-            || !matches!(
-                layer,
-                LayerKind::Unknown | LayerKind::Grid | LayerKind::Dimension
-            )
-            || matches!(primitive.shape, Shape::Polyline { filled: true, .. })
-        {
-            continue;
-        }
-        for (a, b) in segments(&primitive.shape) {
-            let len = a.distance(b);
-            if len > 1e-7 && len.is_finite() {
-                if lines.len() >= 100_000 {
-                    too_many = true;
-                    break;
-                }
-                lines.push(Line {
-                    id: &primitive.id,
-                    a,
-                    b,
-                    len,
-                    dir: (b - a) * (1. / len),
-                    layer,
-                });
-            }
-        }
+        input.add(primitive, &wall_sources);
     }
+    let DimensionInput {
+        texts,
+        lines,
+        too_many,
+    } = input;
     out.regions.push(Region {
         id: format!("page:{}:sheet", page.number),
         kind: RegionKind::Sheet,
@@ -1362,7 +1419,15 @@ pub fn interpret(
             index.add(i, &b);
         }
         let mut budget = 8_000_000;
-        match dimensions(page, &texts, &lines, &index, scale, &mut budget) {
+        match dimensions(
+            page.number,
+            page.units_to_mm,
+            &texts,
+            &lines,
+            &index,
+            scale,
+            &mut budget,
+        ) {
             Ok((mut v, n)) => {
                 out.dimensions.append(&mut v);
                 if n > 0 {

@@ -1,12 +1,13 @@
 [package]
 name = "openplantrace-viewer"
-version = "0.74.0-dev.9"
+version = "0.76.0-dev.1"
 edition = "2024"
 rust-version = "1.99"
 license = "BSD-2-Clause"
 publish = false
 
 [dependencies]
+sha2 = "0.11"
 openplantrace-rs = { path = "..", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "multipart", "query", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync"] }

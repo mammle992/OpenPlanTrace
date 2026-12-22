@@ -118,6 +118,7 @@ fn dual_rail_stock_leaves_both_the_sliding_channel_and_passage_empty() {
             engine_version: "test".into(),
             layer_profile: None,
             object_label_profile: None,
+            source_sha256: None,
             visual_classification: None,
             pages: vec![p.clone()],
             warnings: vec![],
@@ -293,6 +294,7 @@ fn junction_requires_matching_batt_phase_both_returns_and_the_transverse_tile() 
                     warnings: vec![],
                     layer_profile: None,
                     object_label_profile: None,
+                    source_sha256: None,
                     visual_classification: None,
                 };
                 let result = crate::export::placement(&scan);

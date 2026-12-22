@@ -48,7 +48,7 @@ pub(super) fn observe(
     if sub.curves != 0
         || g.finish_clip_unsafe
         || g.masked
-        || !g.pen_state_safe
+        || !g.finish_pen_safe
         || !g.undashed_pen
         || !g.stroke
         || g.stroke_alpha != 1.
@@ -61,6 +61,33 @@ pub(super) fn observe(
         Shape::Line { .. } | Shape::Polyline { filled: false, .. }
     ) {
         history.record_ink(id.to_owned(), order);
+        if let Shape::Line { start, end } = *shape
+            && !id.contains(":clip:")
+            && g.default_rendering_intent
+            && g.uncertain_clip.is_none()
+            && g.panel_state_safe
+            && !g.panel_overprint
+            // CAD plots often use a dark process gray for interior lines.
+            // Apply the same native contrast test as other structural
+            // outlines. Light hatches cannot establish a contact.
+            && g.stroke_ink.is_some_and(super::visibility::NativeInk::panel_outline)
+            && let Some(scale) = g.ctm.similarity()
+        {
+            let width = scale * g.pen_width;
+            // Retain short CAD join strokes too. Their line weights are
+            // contact evidence only and can never generate a wall body.
+            if width > 0. && width.is_finite() && start.distance(end) > 1e-6 {
+                let pen = crate::finish_visibility::VisibleStroke {
+                    source_id: id.to_owned(),
+                    start,
+                    end,
+                    width,
+                };
+                if g.contains_footprint(&pen.footprint()) {
+                    history.layer_pen(pen);
+                }
+            }
+        }
     }
 }
 pub(super) fn paint(
@@ -120,7 +147,7 @@ pub(super) fn paint(
     }
     if !stroke
         || (g.stroke_alpha == 0. && g.pen_state_safe && !g.masked)
-        || !(g.white_pen || !g.stroke || g.masked || !g.pen_state_safe || !g.pen_state_safe)
+        || !(g.white_pen || !g.stroke || g.masked || !g.pen_state_safe)
     {
         return;
     }

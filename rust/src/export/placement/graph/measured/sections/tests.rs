@@ -48,7 +48,11 @@ fn drawing(corner: bool) -> PageScan {
 fn project(page: &PageScan, enabled: bool) -> Vec<Value> {
     measured_with_returns(
         page,
-        &HashSet::from([A, B]),
+        &page
+            .walls
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect::<HashSet<_>>(),
         &[],
         &HashMap::new(),
         true,
@@ -66,6 +70,77 @@ fn project(page: &PageScan, enabled: bool) -> Vec<Value> {
         .as_array()
         .unwrap()
         .clone()
+}
+#[test]
+fn recovered_sections_require_correct_receipt_and_exact_face_contact() {
+    for (prefix, reason, body) in [
+        (
+            "sparse-body:",
+            WallReason::SparseWallSection,
+            BodyEvidence::FilledBody,
+        ),
+        (
+            "overprinted-core:",
+            WallReason::OverprintedCore,
+            BodyEvidence::FilledBody,
+        ),
+        (
+            "verified-body:",
+            WallReason::VerifiedWallSection,
+            BodyEvidence::FilledBody,
+        ),
+        (
+            "verified-body:",
+            WallReason::VerifiedWallSection,
+            BodyEvidence::ParallelFaces,
+        ),
+        (
+            "outlined-raster:",
+            WallReason::OutlinedRasterSection,
+            BodyEvidence::ParallelFaces,
+        ),
+        (
+            "compound-body:",
+            WallReason::CompoundWallSection,
+            BodyEvidence::ParallelFaces,
+        ),
+    ] {
+        let mut page = drawing(false);
+        let id = format!("{prefix}p1:1");
+        page.walls[0].id = id.clone();
+        page.walls[0].body = body;
+        let d = &mut page.placement_decisions.as_mut().unwrap()[0];
+        d.wall_id = id.clone();
+        d.reason = reason;
+        let key = "pdf:p1:path:3:subpath:1";
+        page.primitives[0].id = key.into();
+        for w in &mut page.walls {
+            w.source_ids = vec![key.into()];
+        }
+        let pens = reason == WallReason::VerifiedWallSection && body == BodyEvidence::ParallelFaces;
+        if reason == WallReason::CompoundWallSection || pens {
+            assert_eq!(project(&page, true).len(), 2);
+            let mut second = page.primitives[0].clone();
+            second.id = "second".into();
+            page.walls[0].source_ids.push(second.id.clone());
+            page.primitives.push(second);
+            if pens {
+                page.primitives[1].stroke_width = None;
+                assert_eq!(project(&page, true).len(), 2);
+                page.primitives[1].stroke_width = Some(0.5);
+            }
+        }
+        let edges = project(&page, true);
+        assert_eq!(edges.len(), 4);
+        assert_eq!(edges[3]["materialWallIds"], json!([id, B]));
+        assert_eq!(edges[3]["contributesWallMaterial"], false);
+        assert_eq!(project(&page, false).len(), 2);
+        page.walls[0].end.y = 20. - 1e-7;
+        assert_eq!(project(&page, true).len(), 2);
+        page.walls[0].end.y = 20.;
+        page.placement_decisions.as_mut().unwrap()[0].reason = WallReason::SourceBoundedWallSection;
+        assert_eq!(project(&page, true).len(), 2);
+    }
 }
 #[test]
 fn exact_tee_splits_existing_host_without_adding_material() {

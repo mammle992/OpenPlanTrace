@@ -6,12 +6,15 @@ use super::{RasterBand, RasterHatch, support};
 use crate::model::{Point, Primitive, Shape};
 mod course_receipts;
 mod face_continuation;
+mod framing;
 mod glazing_cut;
 mod hatch;
 mod hinged_doors;
 mod jamb_stocks;
 mod narrow_courses;
+mod outline_review;
 mod residual_hatch;
+mod ribbon;
 mod rule_matrix;
 mod thin_continuation;
 mod tinted_course;
@@ -367,6 +370,7 @@ pub fn extract(
         region_mask,
         recover_thin_fringe,
         false,
+        false,
     )
 }
 
@@ -380,6 +384,7 @@ pub(super) fn extract_with_residual_hatch(
     region_mask: Option<&[bool]>,
     recover_thin_fringe: bool,
     recover_details: bool,
+    pure_raster: bool,
 ) -> Result<Extracted, String> {
     let recover_details = recover_thin_fringe && recover_details;
     let mut stage = crate::stage_profile::scope("raster_luma_mask");
@@ -1206,6 +1211,134 @@ pub(super) fn extract_with_residual_hatch(
             &primitives,
             &bands,
         );
+    }
+    let unmarked = recover_details
+        && pixel_swings.is_empty()
+        && raster_hinged_doors.is_empty()
+        && raster_framed_doors.is_empty()
+        && raster_window_frames.is_empty()
+        && raster_course_receipts.is_empty();
+    if unmarked && bands.is_empty() {
+        let _profile = crate::stage_profile::scope("raster_solid_ribbon_review");
+        ribbon::recover(
+            [width, height],
+            [sx, sy],
+            &ink,
+            &luma,
+            region_mask,
+            &mut primitives,
+            &mut bands,
+        );
+    }
+    // Never replace an aperture receipt, a masked view, or a stock survey.
+    // The old staircase traces are review fragments, not physical joints.
+    let fragments = !bands.is_empty()
+        && bands.iter().all(|b| {
+            b.face_source_ids
+                .iter()
+                .all(|s| s.starts_with("raster:trace:oblique:"))
+        });
+    // For a padded page these arrays are already masked. Fit a provisional
+    // survey only, then verify its entire footprint before retaining it.
+    let trial_pixels = residual_hatch::Pixels {
+        mask: None,
+        ..source_pixels
+    };
+    if unmarked
+        && pure_raster
+        && ink.len() <= 9_000_000
+        && primitives.len() <= 512
+        && raster_face_continuations.is_empty()
+        && raster_interrupted_courses.is_empty()
+        && raster_narrow_courses.is_empty()
+        && raster_section_courses.is_empty()
+        && raster_aligned_courses.is_empty()
+        && raster_corner_courses.is_empty()
+        && (fragments
+            || (bands.len() <= 2
+                && bands.iter().all(|b| {
+                    b.hatch.is_none()
+                        && b.dark_fraction >= 0.98
+                        && b.face_source_ids
+                            .iter()
+                            .all(|s| s.starts_with("raster:face:"))
+                })))
+    {
+        let _profile = crate::stage_profile::scope("raster_inclined_survey");
+        let (mut traces, mut survey) = (vec![], vec![]);
+        ribbon::inclined_solid_stock(&trial_pixels, &mut traces, &mut survey);
+        if bands.is_empty() && survey.is_empty() {
+            ribbon::measured_outline(&trial_pixels, &mut traces, &mut survey);
+        }
+        if !survey.is_empty()
+            && survey.len() <= 64
+            && support::survey_supported(region_mask, width, [sx, sy], &survey)
+            && primitives.len() + traces.len() <= MAX_FACES
+            && (fragments
+                || bands
+                    .iter()
+                    .all(|b| survey.iter().any(|s| ribbon::accounts_for(b, s, &survey))))
+        {
+            if fragments {
+                primitives.retain(|p| !p.id.starts_with("raster:trace:oblique:"));
+            }
+            primitives.extend(traces);
+            bands = survey;
+        }
+    }
+    if unmarked
+        && pure_raster
+        && (4..=7).contains(&bands.len())
+        && raster_face_continuations.is_empty()
+        && raster_interrupted_courses.is_empty()
+        && raster_narrow_courses.is_empty()
+        && raster_section_courses.is_empty()
+        && raster_aligned_courses.is_empty()
+        && raster_corner_courses.is_empty()
+        && support::survey_supported(region_mask, width, [sx, sy], &bands)
+    {
+        ribbon::short_return(&source_pixels, &mut primitives, &mut bands);
+    }
+    if unmarked && bands.is_empty() {
+        outline_review::collect(
+            &source_pixels,
+            &faces,
+            &mut primitives,
+            &mut bands,
+            pure_raster,
+        );
+        if bands.is_empty() && (8..=128).contains(&faces.len()) {
+            ribbon::tilted_outline(&source_pixels, &mut primitives, &mut bands);
+        }
+    }
+    // Keep the two independent strokes as source witnesses. They neither
+    // become wall faces nor assert an opening type or a placement host.
+    // A mixed sheet may contain a complete raster plan beside a native
+    // annotation. Restrict this case to upright, already measured outlines.
+    // Every pixel of the survey, including the gaps, must survive exclusion.
+    if unmarked
+        && (6..=64).contains(&bands.len())
+        && primitives.len() <= 640
+        && ink.len() <= 9_000_000
+        && bands.iter().all(|b| {
+            b.face_source_ids.iter().all(|id| {
+                (pure_raster && id.starts_with("raster:trace:inclined-"))
+                    || id.starts_with("raster:trace:outline:")
+            })
+        })
+        && support::survey_supported(region_mask, width, [sx, sy], &bands)
+        && let Some(rails) = framing::framed(&trial_pixels, &bands)
+        && super::matching_rail_gap(&bands, rails).is_some()
+    {
+        for (i, (start, end)) in rails.into_iter().enumerate() {
+            primitives.push(Primitive {
+                id: super::FRAME_RAILS[i].to_owned(),
+                layer: None,
+                layer_category_override: None,
+                stroke_width: None,
+                shape: Shape::Line { start, end },
+            });
+        }
     }
     Ok(Extracted {
         pixel_swings,

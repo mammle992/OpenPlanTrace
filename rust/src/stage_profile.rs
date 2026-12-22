@@ -16,6 +16,8 @@ struct Trace {
     start: Instant,
     spans: Vec<Timing>,
     active: Option<usize>,
+    routes: Vec<serde_json::Value>,
+    omitted_routes: usize,
 }
 
 thread_local! {
@@ -38,6 +40,8 @@ pub fn capture_staged(scan: impl FnOnce() -> Result<(), String>) -> Result<(), S
             start: Instant::now(),
             spans: Vec::new(),
             active: None,
+            routes: Vec::new(),
+            omitted_routes: 0,
         });
         Ok(())
     })?;
@@ -51,15 +55,54 @@ pub fn capture_staged(scan: impl FnOnce() -> Result<(), String>) -> Result<(), S
     scan()
 }
 
+/// Route diagnostics are optional, bounded, and never copy source text.
+/// A bypass explains a routing decision, not the success of the fallback.
+pub(crate) fn route(
+    page: &crate::model::PageScan,
+    route: &'static str,
+    skipped: Option<&'static str>,
+) {
+    use serde_json::json;
+    TRACE.with_borrow_mut(|state| {
+        let Some(trace)=state.as_mut() else {return};
+        if trace.routes.len()>=128 {trace.omitted_routes+=1; return}
+        let decisions=page.placement_decisions.as_deref().unwrap_or_default();
+        let held=page.withheld_walls.as_deref().unwrap_or_default();
+        let mut items=Vec::new();
+        let short=|s:&str| s.chars().take(96).collect::<String>();
+        let mut total=0;
+        for d in decisions {
+            if d.status==crate::placement::WallStatus::Ready {continue}
+            total+=1;
+            if items.len()<32 {
+                items.push(json!({"wallId":short(&d.wall_id),"status":d.status,"reason":d.reason,
+                    "sourceIds":d.support_source_ids.iter().take(4).map(|x|short(x)).collect::<Vec<_>>()}));
+            }
+        }
+        for d in held.iter().take(32-items.len()){
+            items.push(json!({"wallId":short(&d.wall.id),"status":"Withheld","reason":d.reason,
+                "sourceIds":d.witness_source_ids.iter().take(4).map(|x|short(x)).collect::<Vec<_>>()}));
+        }
+        trace.routes.push(json!({"pageNumber":page.page_number,"route":route,
+            "inputRoute":page.pdf_input.as_ref().map(|p|&p.route),
+            "pairedBypass":skipped,"primitiveCount":page.primitives.len(),
+            "readyCount":decisions.len()-total,"unplacedCount":total+held.len(),
+            "omitted":total+held.len()-items.len(),"examples":items,
+            "workLimitWarnings":page.warnings.iter().filter(|s|s.contains("budget")||s.contains("limit")).count()}));
+    });
+}
+
 /// Snapshot the trace before the enclosing output directory is committed.
 /// Close pending spans at the same timestamp without mutating the live trace.
 pub fn snapshot() -> Result<Vec<u8>, String> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
-    struct Profile {
+    struct Profile<'a> {
         schema_version: &'static str,
         wall_ns: u64,
         spans: Vec<Timing>,
+        routes: &'a [serde_json::Value],
+        omitted_routes: usize,
     }
     TRACE.with_borrow(|state| {
         let trace = state.as_ref().ok_or("no active stage profile")?;
@@ -73,6 +116,8 @@ pub fn snapshot() -> Result<Vec<u8>, String> {
         serde_json::to_vec(&Profile {
             schema_version: "openplantrace.rust.stage-profile.v1",
             wall_ns,
+            routes: &trace.routes,
+            omitted_routes: trace.omitted_routes,
             spans,
         })
         .map_err(|e| e.to_string())

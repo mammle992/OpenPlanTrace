@@ -3,6 +3,7 @@ pub(crate) mod crops;
 #[cfg(feature = "published-contracts")]
 mod published_scan;
 mod spatial;
+mod unique;
 use openplantrace_rs::{export, model::Scan};
 use serde_json::{Value, json};
 use std::{
@@ -45,6 +46,65 @@ pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T
     Ok(object)
 }
 
+pub(super) fn read_value(path: &Path) -> Result<Value, String> {
+    Ok(read_json::<unique::Unique>(path)?.0)
+}
+
+/// Additional independent checks against the drawing supplied by the caller.
+/// Digest equality binds bytes. Only a rescan can verify their interpretation.
+#[derive(Default)]
+struct Drawing<'a> {
+    file: Option<&'a Path>,
+    page: Option<u32>,
+}
+
+impl Drawing<'_> {
+    fn requested(&self) -> bool {
+        self.file.is_some() || self.page.is_some()
+    }
+
+    fn verify(&self, scan: &Scan) -> Result<(), String> {
+        if let Some(page) = self.page
+            && !matches!(scan.pages.as_slice(), [p] if p.page_number == page)
+        {
+            return Err(format!("expected a single scan of original page {page}"));
+        }
+        if let Some(path) = self.file {
+            use sha2::{Digest, Sha256};
+            let expected = scan
+                .source_sha256
+                .as_deref()
+                .ok_or("scan has no source digest; rescan the original before binding it")?;
+            let file = fs::File::open(path).map_err(|e| format!("opening --source-file: {e}"))?;
+            let meta = file.metadata().map_err(|e| e.to_string())?;
+            if !meta.is_file() || meta.len() > LIMIT {
+                return Err("--source-file must be a regular file up to 512 MiB".into());
+            }
+            let mut input = file.take(LIMIT + 1);
+            let mut hash = Sha256::new();
+            let mut buf = [0; 16 * 1024];
+            loop {
+                let n = input
+                    .read(&mut buf)
+                    .map_err(|e| format!("reading --source-file: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            let actual = hash
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            if LIMIT + 1 - input.limit() != meta.len() || !actual.eq_ignore_ascii_case(expected) {
+                return Err("original drawing bytes do not match scan source SHA-256".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn expand(args: Vec<String>) -> Result<(), String> {
     let (mut input, mut output) = (None, None);
     let mut args = args.iter();
@@ -61,7 +121,7 @@ pub fn expand(args: Vec<String>) -> Result<(), String> {
             _ => return Err(format!("unexpected compact scan argument: {arg}")),
         }
     }
-    let value: Value = read_json(input.ok_or("supply a compact scan")?)?;
+    let value = read_value(input.ok_or("supply a compact scan")?)?;
     let expanded = openplantrace_rs::compact::decode(&value)?;
     if let Some(path) = output {
         super::batch::write_report(
@@ -136,16 +196,70 @@ pub(super) fn check_reference_value(value: &Value, kind: &str) -> Result<(), Str
     reference(value, kind, false, &mut Validators::default())
 }
 
+/// Keep the common path streaming, including gzip. Compact archives must
+/// decode to a native scan before they can stand in for that scan.
+fn native_source(path: &Path) -> Result<Scan, String> {
+    match read_json::<Scan>(path) {
+        Ok(scan) => Ok(scan),
+        Err(original) => {
+            let value = read_value(path)?;
+            if value["schemaVersion"] != openplantrace_rs::compact::NATIVE {
+                return Err(original);
+            }
+            let expanded = openplantrace_rs::compact::decode(&value)?;
+            drop(value);
+            serde_json::from_value(expanded).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// A source document hash alone cannot distinguish page selections,
+/// calibrations or differing evidence extracted from the same drawing.
+/// Hash the validated, normalized native data in serialization order,
+/// releasing the first scan before opening the second.
+fn check_scan(scan: Scan, source: Option<&Path>, drawing: &Drawing<'_>) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    struct DigestWriter(Sha256);
+    impl std::io::Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn fingerprint(scan: Scan) -> Result<[u8; 32], String> {
+        let mut sink = DigestWriter(Sha256::new());
+        serde_json::to_writer(&mut sink, &scan).map_err(|e| e.to_string())?;
+        Ok(sink.0.finalize().into())
+    }
+    drawing.verify(&scan)?;
+    export::validate(&scan)?;
+    if let Some(path) = source {
+        let actual = fingerprint(scan)?;
+        let original =
+            native_source(path).map_err(|e| format!("cannot read --source-scan: {e}"))?;
+        export::validate(&original).map_err(|e| format!("invalid --source-scan: {e}"))?;
+        if actual != fingerprint(original)? {
+            return Err("native scan differs from --source-scan".into());
+        }
+    }
+    Ok(())
+}
+
 fn check(
     path: &Path,
     kind: &str,
     deep: bool,
     source_scan: Option<&Path>,
     batch_root: Option<&Path>,
+    drawing: &Drawing<'_>,
 ) -> Result<String, String> {
+    let binding = source_scan.is_some() || drawing.requested();
     if batch_root.is_some() {
         if !deep
-            || source_scan.is_some()
+            || binding
             || !matches!(
                 kind,
                 "auto" | "batch-result" | "batch-summary" | "batch-run"
@@ -153,7 +267,7 @@ fn check(
         {
             return Err("--batch-root requires deep batch validation".into());
         }
-        let v: Value = read_json(path)?;
+        let v = read_value(path)?;
         if v["schemaVersion"] != "openplantrace.rust.batch.v1" {
             return Err("--batch-root requires a native batch report".into());
         }
@@ -163,11 +277,12 @@ fn check(
         return Ok("openplantrace.rust.batch.v1".into());
     }
     // The common native path stays streaming and retains all domain validation.
-    if source_scan.is_none() && matches!(kind, "auto" | "scan" | "native-scan") {
+    if (source_scan.is_none() && matches!(kind, "auto" | "scan")) || kind == "native-scan" {
         if let Ok(scan) = read_json::<Scan>(path) {
             if scan.schema_version.starts_with("openplantrace.rust.scan.") {
-                export::validate(&scan)?;
-                return Ok(scan.schema_version);
+                let schema = scan.schema_version.clone();
+                check_scan(scan, source_scan, drawing)?;
+                return Ok(schema);
             }
         }
         if kind == "native-scan" {
@@ -179,6 +294,9 @@ fn check(
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
     {
+        if binding {
+            return Err("source binding cannot validate a crop manifest".into());
+        }
         if !matches!(kind, "auto" | "kvemo-crops") {
             return Err("JSON Lines requires kvemo-crops kind".into());
         }
@@ -194,7 +312,7 @@ fn check(
                 continue;
             }
             count += 1;
-            let v: Value =
+            let unique::Unique(v) =
                 serde_json::from_str(&line).map_err(|e| format!("entry {count}: {e}"))?;
             (if v["schemaVersion"] == openplantrace_rs::visual::dataset::SCHEMA {
                 crops::verify(
@@ -218,9 +336,21 @@ fn check(
         }
         return Ok(format!("{count} crop entries"));
     }
-    let v: Value = read_json(path)?;
+    let v = read_value(path)?;
     let schema = v["schemaVersion"].as_str().unwrap_or("");
+    if source_scan.is_some()
+        && matches!(kind, "auto" | "scan")
+        && openplantrace_rs::model::native_scan_revision(schema).is_some()
+    {
+        let scan: Scan = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        let schema = scan.schema_version.clone();
+        check_scan(scan, source_scan, drawing)?;
+        return Ok(schema);
+    }
     if schema == "openplantrace.rust.batch.v1" {
+        if binding {
+            return Err("use --deep --batch-root for batch validation".into());
+        }
         if !matches!(
             kind,
             "auto" | "batch-result" | "batch-summary" | "batch-run"
@@ -246,15 +376,23 @@ fn check(
         }
         let expanded = openplantrace_rs::compact::decode(&v)?;
         if schema == openplantrace_rs::compact::REFERENCE {
+            if binding {
+                return Err(
+                    "source binding requires a native scan, compact scan or projection".into(),
+                );
+            }
             reference(&v, "scan-compact", false, &mut validators)?;
             reference(&expanded, "scan", deep, &mut validators)?;
         } else {
             let scan: Scan = serde_json::from_value(expanded).map_err(|e| e.to_string())?;
-            export::validate(&scan)?;
+            check_scan(scan, source_scan, drawing)?;
         }
         return Ok(schema.to_owned());
     }
     if kind == "geojson" || (kind == "auto" && v["type"] == "FeatureCollection") {
+        if binding {
+            return Err("source binding cannot certify a GeoJSON transform".into());
+        }
         return spatial::verify(&v);
     }
     let projection = match schema {
@@ -264,6 +402,7 @@ fn check(
         | "openplantrace.rust.placement.v3" => Some("placement"),
         "openplantrace.rust.local-features.v1" => Some("local-features"),
         "openplantrace.rust.connections.v1" => Some("connections"),
+        export::integration::SCHEMA => Some("integration"),
         "openplantrace.rust.material-view.v1" => Some("material-view"),
         _ => None,
     };
@@ -278,12 +417,14 @@ fn check(
         } else {
             parent.join("scan.json.gz")
         };
-        let scan: Scan = read_json(source_scan.unwrap_or(&source)).map_err(|e| {
+        let scan = native_source(source_scan.unwrap_or(&source)).map_err(|e| {
             format!("native projection validation requires the bundle's source scan: {e}")
         })?;
+        drawing.verify(&scan)?;
         export::validate(&scan)?;
         let mut expected = match which {
             "structure" => export::structure(&scan),
+            "integration" => export::integration::project(&scan)?,
             "placement" => export::placement(&scan),
             "connections" => export::connections(&scan),
             "material-view" => serde_json::to_value(export::material_view::project(&scan)?)
@@ -315,6 +456,9 @@ fn check(
         }
         return Ok(schema.to_owned());
     }
+    if binding {
+        return Err("source binding requires a native scan, compact scan or projection".into());
+    }
     reference(&v, kind, deep, &mut validators)?;
     Ok(v["schemaVersion"].as_str().unwrap_or("").to_owned())
 }
@@ -325,6 +469,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     let mut args = args.iter();
     let mut source_scan = None;
     let mut batch_root = None;
+    let mut drawing = Drawing::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--kind" => kind = args.next().ok_or("missing artifact kind")?,
@@ -334,14 +479,27 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                     args.next().ok_or("missing batch root directory")?,
                 ))
             }
-            "--source-scan" => {
+            "--source-scan" if source_scan.is_none() => {
                 source_scan = Some(Path::new(args.next().ok_or("missing source scan path")?))
             }
+            "--source-file" if drawing.file.is_none() => {
+                drawing.file = Some(Path::new(args.next().ok_or("missing original drawing")?))
+            }
+            "--source-page" if drawing.page.is_none() => {
+                drawing.page = Some(
+                    args.next()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .filter(|&n| n > 0)
+                        .ok_or("supply a positive --source-page")?,
+                );
+            }
             "--compact-json" => compact = true,
-            "--json" => output = Some(Path::new(args.next().ok_or("missing report path")?)),
+            "--json" if output.is_none() => {
+                output = Some(Path::new(args.next().ok_or("missing report path")?))
+            }
             "-h" | "--help" => {
                 println!(
-                    "validate ARTIFACT [--kind KIND] [--source-scan SCAN.json] [--deep [--batch-root DIRECTORY]] [--json REPORT] [--compact-json]"
+                    "validate ARTIFACT [--kind KIND] [--source-scan SCAN.json] [--source-file ORIGINAL] [--source-page N] [--deep [--batch-root DIRECTORY]] [--json REPORT] [--compact-json]\n--source-file checks the source digest. --source-page requires a single original page. Neither option rescans the drawing."
                 );
                 return Ok(());
             }
@@ -350,8 +508,28 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         }
     }
     let input = input.ok_or("supply an artifact to validate")?;
-    let result = check(input, kind, deep, source_scan, batch_root);
+    if let Some(dest) = output {
+        super::outputs::check_report_target(
+            dest,
+            [
+                Some(input),
+                source_scan,
+                drawing.file,
+                batch_root.filter(|p| !p.is_dir()),
+            ]
+            .into_iter()
+            .flatten(),
+        )?;
+    }
+    let result = check(input, kind, deep, source_scan, batch_root, &drawing);
     if let Some(output) = output {
+        // A failed projection lookup can also refer to an implicit companion.
+        // Never leave a failure report in place of a missing bundle scan.
+        if result.is_err() && source_scan.is_none() {
+            let raw = input.with_file_name("scan.json");
+            let compressed = input.with_file_name("scan.json.gz");
+            super::outputs::check_report_target(output, [raw.as_path(), compressed.as_path()])?;
+        }
         let report = json!({"schemaVersion":"openplantrace.rust.validation.v1","path":input,"valid":result.is_ok(),"artifactVersion":result.as_ref().ok(),"error":result.as_ref().err()});
         let bytes = if compact {
             serde_json::to_vec(&report)

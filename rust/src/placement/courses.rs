@@ -2,6 +2,7 @@
 //! A corner is a crossing of two observed axes within PDF rounding error.
 //! All other gaps stay empty, including recognized non-material thresholds.
 mod faces;
+mod isolation;
 mod ports;
 
 use super::{WallDecision, WallReason, WallStatus, connections};
@@ -249,7 +250,7 @@ fn thresholds(
     pairs: &[FacePair],
     walls: &mut [Wall],
     loose: &[usize],
-) -> Option<Vec<Opening>> {
+) -> Result<Vec<Opening>, &'static str> {
     let mut result = vec![];
     let mut used = vec![false; pairs.len() * 2];
     let mut junctions = vec![];
@@ -301,7 +302,7 @@ fn thresholds(
         }) {
             continue;
         }
-        budget = budget.checked_sub(ink.len())?;
+        budget = budget.checked_sub(ink.len()).ok_or("threshold_budget")?;
         let Some(proof) = ports::classify(ink, a, b, p.t) else {
             continue;
         };
@@ -353,14 +354,14 @@ fn thresholds(
             if u.dot(v).abs() > 1e-5 || (p.t - q.t).abs() > 0.02 * p.pen {
                 continue;
             }
-            let hub = intersection(a, u, b, v)?;
+            let hub = intersection(a, u, b, v).ok_or("ambiguous_glazed_corner")?;
             if (hub - a).dot(u) <= 0.
                 || (hub - b).dot(v) <= 0.
                 || a.distance(hub).max(b.distance(hub)) > 32. * p.t
             {
                 continue;
             }
-            budget = budget.checked_sub(ink.len())?;
+            budget = budget.checked_sub(ink.len()).ok_or("threshold_budget")?;
             if let Some([one, two]) = ports::corner(ink, a, hub, b, p.t) {
                 result.push(port(walls, &[i / 2], a, hub, one, result.len()));
                 result.push(port(walls, &[j / 2], b, hub, two, result.len()));
@@ -373,10 +374,13 @@ fn thresholds(
     // Unlabelled breaks are kept open. A completely unsigned grid or shelf
     // has no authority to become a wall network.
     let unsupported = loose.iter().filter(|&&k| !used[k]).count();
-    if unsupported > pairs.len() / 3 || !result.iter().any(|o| o.kind == OpeningKind::Door) {
-        return None;
+    if unsupported > pairs.len() / 3 {
+        return Err("unsupported_terminals");
     }
-    Some(result)
+    if !result.iter().any(|o| o.kind == OpeningKind::Door) {
+        return Err("missing_signed_door");
+    }
+    Ok(result)
 }
 
 fn decide(
@@ -384,6 +388,7 @@ fn decide(
     walls: &[Wall],
     openings: &[Opening],
     graph: &Topology,
+    groups: &[usize],
 ) -> Option<Vec<WallDecision>> {
     // No disconnected furniture, inset detail or unrelated floor can ride
     // on an aperture elsewhere on the page.
@@ -395,54 +400,83 @@ fn decide(
     if adj.is_empty() {
         return None;
     }
-    let mut stack = vec![0usize];
+    let mut stack = vec![];
     let mut visited = vec![false; adj.len()];
-    while let Some(k) = stack.pop() {
-        if !std::mem::replace(&mut visited[k], true) {
-            stack.extend_from_slice(&adj[k]);
-        }
-    }
-    if visited.contains(&false) {
-        return None;
-    }
+    let mut start = 0;
     let mut decisions = vec![];
-    for w in walls {
-        let mut peers = BTreeSet::new();
-        let mut junction_node_ids = vec![];
-        for n in &graph.nodes {
-            if n.wall_ids.len() > 1 && n.wall_ids.contains(&w.id) {
-                junction_node_ids.push(n.id.clone());
-                peers.extend(n.wall_ids.iter().filter(|id| **id != w.id).cloned());
-            }
-        }
-        let mut opening_ids = vec![];
-        for o in openings.iter().filter(|o| o.host_wall_ids.contains(&w.id)) {
-            opening_ids.push(o.id.clone());
-            peers.extend(o.host_wall_ids.iter().filter(|id| **id != w.id).cloned());
-        }
-        if peers.is_empty() && opening_ids.is_empty() {
+    for (group, &size) in groups.iter().enumerate() {
+        let slice = &walls[start..start + size];
+        let ids: BTreeSet<_> = slice.iter().map(|w| &w.id).collect();
+        let root = if groups.len() == 1 {
+            0
+        } else {
+            graph
+                .nodes
+                .iter()
+                .position(|n| n.wall_ids.iter().any(|id| ids.contains(id)))?
+        };
+        if visited[root] {
             return None;
         }
-        decisions.push(WallDecision {
-            wall_id: w.id.clone(),
-            status: WallStatus::Ready,
-            reason: REASON,
-            component_id: format!("p{page}:paired-network"),
-            component_wall_count: walls.len(),
-            junction_node_ids,
-            support_wall_ids: peers.into_iter().collect(),
-            support_source_ids: w.source_ids.clone(),
-            opening_ids,
-            room_ids: graph
-                .rooms
-                .iter()
-                .filter(|r| r.wall_ids.contains(&w.id))
-                .map(|r| r.id.clone())
-                .collect(),
-            placement_extent: None,
-        });
+        stack.push(root);
+        let mut seen = BTreeSet::new();
+        while let Some(k) = stack.pop() {
+            if !std::mem::replace(&mut visited[k], true) {
+                stack.extend_from_slice(&adj[k]);
+                seen.extend(graph.nodes[k].wall_ids.iter());
+            }
+        }
+        if groups.len() > 1 && seen != ids {
+            return None;
+        }
+        start += size;
+        for w in slice {
+            let mut peers = BTreeSet::new();
+            let mut junction_node_ids = vec![];
+            for n in &graph.nodes {
+                if n.wall_ids.len() > 1 && n.wall_ids.contains(&w.id) {
+                    junction_node_ids.push(n.id.clone());
+                    peers.extend(n.wall_ids.iter().filter(|id| **id != w.id).cloned());
+                }
+            }
+            let mut opening_ids = vec![];
+            for o in openings.iter().filter(|o| o.host_wall_ids.contains(&w.id)) {
+                opening_ids.push(o.id.clone());
+                peers.extend(o.host_wall_ids.iter().filter(|id| **id != w.id).cloned());
+            }
+            if peers.is_empty() && opening_ids.is_empty() {
+                return None;
+            }
+            decisions.push(WallDecision {
+                wall_id: w.id.clone(),
+                status: WallStatus::Ready,
+                reason: REASON,
+                component_id: if groups.len() == 1 {
+                    format!("p{page}:paired-network")
+                } else {
+                    format!("p{page}:paired-network:{}", group + 1)
+                },
+                component_wall_count: size,
+                junction_node_ids,
+                support_wall_ids: peers.into_iter().collect(),
+                support_source_ids: w.source_ids.clone(),
+                opening_ids,
+                room_ids: graph
+                    .rooms
+                    .iter()
+                    .filter(|r| r.wall_ids.contains(&w.id))
+                    .map(|r| r.id.clone())
+                    .collect(),
+                placement_extent: None,
+            });
+        }
     }
-    Some(decisions)
+    (!visited.contains(&false) && start == walls.len()).then_some(decisions)
+}
+
+struct Certified {
+    walls: Vec<Wall>,
+    openings: Vec<Opening>,
 }
 
 impl Network {
@@ -453,24 +487,84 @@ impl Network {
         height: f64,
         pdf: Option<&PdfInput>,
     ) -> Option<Self> {
-        let input = pdf?;
-        if input.route != PdfRoute::Vector
-            || !input.raster_source_ids.is_empty()
-            || !input.bands.is_empty()
-            || ink.len() > 24_000
-            || ink.iter().any(|p| p.layer_category_override.is_some())
-        {
-            return None;
+        Self::route(number, ink, width, height, pdf, false).ok()
+    }
+
+    pub(crate) fn derive_current(
+        number: u32,
+        ink: &[Primitive],
+        width: f64,
+        height: f64,
+        pdf: Option<&PdfInput>,
+    ) -> Result<Self, &'static str> {
+        Self::route(number, ink, width, height, pdf, true)
+    }
+
+    fn route(
+        number: u32,
+        ink: &[Primitive],
+        width: f64,
+        height: f64,
+        pdf: Option<&PdfInput>,
+        current: bool,
+    ) -> Result<Self, &'static str> {
+        let input = pdf.ok_or("not_pdf")?;
+        if input.route == PdfRoute::Raster {
+            return Err("raster_page");
         }
-        let all = faces::collect(ink, width, height);
-        if all.is_empty() {
-            return None;
+        if !input.raster_source_ids.is_empty() {
+            return Err("raster_sources");
         }
-        let (mut walls, loose) = stocks(number, ink, &all)?;
-        let mut openings = thresholds(ink, &all, &mut walls, &loose)?;
+        if !input.bands.is_empty() {
+            return Err("raster_bands");
+        }
+        if ink.len() > 24_000 {
+            return Err("primitive_budget");
+        }
+        if ink.iter().any(|p| p.layer_category_override.is_some()) {
+            return Err("layer_category_override");
+        }
+        if input.route != PdfRoute::Vector {
+            if !current {
+                return Err("mixed_page");
+            }
+            isolation::disjoint_image(input, ink, width, height)?;
+        }
+        let all = faces::collect(ink, width, height, current)?;
+        let parts = match Self::certify(number, ink, &all) {
+            Ok(one) => vec![one],
+            Err(reason @ "inconsistent_or_disconnected_runs") if current => {
+                // Only retry the connectivity veto. The entire page already
+                // passed the native stroke, terminal and aperture checks.
+                let groups = isolation::separate(ink, &all).ok_or(reason)?;
+                let mut parts = vec![];
+                for pairs in groups {
+                    match Self::certify(number, ink, &pairs) {
+                        Ok(part) => parts.push(part),
+                        Err("missing_signed_door") => (), // an unsigned detail has no authority
+                        Err(e) => return Err(e),
+                    }
+                }
+                if parts.is_empty() {
+                    return Err("missing_signed_door");
+                }
+                parts
+            }
+            Err(e) => return Err(e),
+        };
+        Self::combine(number, ink, parts)
+    }
+
+    fn certify(
+        number: u32,
+        ink: &[Primitive],
+        all: &[FacePair],
+    ) -> Result<Certified, &'static str> {
+        let (mut walls, loose) = stocks(number, ink, all).ok_or("unverified_stock_or_corners")?;
+        let mut openings = thresholds(ink, all, &mut walls, &loose)?;
         let signed_hosts = walls
             .iter()
-            .zip(&all)
+            .zip(all)
             .filter_map(|(w, p)| {
                 openings
                     .iter()
@@ -479,17 +573,48 @@ impl Network {
             })
             .collect();
         let count = all.len();
-        let pairs = supported_subset(all, &signed_hosts, ink);
+        let pairs = supported_subset(all.to_vec(), &signed_hosts, ink);
         if pairs.len() < 4 {
-            return None;
+            return Err("insufficient_supported_runs");
         }
         if pairs.len() != count {
-            let (subset, loose) = stocks(number, ink, &pairs)?;
+            let (subset, loose) =
+                stocks(number, ink, &pairs).ok_or("unverified_supported_stock")?;
             walls = subset;
             openings = thresholds(ink, &pairs, &mut walls, &loose)?;
         }
         if !connections::paired_runs_consistent(&walls, &openings) {
-            return None;
+            return Err("inconsistent_or_disconnected_runs");
+        }
+        Ok(Certified { walls, openings })
+    }
+
+    fn combine(
+        number: u32,
+        ink: &[Primitive],
+        parts: Vec<Certified>,
+    ) -> Result<Self, &'static str> {
+        let mut walls: Vec<Wall> = vec![];
+        let mut openings: Vec<Opening> = vec![];
+        let mut groups = vec![];
+        for mut part in parts {
+            groups.push(part.walls.len());
+            if !walls.is_empty() {
+                let mut ids = std::collections::BTreeMap::new();
+                for (i, w) in part.walls.iter_mut().enumerate() {
+                    let name = format!("{PREFIX}{number}:{}", walls.len() + i + 1);
+                    ids.insert(std::mem::replace(&mut w.id, name.clone()), name);
+                }
+                for (i, o) in part.openings.iter_mut().enumerate() {
+                    o.id = format!("paired-gap:{number}:{}", openings.len() + i + 1);
+                    o.host_wall_id = ids[&o.host_wall_id].clone();
+                    for h in &mut o.host_wall_ids {
+                        *h = ids[h].clone();
+                    }
+                }
+            }
+            walls.append(&mut part.walls);
+            openings.append(&mut part.openings);
         }
         let min_t = walls
             .iter()
@@ -500,12 +625,14 @@ impl Network {
             min_room_area: 9. * min_t * min_t,
             ..Default::default()
         };
-        let mut graph = topology::build_sources(number, ink, &walls, &openings, &opts).ok()?;
+        let mut graph = topology::build_sources(number, ink, &walls, &openings, &opts)
+            .map_err(|_| "topology")?;
         let annotations = crate::room_labels::observe(ink)
-            .ok()?
+            .map_err(|_| "room_annotation")?
             .bind(&mut graph.rooms)
-            .ok()?;
-        let decisions = decide(number, &walls, &openings, &graph)?;
+            .map_err(|_| "room_binding")?;
+        let decisions =
+            decide(number, &walls, &openings, &graph, &groups).ok_or("disconnected_topology")?;
         let incidence = openings
             .iter()
             .filter(|o| o.kind == OpeningKind::Door)
@@ -519,7 +646,7 @@ impl Network {
                     .collect(),
             })
             .collect();
-        Some(Self {
+        Ok(Self {
             walls,
             openings,
             graph,

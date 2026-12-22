@@ -3,6 +3,9 @@ target/
 artifacts/
 scan-output/
 first-scan/
+second-scan/
+scan-sample-*/
+sample-review/
 *.log
 *.tmp
 *.pdb

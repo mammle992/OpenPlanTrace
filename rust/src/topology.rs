@@ -207,7 +207,10 @@ pub(crate) fn build_sources(
         }
     }
     for (i, p) in openings.iter().enumerate() {
-        if matches!(p.evidence, OpeningEvidence::WallGapSwing | OpeningEvidence::PairedWallGap) {
+        if matches!(
+            p.evidence,
+            OpeningEvidence::WallGapSwing | OpeningEvidence::PairedWallGap
+        ) {
             segs.push(Seg {
                 a: p.start,
                 b: p.end,
@@ -256,7 +259,9 @@ pub(crate) fn build_sources(
     let tol = o.snap_tolerance;
     let mut pairs = 0usize;
     let mut cut_count: usize = cuts.iter().map(Vec::len).sum();
-    let measured_gaps = openings.iter().any(|o| o.evidence == OpeningEvidence::PairedWallGap);
+    let measured_gaps = openings
+        .iter()
+        .any(|o| o.evidence == OpeningEvidence::PairedWallGap);
     let half_width = |s: Seg| {
         s.wall
             .map(|i| &walls[i])

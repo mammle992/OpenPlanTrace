@@ -264,6 +264,7 @@ fn fixture() -> Scan {
     page.exterior_enclosures = Some(enclosures::build(&page));
     page.exterior_connections = Some(connections::build(&page).unwrap());
     Scan {
+        source_sha256: None,
         visual_classification: None,
         schema_version: "openplantrace.rust.scan.v14".into(),
         engine_version: env!("CARGO_PKG_VERSION").into(),

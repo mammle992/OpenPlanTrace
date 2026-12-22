@@ -54,6 +54,7 @@ fn source_inventory(mut pages: Vec<openplantrace_rs::model::PageScan>) -> Invent
         page.page_number = i as u32 + 1;
     }
     Inventory::new(&openplantrace_rs::model::Scan {
+        source_sha256: None,
         visual_classification: None,
         schema_version: openplantrace_rs::model::CURRENT_NATIVE_SCAN.into(),
         engine_version: "source-contract-test".into(),

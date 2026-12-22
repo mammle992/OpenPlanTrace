@@ -1,0 +1,22 @@
+<style>
+.editor-head,.editor nav,.editor .actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.editor h2{margin:.4em 0}.editor .revision{color:#175b8b;font-weight:600}
+.editor details{margin:14px 0}.editor summary{cursor:pointer;color:#175b8b;font-weight:600}
+.editor select,.editor input,.editor label{max-width:100%;min-width:0}.editor form{margin:12px 0}
+.editor input[type=number]{width:10em}
+.editor .danger{background:#993847}
+.editor nav{justify-content:flex-start}
+.editor nav a{padding:10px 16px;border-radius:7px;text-decoration:none;background:#edf3f8}
+.editor nav a[aria-current=page]{background:#155f8a;color:#fff}
+.editor .bench{display:grid;grid-template-columns:minmax(290px,365px) minmax(0,1fr);gap:22px}
+.editor aside{border-top:3px solid #dbe9f2}.editor .stage{min-width:0}
+.editor .stage .drawing{background:#fff;height:min(76vh,930px)}
+.editor .pick{position:relative;display:block;width:max-content;margin:0}
+.editor .pick input{display:block;border:none;padding:0;max-width:none;cursor:crosshair}
+.editor .pick svg{pointer-events:none;position:absolute;inset:0}
+.editor .targets a{cursor:pointer}.editor .targets a:hover line,.editor .targets a:focus line{stroke:#b31752;stroke-opacity:.75}
+.editor .room-layer{pointer-events:none}
+.editor input[type=checkbox]{width:1.3em;height:1.3em}
+.editor .warning{display:block}
+@media(max-width:900px){.editor .bench{grid-template-columns:1fr}.editor aside{min-width:0}.editor .stage .drawing{height:55vh}}
+</style>

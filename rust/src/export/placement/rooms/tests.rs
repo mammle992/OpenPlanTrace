@@ -1,5 +1,51 @@
 use super::*;
 
+mod topology;
+
+#[test]
+fn loose_divider_near_an_opposite_wall_is_not_an_open_room() {
+    let at = Point::new;
+    let face = Face {
+        walk: vec![],
+        area: 400.,
+        simple: true,
+        polygon: vec![at(0., 0.), at(20., 0.), at(20., 20.), at(0., 20.)],
+    };
+    let widths = HashMap::from([("wall", 1.)]);
+    let mut g = Graph {
+        nodes: vec![at(10., 0.), at(10., 19.)],
+        edges: vec![Edge {
+            ends: [0, 1],
+            evidence: Evidence {
+                solid: true,
+                walls: BTreeSet::from(["wall"]),
+                ..Evidence::default()
+            },
+        }],
+    };
+    assert_eq!(face.unresolved_divider(&g, &widths, &mut 1000), Some(true));
+    let step = Face {
+        walk: vec![],
+        area: 432.25,
+        simple: true,
+        polygon: vec![
+            at(0., 0.),
+            at(20., 0.),
+            at(20., 20.),
+            at(10.75, 20.),
+            at(10.75, 23.),
+            at(0., 23.),
+        ],
+    };
+    assert_eq!(step.unresolved_divider(&g, &widths, &mut 1000), Some(true));
+    g.nodes[1].y = 8.;
+    assert_eq!(step.unresolved_divider(&g, &widths, &mut 1000), Some(false));
+    assert_eq!(face.unresolved_divider(&g, &widths, &mut 1000), Some(false));
+    g.edges[0].evidence.portals.insert("door");
+    assert_eq!(face.unresolved_divider(&g, &widths, &mut 1000), Some(true));
+    assert_eq!(face.unresolved_divider(&g, &widths, &mut 1), None);
+}
+
 #[test]
 fn an_interior_capped_pair_requires_partition_review_even_without_a_swing() {
     let poly = [

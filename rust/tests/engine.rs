@@ -403,6 +403,7 @@ fn legacy_observations_and_new_selection_have_distinct_validated_schemas() {
     let missing: Scan = serde_json::from_value(json.clone()).unwrap();
     assert!(export::validate(&missing).is_err());
     json["schemaVersion"] = "openplantrace.rust.scan.v1".into();
+    json.as_object_mut().unwrap().remove("sourceSha256");
     json["pages"][0]
         .as_object_mut()
         .unwrap()

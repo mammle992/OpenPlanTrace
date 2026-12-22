@@ -449,9 +449,70 @@ fn routing(page: &PageScan) -> Result<(), String> {
 #[cfg(test)]
 fn check(page: &PageScan) -> Result<(), String> {
     let sources: Sources<'_> = page.primitives.iter().map(|p| (p.id.as_str(), p)).collect();
-    check_with_sources(page, &sources)
+    check_with_sources(page, &sources, crate::model::CURRENT_REVISION)
 }
-pub(crate) fn check_with_sources(page: &PageScan, sources: &Sources<'_>) -> Result<(), String> {
+
+/// Projection consistency alone cannot detect a changed label and ratio, or
+/// an omitted conflicting observation. Reconstruct the original unscaled
+/// candidates from just those wall sources known at the interpretation step.
+fn calibration(page: &PageScan, revision: u8) -> Result<(), String> {
+    if let Some(k) = page.units_to_millimeters
+        && !crate::calibration::safe_factor(k, page.width, page.height)
+    {
+        return Err("unrepresentable calibration factor".into());
+    }
+    if page.scale_source.as_deref() != Some("AgreeingFiniteDimensions") {
+        if !page.calibration_source_ids.is_empty() {
+            return Err("unexpected dimension sources for calibration".into());
+        }
+        return Ok(());
+    }
+    let mut observations = unscaled_dimensions(
+        page.page_number,
+        None,
+        &page.primitives,
+        crate::placement::original_wall_observations(page),
+    )
+    .map_err(|_| "finite calibration observations are ambiguous or exceed the work limit")?;
+    if revision >= 84 {
+        crate::calibration::bind_native_dimensions(
+            page.page_number,
+            &page.primitives,
+            &mut observations,
+        );
+    }
+    let finite = |d: &&Dimension| d.evidence == DimensionEvidence::TwoFiniteWitnesses;
+    let mut a = observations.iter().filter(finite);
+    let mut b = page.semantics.dimensions.iter().filter(finite);
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return Ok(()),
+            (Some(u), Some(v))
+                if u.line_source == v.line_source
+                    && u.line
+                        .as_ref()
+                        .zip(v.line.as_ref())
+                        .is_some_and(|(x, y)| x.start == y.start && x.end == y.end)
+                    && u.start_witness == v.start_witness
+                    && u.end_witness == v.end_witness
+                    && u.text == v.text
+                    && u.text_sources == v.text_sources
+                    && u.orientation == v.orientation
+                    && u.unit == v.unit
+                    && u.measured_mm == v.measured_mm
+                    && u.observed_mm_per_unit == v.observed_mm_per_unit => {}
+            _ => {
+                return Err("finite calibration observations differ from source dimensions".into());
+            }
+        }
+    }
+}
+
+pub(crate) fn check_with_sources(
+    page: &PageScan,
+    sources: &Sources<'_>,
+    revision: u8,
+) -> Result<(), String> {
     let s = &page.semantics;
     let mut region_ids = HashSet::new();
     let mut sheets = 0;
@@ -506,6 +567,9 @@ pub(crate) fn check_with_sources(page: &PageScan, sources: &Sources<'_>) -> Resu
     }
     require(sheets == 1, "expected one sheet region", "page")?;
     dimensions(page, sources)?;
+    if revision >= 76 {
+        calibration(page, revision)?;
+    }
     grids(page, sources)?;
     for f in &s.title_fields {
         require(

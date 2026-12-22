@@ -2,7 +2,8 @@
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, Mul, Sub};
 
-pub const CURRENT_NATIVE_SCAN: &str = "openplantrace.rust.scan.v74";
+pub const CURRENT_NATIVE_SCAN: &str = "openplantrace.rust.scan.v84";
+pub(crate) const CURRENT_REVISION: u8 = 84;
 
 /// Native scan revisions are consecutive. Accept only exact, published names.
 /// The bounded revision is shared by compact decoding, validation and projections.
@@ -11,19 +12,25 @@ pub fn native_scan_revision(schema: &str) -> Option<u8> {
     if digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    digits.parse::<u8>().ok().filter(|v| (1..=74).contains(v))
+    digits
+        .parse::<u8>()
+        .ok()
+        .filter(|v| (1..=CURRENT_REVISION).contains(v))
 }
 
 #[test]
 fn native_scan_revision_checks_the_whole_name() {
-    assert_eq!(native_scan_revision(CURRENT_NATIVE_SCAN), Some(74));
-    for n in 1..=74 {
+    assert_eq!(
+        native_scan_revision(CURRENT_NATIVE_SCAN),
+        Some(CURRENT_REVISION)
+    );
+    for n in 1..=CURRENT_REVISION {
         assert_eq!(
             native_scan_revision(&format!("openplantrace.rust.scan.v{n}")),
             Some(n)
         );
     }
-    for suffix in ["", "0", "05", "75", "+5", "5 ", "6.0", "65537"] {
+    for suffix in ["", "0", "05", "85", "+5", "5 ", "6.0", "65537"] {
         assert_eq!(
             native_scan_revision(&format!("openplantrace.rust.scan.v{suffix}")),
             None
@@ -359,9 +366,18 @@ pub enum OpeningEvidence {
     CompositeJambSwing,
     RasterPixelSwing,
     RasterCasedWindow,
+    /// Measured across a pre-existing physical gap. Never subtract material twice.
+    RasterSurveyWindow,
+    RasterSurveyDoor,
     CappedLayeredSwing,
     CappedBypassDoor,
     PairedWallGap,
+    /// Finite source marks without placement authority or a host-wall cut.
+    BoxedLeafSwing,
+    SteppedWindowFrame,
+    SampledJambSwing,
+    StaggeredGlazedSlider,
+    RecessedGlazingFrame,
 }
 /// The authored radial swing stays in source coordinates even when its aperture is on a wall axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -416,6 +432,11 @@ impl Opening {
             || matches!(
                 self.evidence,
                 OpeningEvidence::PairedWallGap
+                    | OpeningEvidence::BoxedLeafSwing
+                    | OpeningEvidence::SteppedWindowFrame
+                    | OpeningEvidence::SampledJambSwing
+                    | OpeningEvidence::StaggeredGlazedSlider
+                    | OpeningEvidence::RecessedGlazingFrame
                     | OpeningEvidence::WallGapSwing
                     | OpeningEvidence::ExteriorFrameGap
                     | OpeningEvidence::AuthoredInteriorGap
@@ -435,6 +456,8 @@ impl Opening {
                     | OpeningEvidence::CompositeJambSwing
                     | OpeningEvidence::RasterPixelSwing
                     | OpeningEvidence::RasterCasedWindow
+                    | OpeningEvidence::RasterSurveyWindow
+                    | OpeningEvidence::RasterSurveyDoor
                     | OpeningEvidence::CappedLayeredSwing
                     | OpeningEvidence::CappedBypassDoor
             )
@@ -675,6 +698,9 @@ impl PageScan {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Scan {
+    /// Hash of the exact input bytes before decoding, absent for synthetic documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_classification: Option<crate::visual::Report>,
     pub schema_version: String,

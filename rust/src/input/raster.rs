@@ -2,11 +2,13 @@
 mod extract;
 pub(crate) mod faint;
 pub(crate) mod glazing;
+pub(crate) mod outlined;
 pub(crate) mod parallel;
 pub mod render;
 mod rotation;
 pub(crate) mod solid;
 mod support;
+pub(crate) use support::validate_upright_support;
 #[cfg(test)]
 mod tests;
 
@@ -268,9 +270,15 @@ pub struct PdfInput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raster_faint_strips: Vec<faint::Strip>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_outline_strips: Vec<outlined::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raster_glazing: Vec<glazing::Receipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pixel_swings: Vec<crate::openings::pixel_swings::Receipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster_survey_windows: Vec<crate::openings::survey_windows::WindowReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub survey_doors: Vec<crate::openings::survey_doors::DoorReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raster_cased_windows: Vec<crate::openings::pixel_windows::WindowReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -331,6 +339,9 @@ impl PdfInput {
         }
         for r in &self.raster_faint_strips {
             visit("faint raster strip", &r.patch)?;
+        }
+        for r in &self.raster_outline_strips {
+            visit("outlined raster strip", &r.patch)?;
         }
         for r in &self.pixel_swings {
             visit("measured pixel swing", &r.patch)?;
@@ -402,6 +413,19 @@ pub(crate) fn charge_evidence(
     info: &PdfInput,
 ) -> Result<(), String> {
     let mut available = *remaining;
+    // Survey patches stay compressed until their local geometry is checked.
+    // Charge their full decoded extent before a single sample is expanded.
+    for patch in info
+        .raster_survey_windows
+        .iter()
+        .map(|r| &r.patch)
+        .chain(info.survey_doors.iter().map(|r| &r.patch))
+    {
+        available = patch
+            .samples()
+            .and_then(|n| available.checked_sub(n))
+            .ok_or_else(|| format!("PDF page {page} has invalid or excessive survey evidence"))?;
+    }
     info.visit_patches(|family, patch| {
         if patch.neutral_ink.len() != patch.luma.len() {
             return Err(format!("PDF page {page} has inconsistent {family} sample counts"));
@@ -552,9 +576,12 @@ fn interpret_with(
             raster_parallel_strips: vec![],
             raster_solid_strips: vec![],
             raster_faint_strips: vec![],
+            raster_outline_strips: vec![],
             raster_glazing: vec![],
             pixel_swings: vec![],
             raster_cased_windows: vec![],
+            raster_survey_windows: vec![],
+            survey_doors: vec![],
             raster_jamb_stocks: vec![],
             raster_narrow_courses: vec![],
             raster_section_courses: vec![],
@@ -601,8 +628,13 @@ fn interpret_with(
             let eligible = support::eligible(&info, &page.primitives, page.width, page.height)?;
             let restricted = eligible.contains(&false).then_some(eligible.as_slice());
             stage.next("raster_extract");
-            let extracted =
-                rotation::extract(&mut rendered, [page.width, page.height], turns, restricted)?;
+            let extracted = rotation::extract(
+                &mut rendered,
+                [page.width, page.height],
+                turns,
+                restricted,
+                route == PdfRoute::Raster && vectors == 0,
+            )?;
             stage.next("raster_source_inventory");
             // A raster face can coincide with a vector grid or a real vector
             // wall. Keep both source witnesses; deduplicate physical placements
@@ -687,6 +719,31 @@ fn interpret_with(
                     &raster,
                     [page.width, page.height],
                 );
+                info.raster_outline_strips = outlined::collect(
+                    &info,
+                    &raster,
+                    [page.width, page.height],
+                    &rendered.rgba,
+                    &eligible,
+                    &mut remaining,
+                );
+                // Evidence for already-empty intervals comes last. It may use the
+                // remaining patch budget but cannot displace any wall evidence.
+                let size = [page.width, page.height];
+                info.raster_survey_windows = crate::openings::survey_windows::collect(
+                    &info,
+                    &rendered.rgba,
+                    &eligible,
+                    &mut remaining,
+                    size,
+                );
+                info.survey_doors = crate::openings::survey_doors::collect(
+                    &info,
+                    &rendered.rgba,
+                    &eligible,
+                    size,
+                    &mut remaining,
+                );
             }
             page.primitives.extend(raster);
             doc.warnings.push(format!("PDF page {} automatically selected {:?}: {:.1}% combined image coverage, {} vector primitives, {} pixel-derived faces.", page.number, route, coverage*100., vectors, info.raster_source_ids.len()));
@@ -733,11 +790,111 @@ fn render_scale_matches(w: f64, h: f64, x: usize, y: usize) -> bool {
     delta.abs() <= 1. + 4. * f32::EPSILON as f64 * x.max(y) as f64
 }
 
+pub(crate) const FRAME_RAILS: [&str; 2] = [
+    "raster:trace:inclined-rail:1",
+    "raster:trace:inclined-rail:2",
+];
+
+// The pixel trackers bound rise/run. A normalized axis has a slightly
+// smaller minor component, leaving room for integer render dimensions.
+const MAX_INCLINED_SLOPE: f64 = 0.15;
+
+fn measured_axis_allowed(axis: Point, revision: u8) -> bool {
+    let limit = if revision >= 81 {
+        MAX_INCLINED_SLOPE
+    } else {
+        0.10
+    };
+    axis.finite() && axis.norm() >= 0.999 && axis.x.abs().min(axis.y.abs()) <= limit
+}
+
+/// Both original strokes must traverse the same finite, unobstructed
+/// inter-band gap. Check independently of face order and PDF rotation.
+pub(crate) fn matching_rail_gap(
+    bands: &[RasterBand],
+    rails: [(Point, Point); 2],
+) -> Option<(usize, usize)> {
+    if !(2..=64).contains(&bands.len()) {
+        return None;
+    }
+    let mut found = None;
+    for (i, a) in bands.iter().enumerate() {
+        let axis = (a.end - a.start).unit();
+        for (j, b) in bands.iter().enumerate().skip(i + 1) {
+            let t = (a.thickness + b.thickness) * 0.5;
+            if !(0.85..=1.15).contains(&(a.thickness / b.thickness))
+                || axis.cross((b.end - b.start).unit()).abs() > 0.01
+            {
+                continue;
+            }
+            let (p, q) = [
+                (a.start, b.start),
+                (a.start, b.end),
+                (a.end, b.start),
+                (a.end, b.end),
+            ]
+            .into_iter()
+            .min_by(|(x, y), (r, s)| x.distance(*y).total_cmp(&r.distance(*s)))?;
+            let u = (q - p).unit();
+            let len = p.distance(q);
+            if !(1.5..=24.).contains(&(len / t))
+                || (q - p).cross(axis).abs() > 0.16 * t
+                || (a.start + a.end - p - p).dot(u) >= 0.
+                || (b.start + b.end - q - q).dot(u) <= 0.
+            {
+                continue;
+            }
+            let offsets = rails.map(|(s, e)| {
+                let (s, e) = if (e - s).dot(u) > 0. { (s, e) } else { (e, s) };
+                let side = (s - p).cross(u);
+                if ((s - p).dot(u) / len - 0.08).abs() > 1e-5
+                    || ((q - e).dot(u) / len - 0.08).abs() > 1e-5
+                    || ((e - q).cross(u) - side).abs() > 1e-5 * t
+                    || side.abs() > 0.451 * t
+                {
+                    return None;
+                }
+                Some(side)
+            });
+            let [Some(left), Some(right)] = offsets else {
+                continue;
+            };
+            if !(0.199..=0.881).contains(&((left - right).abs() / t)) {
+                continue;
+            }
+            if bands.iter().enumerate().any(|(k, c)| {
+                k != i && k != j && {
+                    let (s, e) = (c.start - p, c.end - p);
+                    s.cross(u).abs().min(e.cross(u).abs()) < t
+                        && s.dot(u).max(e.dot(u)) > 0.
+                        && s.dot(u).min(e.dot(u)) < len
+                }
+            }) {
+                continue;
+            }
+            if found.replace((i, j)).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
+
 pub fn validate(
     info: &PdfInput,
     sources: &[Primitive],
     width: f64,
     height: f64,
+) -> Result<(), String> {
+    validate_for_revision(info, sources, width, height, crate::model::CURRENT_REVISION)
+}
+
+pub(crate) fn validate_for_revision(
+    info: &PdfInput,
+    sources: &[Primitive],
+    width: f64,
+    height: f64,
+    revision: u8,
 ) -> Result<(), String> {
     if info.analysis_revision > 2
         || (info.analysis_revision == 2 && info.route != PdfRoute::Mixed)
@@ -820,14 +977,57 @@ pub fn validate(
     {
         return Err("unlisted pixel-derived source".into());
     }
+    let mut unpaired = HashSet::new();
+    let mut rails = [None; 2];
     for id in &info.raster_source_ids {
         let p = get(id).ok_or("missing pixel-derived source")?;
+        let rail = FRAME_RAILS.iter().position(|s| *s == id.as_str());
+        let measured = id.starts_with("raster:trace:inclined-outline:")
+            || id.starts_with("raster:trace:inclined-solid:");
+        if id.starts_with("raster:trace:inclined-") && !measured && rail.is_none() {
+            return Err("unknown inclined trace kind".into());
+        }
+        if measured || rail.is_some() {
+            let upright_mixed = revision >= 84
+                && rail.is_some()
+                && info.analysis_revision == 2
+                && info.route == PdfRoute::Mixed
+                && (6..=64).contains(&info.bands.len())
+                && info.bands.iter().all(|b| {
+                    b.face_source_ids
+                        .iter()
+                        .all(|s| s.starts_with("raster:trace:outline:"))
+                });
+            if !(upright_mixed
+                || info.analysis_revision == 1
+                    && info.route == PdfRoute::Raster
+                    && info.vector_primitive_count == 0)
+                || info.bands.len() > 64
+                || p.layer_category_override.is_some()
+            {
+                return Err("inclined trace outside a bounded raster survey".into());
+            }
+            if let Some(i) = rail {
+                let Shape::Line { start, end } = p.shape else {
+                    return Err("invalid raster frame witness".into());
+                };
+                if [start, end]
+                    .iter()
+                    .any(|p| p.x < 0. || p.y < 0. || p.x > width || p.y > height)
+                {
+                    return Err("raster frame witness outside page".into());
+                }
+                rails[i] = Some((start, end));
+            } else {
+                unpaired.insert(id.as_str());
+            }
+        }
         if !id.starts_with("raster:")
             || p.stroke_width.is_some()
             || p.layer.is_some()
             || !matches!(p.shape, Shape::Line { start, end }
                 if start.finite() && end.finite() && start != end
-                && (start.x == end.x || start.y == end.y))
+                && (measured || rail.is_some() || start.x == end.x || start.y == end.y))
         {
             return Err("pixel-derived face cannot claim authored pen or fill".into());
         }
@@ -874,6 +1074,54 @@ pub fn validate(
             }
         }
         let axis = (b.end - b.start).unit();
+        if b.face_source_ids
+            .iter()
+            .any(|id| id.starts_with("raster:trace:inclined-"))
+        {
+            // Normal distances transform differently from along-axis distances
+            // when integer raster dimensions round the X/Y scales unequally.
+            let v = axis.y.abs() > axis.x.abs();
+            let mut n = Point::new(-axis.y, axis.x);
+            if (if v { n.x } else { n.y }) < 0. {
+                n = n * -1.;
+            }
+            let pixel = (n.x * width / info.render_width as f64)
+                .hypot(n.y * height / info.render_height as f64);
+            let solid = b.face_source_ids[0].starts_with("raster:trace:inclined-solid:");
+            if !pixel.is_finite()
+                || pixel <= 0.
+                || !measured_axis_allowed(axis, revision)
+                || b.hatch.is_some()
+                || (b.width_pixels * pixel - b.thickness).abs() > 1e-6 * pixel
+            {
+                return Err("invalid inclination or source scale of raster faces".into());
+            }
+            for (side, id) in b.face_source_ids.iter().enumerate() {
+                if !unpaired.remove(id.as_str())
+                    || id.starts_with("raster:trace:inclined-solid:") != solid
+                {
+                    return Err("inclined face has missing or conflicting ownership".into());
+                }
+                let Shape::Line { start, end } =
+                    get(id).ok_or("missing inclined raster face")?.shape
+                else {
+                    return Err("inclined raster face is not linear".into());
+                };
+                let offset = n * (b.thickness * (side as f64 - 0.5));
+                let a = b.start + offset;
+                let z = b.end + offset;
+                let eps = pixel * 1e-5;
+                if !(start.distance(a) <= eps && end.distance(z) <= eps
+                    || start.distance(z) <= eps && end.distance(a) <= eps)
+                    || [start, end].iter().any(|p| {
+                        p.x < -eps || p.y < -eps || p.x > width + eps || p.y > height + eps
+                    })
+                {
+                    return Err("inclined band disagrees with its measured opposite faces".into());
+                }
+            }
+            continue;
+        }
         if b.start.x != b.end.x && b.start.y != b.end.y {
             return Err("raster band is not aligned to a pixel axis".into());
         }
@@ -940,22 +1188,36 @@ pub fn validate(
             }
         }
     }
+    if !unpaired.is_empty() {
+        return Err("unpaired inclined raster face".into());
+    }
+    match rails {
+        [None, None] => {}
+        [Some(a), Some(b)] if matching_rail_gap(&info.bands, [a, b]).is_some() => {}
+        _ => return Err("raster framing strokes do not share a measured gap".into()),
+    }
     support::validate(info, sources, width, height)?;
     parallel::verify(info, sources, [width, height])?;
     if !info.raster_solid_strips.is_empty()
         || !info.raster_faint_strips.is_empty()
+        || !info.raster_outline_strips.is_empty()
         || !info.raster_glazing.is_empty()
         || !info.pixel_swings.is_empty()
         || !info.raster_cased_windows.is_empty()
+        || !info.raster_survey_windows.is_empty()
+        || !info.survey_doors.is_empty()
     {
         if info.route != PdfRoute::Raster || info.analysis_revision != 1 {
             return Err("adaptive raster evidence on incompatible page".into());
         }
         solid::verify(info, sources, [width, height])?;
         faint::verify(info, sources, [width, height])?;
+        outlined::verify(info, sources, [width, height])?;
         glazing::verify(info, sources, [width, height])?;
         crate::openings::pixel_swings::verify(info, sources, [width, height])?;
         crate::openings::pixel_windows::verify(info, sources, [width, height])?;
+        crate::openings::survey_windows::verify(info, sources, [width, height])?;
+        crate::openings::survey_doors::verify(info, sources, [width, height])?;
     }
     validate_course_receipts(info, width, height)?;
     verified_face_continuations(info, sources, width, height)?;

@@ -12,9 +12,11 @@ use std::{
 mod connection_view;
 #[cfg(test)]
 mod effective_tests;
+mod host_walls;
+pub mod integration;
+pub mod material_view;
 #[cfg(test)]
 mod panel_graph_tests;
-pub mod material_view;
 pub(crate) mod placement;
 
 #[derive(Serialize)]
@@ -176,6 +178,8 @@ fn placement_projection(scan: &Scan, projection: placement::Projection) -> Value
                         revision >= 69,
                         revision >= 70,
                         revision >= 72,
+                        revision >= 81,
+                        revision >= 84,
                     )
                 })
                 .collect(),
@@ -412,6 +416,11 @@ pub fn validate(s: &Scan) -> Result<(), String> {
     crate::object_labels::validate(s)?;
     let revision =
         native_scan_revision(&s.schema_version).ok_or("unsupported native scan schema")?;
+    if let Some(hash) = &s.source_sha256
+        && (revision < 75 || !integration::valid_digest(hash))
+    {
+        return Err("invalid native source SHA-256".into());
+    }
     let selected = revision >= 2;
     if s.pages.is_empty() {
         return Err("unsupported or empty native scan".into());
@@ -471,11 +480,26 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         }
         // Reconstruct the entire network from the retained source, even if
         // all of its placement decisions have been removed from the packet.
-        let paired = if revision >= 74 && panel_layout.is_none() {
-            crate::placement::courses::Network::derive(
-                page.page_number, &page.primitives, page.width, page.height, page.pdf_input.as_ref()
+        let paired = if revision >= 76 && panel_layout.is_none() {
+            crate::placement::courses::Network::derive_current(
+                page.page_number,
+                &page.primitives,
+                page.width,
+                page.height,
+                page.pdf_input.as_ref(),
             )
-        } else { None };
+            .ok()
+        } else if revision >= 74 && panel_layout.is_none() {
+            crate::placement::courses::Network::derive(
+                page.page_number,
+                &page.primitives,
+                page.width,
+                page.height,
+                page.pdf_input.as_ref(),
+            )
+        } else {
+            None
+        };
         if let Some(network) = &paired {
             network.validate(page)?;
         } else if crate::placement::courses::claims(page) {
@@ -529,10 +553,130 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         {
             return Err("visible gray strips require native scan v69".into());
         }
-        if revision < 71 && page.finish_visibility.as_ref().is_some_and(|v| !v.visible_panels.is_empty()) {
+        if revision < 71
+            && page
+                .finish_visibility
+                .as_ref()
+                .is_some_and(|v| !v.visible_panels.is_empty())
+        {
             return Err("visible wall sections require native scan v71".into());
         }
-        crate::placement::recovery::rewind_version(&mut pre_continuations, revision >= 71 && !specialized, revision >= 72)?;
+        if revision < 75
+            && page
+                .pdf_input
+                .as_ref()
+                .is_some_and(|i| !i.raster_outline_strips.is_empty())
+        {
+            return Err("raster outline evidence requires native scan v75".into());
+        }
+        if revision < 75
+            && page.finish_visibility.as_ref().is_some_and(|v| {
+                !v.visible_core_ids.is_empty()
+                    || !v.inset_core_ids.is_empty()
+                    || !v.compound_sections.is_empty()
+            })
+        {
+            return Err("visible cores require native scan v75".into());
+        }
+        if revision < 84
+            && page
+                .finish_visibility
+                .as_ref()
+                .is_some_and(|v| !v.profile_symbol_ids.is_empty() || !v.profile_fill_ids.is_empty())
+        {
+            return Err("visible profile symbols require native scan v84".into());
+        }
+        if revision < 82
+            && page
+                .finish_visibility
+                .as_ref()
+                .is_some_and(|v| !v.profile_sections.is_empty())
+        {
+            return Err("framed profile sections require native scan v82".into());
+        }
+        if page.finish_visibility.as_ref().is_some_and(|v| {
+            v.profile_junctions.is_some() != (revision >= 83 && !v.profile_sections.is_empty())
+        }) {
+            return Err(
+                "profile junction inventory disagrees with the native scan revision".into(),
+            );
+        }
+        if revision < 77
+            && (page
+                .finish_visibility
+                .as_ref()
+                .is_some_and(|v| !v.unmasked_partition_ids.is_empty())
+                || page.pdf_input.as_ref().is_some_and(|info| {
+                    info.raster_source_ids.iter().any(|id| {
+                        id.starts_with("raster:trace:oblique:")
+                            || id.starts_with("raster:trace:outline:")
+                            || id.starts_with("raster:trace:stock:")
+                    })
+                }))
+        {
+            return Err("partition visibility and raster traces require native scan v77".into());
+        }
+        if revision < 78
+            && (page.finish_visibility.as_ref().is_some_and(|v| {
+                !v.partition_cuts.is_empty()
+                    || !v.layered_partition_cuts.is_empty()
+                    || !v.layer_pen_widths.is_empty()
+            }) || page.pdf_input.as_ref().is_some_and(|info| {
+                info.raster_source_ids
+                    .iter()
+                    .any(|id| id.starts_with("raster:trace:tilted-outline:"))
+            }))
+        {
+            return Err("partition cuts and tilted outline traces require native scan v78".into());
+        }
+        if revision < 79
+            && page.pdf_input.as_ref().is_some_and(|p| {
+                p.raster_source_ids
+                    .iter()
+                    .any(|id| id.starts_with("raster:trace:inclined-"))
+            })
+        {
+            return Err("measured inclined raster faces require native scan v79".into());
+        }
+        if (revision < 80 || specialized)
+            && page.pdf_input.as_ref().is_some_and(|i| {
+                !i.raster_survey_windows.is_empty()
+                    || !i.survey_doors.is_empty()
+                    || i.raster_source_ids
+                        .iter()
+                        .any(|id| id.starts_with("raster:trace:return:"))
+            })
+        {
+            return Err("surveyed aperture evidence requires native scan v80".into());
+        }
+        crate::openings::survey_doors::rewind(
+            &mut pre_continuations,
+            revision >= 80 && !specialized,
+        )?;
+        crate::openings::survey_windows::rewind(
+            &mut pre_continuations,
+            revision >= 80 && !specialized,
+        )?;
+        crate::openings::outlined::rewind_version(
+            &mut pre_continuations,
+            revision >= 76 && !specialized,
+            revision,
+        )?;
+        crate::placement::erased_fill::rewind(
+            &mut pre_continuations,
+            revision >= 78 && !specialized,
+        )?;
+        crate::placement::sections::rewind_layers(
+            &mut pre_continuations,
+            revision >= 77 && !specialized,
+            revision,
+        )?;
+        crate::placement::sections::rewind(&mut pre_continuations, revision >= 75 && !specialized)?;
+        crate::placement::recovery::rewind_version(
+            &mut pre_continuations,
+            revision >= 71 && !specialized,
+            revision,
+        )?;
         crate::openings::pixel_windows::rewind(&mut pre_continuations, revision >= 69)?;
         crate::openings::pixel_swings::rewind(&mut pre_continuations, revision >= 69)?;
         crate::placement::axis_resolution::rewind(&mut pre_continuations, revision >= 69)?;
@@ -787,9 +931,11 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                             | crate::placement::WallReason::SourceBoundedExteriorLining
                     )
                 }));
-        let replay_late_selection = !specialized && (structural_decisions
-            || replay_vector_selection
-            || (contextual_schema && crate::placement::has_bounded_wall_context(physical_page)));
+        let replay_late_selection = !specialized
+            && (structural_decisions
+                || replay_vector_selection
+                || (contextual_schema
+                    && crate::placement::has_bounded_wall_context(physical_page)));
         let mut evidence = if pane_schema {
             let observed = crate::windows::retained_window_observations(&before_piers)?;
             if !replay_late_selection {
@@ -853,14 +999,41 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 _ => 1,
             };
             if info.analysis_revision != expected_analysis
-                || (revision < 72 && info.mask_quarter_turns != 0) {
+                || (revision < 72 && info.mask_quarter_turns != 0)
+            {
                 return Err("raster evidence revision disagrees with scan schema".into());
             }
             if !bounded_raster_schema && !info.raster_course_receipts.is_empty() {
                 return Err("bounded raster courses require scan v37 or newer".into());
             }
             crate::input::raster::charge_evidence(&mut remaining, p.page_number, info)?;
-            crate::input::raster::validate(info, &p.primitives, p.width, p.height)?;
+            crate::input::raster::validate_for_revision(
+                info,
+                &p.primitives,
+                p.width,
+                p.height,
+                revision,
+            )?;
+            if revision >= 80
+                && (info
+                    .raster_source_ids
+                    .iter()
+                    .any(|id| id.starts_with("raster:trace:return:"))
+                    || page.placement_decisions.iter().flatten().any(|d| {
+                        matches!(
+                            d.reason,
+                            crate::placement::WallReason::SourceBoundedRasterRim
+                                | crate::placement::WallReason::SourceBoundedRasterPerimeter
+                        )
+                    }))
+            {
+                crate::input::raster::validate_upright_support(
+                    info,
+                    &p.primitives,
+                    p.width,
+                    p.height,
+                )?;
+            }
         } else if p.primitives.iter().any(|p| p.id.starts_with("raster:"))
             || p.walls.iter().any(crate::placement::raster::is_raster)
         {
@@ -1249,7 +1422,10 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 || !e.opening_ids.iter().all(|id| {
                     o.get(id).is_some_and(|opening| {
                         !selected
-                            || matches!(opening.evidence, OpeningEvidence::WallGapSwing | OpeningEvidence::PairedWallGap)
+                            || matches!(
+                                opening.evidence,
+                                OpeningEvidence::WallGapSwing | OpeningEvidence::PairedWallGap
+                            )
                             || opening.host_wall_ids.iter().any(|h| e.wall_ids.contains(h))
                     })
                 })
@@ -1446,7 +1622,7 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         }
         // The reverse passes restore walls and openings, retaining the same
         // primitive inventory. Reuse the checked source index for integrity.
-        crate::integrity::check_with_sources(physical_page, &primitives_by_id)?;
+        crate::integrity::check_with_sources(physical_page, &primitives_by_id, revision)?;
         drop(primitives_by_id);
         drop(observed);
         validation_stage.next("validate_placement_and_enclosures_replay");
@@ -1580,7 +1756,7 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 },
             )?;
         }
-        // Late recovery does not change calibration or the recorded connection pass.
+        // Only a replayed final layer network can supersede the earlier graph.
         let p = physical_page;
         if revision >= 12 {
             let saved = p
@@ -1588,6 +1764,12 @@ pub fn validate(s: &Scan) -> Result<(), String> {
                 .as_ref()
                 .ok_or("missing exterior connection pass")?;
             let measured = match revision {
+                80.. if !specialized && crate::placement::connections::v78::applicable(page) => {
+                    crate::placement::connections::v78::build_v80(page)?
+                }
+                78.. if !specialized && crate::placement::connections::v78::applicable(page) => {
+                    crate::placement::connections::v78::build(page)?
+                }
                 29..=33 => crate::placement::connections::build_scan_v33(physical_page)?,
                 34 => crate::placement::connections::build_scan_v34(physical_page)?,
                 35.. => {
@@ -1645,8 +1827,9 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         }
         match p.scale_source.as_deref() {
             Some("AgreeingFiniteDimensions") => {
-                let (k, source) = crate::calibration::dimensions(&p.primitives, &p.semantics)
-                    .ok_or("page calibration has no independent corroboration")?;
+                let (k, source) =
+                    crate::calibration::for_scan_revision(&p.primitives, &p.semantics, revision)
+                        .ok_or("page calibration has no independent corroboration")?;
                 if source != p.calibration_source_ids
                     || (k - p.units_to_millimeters.unwrap_or(0.)).abs() > k * 1e-10
                 {

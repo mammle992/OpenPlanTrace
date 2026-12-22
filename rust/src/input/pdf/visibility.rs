@@ -3,6 +3,7 @@
 //! stay independent of fill evidence. Complex occluders may withhold a receipt
 //! anywhere in their bounds. This is source evidence, not raster compositing.
 use super::{Graphics, Object, Point, Rect, Subpath, material, numbers, strokes::Device};
+use crate::finish_visibility::transverse;
 
 const GRID: usize = 32;
 const BUDGET: usize = 4_000_000;
@@ -17,19 +18,40 @@ pub(super) enum NativeInk {
 impl NativeInk {
     /// An outline can preserve contrast without qualifying as a wall fill.
     pub(super) fn panel_outline(self) -> bool {
-        self.dark_tint() || self.process_dark() || match self {
-            Self::Rgb(channels) => channels.map(f64::from_bits).iter().all(|v| *v <= 0.35),
-            Self::Gray([g]) => f64::from_bits(g) <= 0.35,
-            _ => false,
-        }
+        self.dark_tint()
+            || self.process_dark()
+            || match self {
+                Self::Rgb(channels) => channels.map(f64::from_bits).iter().all(|v| *v <= 0.35),
+                Self::Gray([g]) => f64::from_bits(g) <= 0.35,
+                _ => false,
+            }
     }
     // Device CMYK is a contrast hint for independently supported sections.
     // Keep calibrated inks and the earlier neutral-stock rules separate.
     pub(super) fn process_dark(self) -> bool {
-        let Self::Cmyk(channels) = self else { return false };
-        let [c,m,y,k] = channels.map(f64::from_bits);
-        let [r,g,b] = [c,m,y].map(|v| (1.-v)*(1.-k));
-        r.max(g).max(b) <= 0.45 && 0.2126*r + 0.7152*g + 0.0722*b <= 0.20
+        let Self::Cmyk(channels) = self else {
+            return false;
+        };
+        let [c, m, y, k] = channels.map(f64::from_bits);
+        let [r, g, b] = [c, m, y].map(|v| (1. - v) * (1. - k));
+        r.max(g).max(b) <= 0.45 && 0.2126 * r + 0.7152 * g + 0.0722 * b <= 0.20
+    }
+    /// Require contrast in each channel and a separate, darker native contour.
+    pub(super) fn compound_contrast(self) -> bool {
+        match self {
+            Self::Cmyk(channels) => {
+                let [c, m, y, k] = channels.map(f64::from_bits);
+                [c, m, y].iter().all(|v| (1. - v) * (1. - k) <= 0.35)
+            }
+            _ => self.panel_outline(),
+        }
+    }
+    pub(super) fn saturated(self) -> bool {
+        let Self::Rgb(channels) = self else {
+            return false;
+        };
+        let [r, g, b] = channels.map(f64::from_bits);
+        r.max(g).max(b) - r.min(g).min(b) >= 0.5 && 0.2126 * r + 0.7152 * g + 0.0722 * b <= 0.55
     }
     pub(super) fn dark_tint(self) -> bool {
         if let Self::Rgb(rgb) = self {
@@ -126,17 +148,6 @@ impl RectangularFills {
             },
         );
     }
-}
-
-fn transverse(first: &[Point; 4], second: &[Point; 4]) -> bool {
-    fn long_axis(corners: &[Point; 4]) -> Option<Point> {
-        let (a, b) = (corners[1] - corners[0], corners[3] - corners[0]);
-        let (long, short) = if a.norm() >= b.norm() { (a, b) } else { (b, a) };
-        (long.norm() >= 3.0 * short.norm()).then(|| long.unit())
-    }
-    long_axis(first)
-        .zip(long_axis(second))
-        .is_some_and(|(a, b)| a.dot(b).abs() <= 0.15)
 }
 
 struct Fill<T> {

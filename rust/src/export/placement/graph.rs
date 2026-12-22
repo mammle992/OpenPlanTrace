@@ -47,6 +47,7 @@ pub(super) fn selected(
                 && matches!(
                     d.reason,
                     WallReason::ConnectedRasterMaterialFaces
+                        | WallReason::SourceBoundedRasterRim
                         | WallReason::SourceBoundedRasterPartition
                         | WallReason::SourceBoundedRasterCompanion
                         | WallReason::SourceBoundedRasterOffsetPair

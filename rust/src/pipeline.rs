@@ -37,11 +37,21 @@ pub fn scan_file_with_profiles_on_page(
     selected: Option<u32>,
 ) -> Result<Scan, String> {
     let _profile = stage_profile::scope("scan_pipeline");
-    let doc = input::load_selected(path, selected)?;
+    use sha2::{Digest, Sha256};
+    let mut digest = None;
+    let doc = input::load_selected_inspect(path, selected, |bytes| {
+        digest = Some(
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        );
+    })?;
     let pdf = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
     let mut scan = scan_document_with_layers(doc, opts, scale, pdf, rules)?;
+    scan.source_sha256 = digest;
     let _stage = stage_profile::scope("object_label_profiles");
     crate::object_labels::apply(&mut scan, if pdf { "PDF" } else { "DXF" }, profiles)?;
     Ok(scan)
@@ -393,6 +403,7 @@ pub fn scan_document_with_layers(
         cache: HashMap::new(),
     };
     let mut scan = Scan {
+        source_sha256: None,
         visual_classification: None,
         schema_version: crate::model::CURRENT_NATIVE_SCAN.into(),
         object_label_profile: None,
@@ -452,16 +463,25 @@ pub fn scan_document_with_layers(
             page.height,
             page.pdf_input.as_ref(),
         ) {
-            scan.pages
-                .push(scan_panel_layout(page, layout, units, scale_source)?);
+            let scanned = scan_panel_layout(page, layout, units, scale_source)?;
+            stage_profile::route(&scanned, "precast", Some("precast_selected"));
+            scan.pages.push(scanned);
             continue;
         }
         stage.next("paired_face_network");
-        let network = crate::placement::courses::Network::derive(
-            page.number, &page.primitives, page.width, page.height, page.pdf_input.as_ref(),
+        let network = crate::placement::courses::Network::derive_current(
+            page.number,
+            &page.primitives,
+            page.width,
+            page.height,
+            page.pdf_input.as_ref(),
         );
+        let network_reason = network.as_ref().err().copied();
+        let network = network.ok();
         let mut paired_selection = None;
-        let (mut walls, withheld_walls, openings, graph, room_annotations) = if let Some(n) = network {
+        let (mut walls, withheld_walls, openings, graph, room_annotations) = if let Some(n) =
+            network
+        {
             paired_selection = Some((n.decisions, n.incidence));
             (n.walls, vec![], n.openings, n.graph, n.annotations)
         } else {
@@ -519,29 +539,36 @@ pub fn scan_document_with_layers(
             &withheld_walls,
             &Options::default(),
         )?;
-        let (paired_decisions, room_connections) = if let Some((decisions, incidence)) = paired_selection {
-            (Some(decisions), incidence)
-        } else {
-            stage.next("room_door_incidence");
-            let room_connections: Vec<_> = openings
-                .iter()
-                .filter(|p| p.kind == OpeningKind::Door)
-                .map(|p| Connection {
-                    opening_id: p.id.clone(),
-                    room_ids: graph
-                        .rooms
-                        .iter()
-                        .filter(|r| belongs(p, r, opts.snap_tolerance))
-                        .map(|r| r.id.clone())
-                        .collect(),
-                })
-                .collect();
-            // Re-paired source ink is placed through its measured graph. The existing
-            // room topology and opening hosts retain their original interpretation.
-            stage.next("stroke_wall_recovery");
-            crate::placement::stroked::recover(&page, &mut walls, &openings, &withheld_walls, opts)?;
-            (None, room_connections)
-        };
+        let (paired_decisions, room_connections) =
+            if let Some((decisions, incidence)) = paired_selection {
+                (Some(decisions), incidence)
+            } else {
+                stage.next("room_door_incidence");
+                let room_connections: Vec<_> = openings
+                    .iter()
+                    .filter(|p| p.kind == OpeningKind::Door)
+                    .map(|p| Connection {
+                        opening_id: p.id.clone(),
+                        room_ids: graph
+                            .rooms
+                            .iter()
+                            .filter(|r| belongs(p, r, opts.snap_tolerance))
+                            .map(|r| r.id.clone())
+                            .collect(),
+                    })
+                    .collect();
+                // Re-paired source ink is placed through its measured graph. The existing
+                // room topology and opening hosts retain their original interpretation.
+                stage.next("stroke_wall_recovery");
+                crate::placement::stroked::recover(
+                    &page,
+                    &mut walls,
+                    &openings,
+                    &withheld_walls,
+                    opts,
+                )?;
+                (None, room_connections)
+            };
         stage.next("raster_wall_observation");
         page.primitives.extend(raster_sources);
         crate::placement::raster::observe(&page, &mut walls, opts);
@@ -566,6 +593,11 @@ pub fn scan_document_with_layers(
         stage.next("calibration_and_page_record");
         let mut calibration_source_ids = Vec::new();
         if units.is_none() && pdf {
+            crate::calibration::bind_native_dimensions(
+                page.number,
+                &page.primitives,
+                &mut semantics.dimensions,
+            );
             if let Some((k, source_ids)) =
                 crate::calibration::dimensions(&page.primitives, &semantics)
             {
@@ -578,6 +610,14 @@ pub fn scan_document_with_layers(
                     .push("Printed scale lacks unambiguous finite dimension corroboration.".into());
             }
         }
+        crate::calibration::check_override(
+            &page,
+            &semantics,
+            units,
+            scale.is_some(),
+            &mut warnings,
+            &walls,
+        )?;
         if units.is_none() {
             warnings.push("Model calibration unknown; geometry remains in drawing units.".into());
         }
@@ -680,9 +720,12 @@ pub fn scan_document_with_layers(
         };
         if let Some(decisions) = paired_decisions {
             scanned.placement_decisions = Some(decisions);
-            scanned.finish_visibility = Some(crate::finish_visibility::FinishVisibility::unavailable());
+            scanned.finish_visibility =
+                Some(crate::finish_visibility::FinishVisibility::unavailable());
             scanned.exterior_enclosures = Some(crate::placement::enclosures::build(&scanned));
-            scanned.exterior_connections = Some(crate::placement::connections::build_paired_runs(&scanned)?);
+            scanned.exterior_connections =
+                Some(crate::placement::connections::build_paired_runs(&scanned)?);
+            stage_profile::route(&scanned, "paired_faces", None);
             scan.pages.push(scanned);
             continue;
         }
@@ -690,15 +733,21 @@ pub fn scan_document_with_layers(
         crate::openings::refine_physical_jambs(&mut scanned)?;
         stage.next("placement_base_selection");
         let mut decisions = crate::placement::select_preview19(&scanned)?;
+        if let Some(history) = &mut page.finish_history {
+            history.measure_compound(&scanned);
+            history.measure_profiles(&scanned);
+        }
         stage.next("finish_evidence_requests");
         crate::placement::certify_visible_finishes(
             &mut scanned,
             &mut decisions,
-            |number, requirements, optional| {
+            |number, requirements, optional, layered| {
                 stage.next("finish_visibility_replay");
                 let visibility = page.finish_history.map_or_else(
                     crate::finish_visibility::FinishVisibility::unavailable,
-                    |history| history.certify_with_optional(number, requirements, optional),
+                    |history| {
+                        history.certify_for_placement(number, requirements, optional, layered)
+                    },
                 );
                 stage.next("finish_material_selection");
                 visibility
@@ -749,7 +798,7 @@ pub fn scan_document_with_layers(
         stage.next("raster_supported_returns");
         crate::placement::raster::supported::select(&scanned, &mut decisions, true);
         crate::placement::raster::anchored::select(&scanned, &mut decisions, true);
-        crate::placement::shelving::demote(&scanned, &mut decisions);
+        crate::placement::finalize_local(&scanned, &mut decisions, CURRENT_REVISION);
         scanned.placement_decisions = Some(decisions);
         stage.next("exterior_enclosures");
         scanned.exterior_enclosures = Some(crate::placement::enclosures::build(&scanned));
@@ -920,6 +969,28 @@ pub fn scan_document_with_layers(
         crate::openings::pixel_windows::append(&mut scanned)?;
         stage.next("source_supported_wall_recovery");
         crate::placement::recovery::append(&mut scanned)?;
+        stage.next("verified_sections");
+        crate::placement::sections::append(&mut scanned)?;
+        crate::placement::erased_fill::append(&mut scanned)?;
+        stage.next("reviewable_aperture_observations");
+        crate::openings::outlined::append(&mut scanned)?;
+        // The survey proves solid spans before interpreting the symbols in
+        // their gaps. Keep this order identical to the reverse replay below.
+        if scanned
+            .pdf_input
+            .as_ref()
+            .is_some_and(|i| !i.raster_survey_windows.is_empty() || !i.survey_doors.is_empty())
+        {
+            stage.next("surveyed_apertures");
+            crate::openings::survey_windows::append(&mut scanned)?;
+            crate::openings::survey_doors::append(&mut scanned)?;
+        }
+        if crate::placement::connections::v78::applicable(&scanned) {
+            stage.next("placed_layer_connections");
+            scanned.exterior_connections =
+                Some(crate::placement::connections::v78::build_v80(&scanned)?);
+        }
+        stage_profile::route(&scanned, "general", network_reason);
         scan.pages.push(scanned);
     }
     Ok(scan)
@@ -943,6 +1014,14 @@ fn scan_panel_layout(
     let mut warnings = vec![
         "Precast panel layout: placement includes only supported finite panel bodies. Detached details and sheet annotations remain source evidence.".into(),
     ];
+    crate::calibration::check_override(
+        &page,
+        &semantics,
+        units_to_millimeters,
+        scale_source.as_deref() == Some("ExplicitOverride"),
+        &mut warnings,
+        &layout.walls,
+    )?;
     if units_to_millimeters.is_none() {
         warnings.push("No whole-sheet calibration for this multi-scale layout; geometry remains in drawing units.".into());
     }

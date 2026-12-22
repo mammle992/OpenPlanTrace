@@ -353,11 +353,22 @@ fn offset_pair(
         .then_some(above)
 }
 
+#[cfg(test)]
 fn measure(
     page: &PageScan,
     result: &Value,
     barriers: &[Value],
     dimension_scale: bool,
+) -> Option<Vec<Value>> {
+    measure_versioned(page, result, barriers, dimension_scale, false)
+}
+
+fn measure_versioned(
+    page: &PageScan,
+    result: &Value,
+    barriers: &[Value],
+    dimension_scale: bool,
+    marked: bool,
 ) -> Option<Vec<Value>> {
     if page.room_annotations.len() < 3 {
         return None;
@@ -522,7 +533,20 @@ fn measure(
         return None;
     }
     let mut records: Vec<_> = entries.into_iter().map(|(_, e)| e).collect();
-    if scale_ids.len() > 128 || records.len().checked_mul(scale_ids.len())? > 100_000 {
+    // Native ticks add up to two source IDs per measured dimension. A
+    // longer, verified page proof must not discard all measured floors.
+    // Keep both the repetition budget and a byte cap for extended proofs.
+    if scale_ids.len() > 128
+        && (!marked
+            || scale_ids.len() > 512
+            || scale_ids
+                .iter()
+                .map(|id| id.len())
+                .sum::<usize>()
+                .checked_mul(records.len())?
+                > 4_000_000)
+        || records.len().checked_mul(scale_ids.len())? > 100_000
+    {
         return None;
     }
     for entry in &mut records {
@@ -536,13 +560,19 @@ fn measure(
     Some(records)
 }
 
-pub(super) fn attach(
+#[cfg(test)]
+fn attach(page: &PageScan, result: &mut Value, barriers: &[Value], dimension_scale: bool) {
+    attach_versioned(page, result, barriers, dimension_scale, false);
+}
+
+pub(super) fn attach_versioned(
     page: &PageScan,
     result: &mut Value,
     barriers: &[Value],
     dimension_scale: bool,
+    marked: bool,
 ) {
-    if let Some(records) = measure(page, result, barriers, dimension_scale) {
+    if let Some(records) = measure_versioned(page, result, barriers, dimension_scale, marked) {
         let linked: HashMap<_, _> = records
             .iter()
             .filter_map(|r| Some((r["roomId"].as_str()?, r)))
@@ -809,6 +839,17 @@ mod tests {
                 "mode {mode}"
             );
         }
+    }
+    #[test]
+    fn extended_tick_proof_preserves_floor_areas_with_a_total_budget() {
+        let (mut page, rooms, parts) = fixture();
+        page.calibration_source_ids = (0..164).map(|n| format!("tick-{n}")).collect();
+        assert!(measure_versioned(&page, &rooms, &parts, true, false).is_none());
+        let records = measure_versioned(&page, &rooms, &parts, true, true).unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0]["scaleSourceIds"].as_array().unwrap().len(), 164);
+        page.calibration_source_ids = (0..513).map(|n| format!("tick-{n}")).collect();
+        assert!(measure_versioned(&page, &rooms, &parts, true, true).is_none());
     }
     #[test]
     fn floor_area_never_replaces_a_wall_axis_or_creates_a_room() {

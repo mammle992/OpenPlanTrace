@@ -20,11 +20,15 @@ const MAX_WORK: usize = 4_000_000;
 // Tolerance in material widths for endpoints rounded independently in a PDF.
 const EPS: f64 = 0.0001;
 
-fn masonry(p: &Primitive) -> bool {
-    let Some(name) = p.layer.as_deref().filter(|s| s.len() <= 128) else {
-        return false;
-    };
+pub(super) fn masonry(p: &Primitive) -> bool {
     if p.layer_category_override.is_some() && p.layer_kind() != LayerKind::Wall {
+        return false;
+    }
+    p.layer.as_deref().is_some_and(masonry_layer)
+}
+
+pub(crate) fn masonry_layer(name: &str) -> bool {
+    if name.len() > 128 {
         return false;
     }
     let (mut wall, mut material) = (false, false);

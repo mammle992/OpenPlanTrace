@@ -12,11 +12,15 @@ pub(crate) mod exterior_swing;
 mod inter_window_pier;
 pub(crate) mod pixel_swings;
 pub(crate) mod pixel_windows;
+pub(crate) mod survey_doors;
+pub(crate) mod survey_patch;
+pub(crate) mod survey_windows;
 pub(crate) use exterior_frame::{
     append as append_exterior_window_frames, validate as validate_exterior_window_frames,
 };
 pub(crate) mod layered_swing;
 pub(crate) mod layerless_overhead;
+pub(crate) mod outlined;
 pub(crate) mod overhead_frame;
 pub mod physical_jambs;
 mod physical_view;
@@ -110,8 +114,13 @@ pub(crate) fn validate_swing_sources(
     // A measured two-jamb gap can have an ambiguous swing or a
     // non-swinging symbol. The paired network replays its full symbol proof.
     if o.evidence == OpeningEvidence::PairedWallGap && o.operation != "Hinged" {
-        return o.swing_observations.is_empty() && o.hinge.is_none()
-            && o.physical_jambs.is_none() && o.requires_review;
+        return o.swing_observations.is_empty()
+            && o.hinge.is_none()
+            && o.physical_jambs.is_none()
+            && o.requires_review;
+    }
+    if outlined::tagged(o) {
+        return outlined::valid(o, sources);
     }
     if o.evidence == OpeningEvidence::CappedBypassDoor {
         return o.kind == OpeningKind::Door

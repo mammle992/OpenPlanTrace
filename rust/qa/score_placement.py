@@ -975,6 +975,16 @@ def _section_masks(ink):
             yield key, *point(shape["min"]), *point(shape["max"])
 
 
+_SECTION_PROOFS = {
+    "measured-section:": ("source_bounded_wall_section", None),
+    "sparse-body:": ("sparse_wall_section", "FilledBody"),
+    "overprinted-core:": ("overprinted_core", "FilledBody"),
+    "verified-body:": ("verified_wall_section", "FilledBody"),
+    "outlined-raster:": ("outlined_raster_section", "ParallelFaces"),
+    "compound-body:": ("compound_wall_section", "ParallelFaces"),
+}
+
+
 def _section_link(links, nodes, walls, incidence, degree, ink, raw, masks):
     """Verify an actual body-to-face contact or two returns on the same closed path."""
     first = links[0]
@@ -990,11 +1000,27 @@ def _section_link(links, nodes, walls, incidence, degree, ink, raw, masks):
                    or e["endNodeId"] != first["endNodeId"] for e in links)):
         return False
     a, b = (walls[k] for k in owners)
-    if any(not k.startswith("measured-section:") or w["decision"]["status"] != "Ready"
-           or w["decision"]["reason"] != "source_bounded_wall_section"
-           or w.get("curve") or w["thickness"] <= 0 or w.get("openingIntervals")
-           for k,w in zip(owners,(a,b))):
-        return False
+    legacy = all(k.startswith("measured-section:") for k in owners)
+    for k,w in zip(owners,(a,b)):
+        reason, body = _SECTION_PROOFS.get(k.partition(":")[0]+":", (None,None))
+        d = w["decision"]
+        if k.startswith("verified-body:") and w["body"] == "ParallelFaces":
+            ids = w["sourceIds"]
+            if len(ids) != 2 or ids[0] == ids[1]:
+                return False
+            pens = [ink[s].get("strokeWidth") or 0. for s in ids]
+            if not (isfinite(pens[0]) and pens[0] > 0. and pens[0] == pens[1]):
+                return False
+            body = "ParallelFaces"
+        if (not reason or d["status"] != "Ready" or d["reason"] != reason
+                or (body and w["body"] != body)
+                or (k.startswith("compound-body:") and len(set(w["sourceIds"])) < 2)
+                or (corner and not legacy and len(w["sourceIds"]) != 1)
+                or w.get("curve") or w["thickness"] <= 0 or w.get("openingIntervals")
+                or d.get("openingIds") or d.get("placementExtent")):
+            return False
+    precision = EPS if legacy else 64. * 2.**-52 * max(
+        1., *(abs(z) for w in (a,b) for q in pair(w["centerLine"]) for z in q))
     hub = first["endNodeId"]
     h = point(nodes[hub]["position"])
     wa, wb = a["thickness"]/2, b["thickness"]/2
@@ -1004,10 +1030,10 @@ def _section_link(links, nodes, walls, incidence, degree, ink, raw, masks):
         p = point(nodes[tip]["position"])
         near, far = sorted(pair(walls[owners[i]]["centerLine"]), key=lambda q:dist(p,q))
         axis = _unit(far,near)
-        tolerance = EPS
-        if not corner and all(k.startswith("pdf:") and ":path:" in k for k in sources):
+        tolerance = precision
+        if legacy and not corner and all(k.startswith("pdf:") and ":path:" in k for k in sources):
             tolerance = max(EPS,min(2.**-22*max(map(abs,h)),2.5e-5*min(wa,wb)))
-        if (degree[tip] != 2 or incidence[tip] != {owners[i]} or dist(p,near)>EPS
+        if (degree[tip] != 2 or incidence[tip] != {owners[i]} or dist(p,near)>precision
                 or abs(cross(axis,subtract(h,p)))>EPS
                 or dist(_scaled(p,axis,(wb,wa)[i]),h)>tolerance):
             return False
@@ -3347,6 +3373,8 @@ def selected_graph(page, *, measured=True, raw=None):
     splayed,outlined=defaultdict(list),defaultdict(list)
     sections = defaultdict(list)
     for link in lining:
+        # An overprinted core can also be a host in the independent lining
+        # pass. Only the original measured-section family is exclusive here.
         if (":section-" in (link.get("connectionId") or "")
                 or any(w.startswith("measured-section:") for w in link.get("materialWallIds",()))):
             sections[link["connectionId"]].append(link)

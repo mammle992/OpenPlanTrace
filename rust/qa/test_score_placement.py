@@ -394,6 +394,54 @@ class PanelJointChecks(unittest.TestCase):
 
 
 class SectionContactChecks(unittest.TestCase):
+    def test_recovered_tee_retains_exact_receipt_and_opening_veto(self):
+        from score_placement import _section_link
+        for prefix,reason in [
+                ("sparse-body", "sparse_wall_section"),
+                ("overprinted-core", "overprinted_core"),
+                ("verified-body", "verified_wall_section"),
+                ("outlined-raster", "outlined_raster_section"),
+                ("compound-body", "compound_wall_section")]:
+            stem, host = prefix+":p1:1", "measured-section:p1:2"
+            src = "pdf:p1:path:3:subpath:1"
+            walls = {k:dict(body="FilledBody",thickness=4.,sourceIds=[src],
+                           decision=dict(status="Ready", reason=r),
+                           centerLine=dict(start=a,end=b))
+                     for k,r,a,b in [(stem,reason,(0.,-20.),(0.,-2.)),
+                                     (host,"source_bounded_wall_section",(-30.,0.),(30.,0.))]}
+            if prefix in ("outlined-raster", "compound-body"):
+                walls[stem]["body"] = "ParallelFaces"
+            link = dict(materialWallIds=[stem,host], sourceIds=[src],connectionId="p1:section-through:1",
+                        contributesWallMaterial=False,openingIds=[],wallIds=[],startNodeId="t",endNodeId="h")
+            nodes = dict(t=dict(position=(0.,-2.)),h=dict(position=(0.,0.)))
+            raw = dict(pageNumber=1,openings=[])
+            ink = {src:{}, "second":{}}
+            def check():
+                return _section_link([link],nodes,walls,dict(t={stem},h={host}),dict(t=2,h=3),
+                                     ink,raw,[])
+            if prefix == "compound-body":
+                self.assertFalse(check())
+                walls[stem]["sourceIds"].append("second")
+                link["sourceIds"].append("second")
+            if prefix == "verified-body":
+                self.assertTrue(check())
+                walls[stem]["body"] = "ParallelFaces"
+                self.assertFalse(check())
+                walls[stem]["sourceIds"].append("second")
+                link["sourceIds"].append("second")
+                ink[src]["strokeWidth"] = .5
+                self.assertFalse(check())
+                ink["second"]["strokeWidth"] = .5
+            self.assertTrue(check())
+            raw["openings"].append(dict(start=(-3.,-1.),end=(3.,-1.)))
+            self.assertFalse(check())
+            raw["openings"].clear()
+            nodes["t"]["position"] = walls[stem]["centerLine"]["end"] = (0.,-2.0000001)
+            self.assertFalse(check())
+            nodes["t"]["position"] = walls[stem]["centerLine"]["end"] = (0.,-2.)
+            walls[stem]["decision"]["reason"] = "source_bounded_wall_section"
+            self.assertFalse(check())
+
     def test_section_links_need_complete_support_and_clear_openings(self):
         from score_placement import _section_link, _section_masks
         for corner in (True, False):

@@ -1,6 +1,43 @@
 //! Finite straight PDF clipping rings. Keep the polygon's actual visible intervals.
 use super::{Point, Rect};
 
+/// A PDF crop and a transformed drawing can round the very same edge
+/// differently. Only trim an outermost face of a simple orthogonal fill.
+/// No vertex station may merge, and no edge can disappear or reverse.
+pub(super) fn trim_profile(ps: &[Point], g: &super::Graphics) -> Option<Vec<Point>> {
+    if !g.clip_planes.is_empty() || !g.concave_clips.is_empty() || !(8..=64).contains(&ps.len()) {
+        return None;
+    }
+    let r = g.clip?;
+    let bounds = Rect::points(ps)?;
+    Ring::simple(ps, bounds)?;
+    let mut points = Vec::with_capacity(ps.len());
+    for &p in ps {
+        let q = Point::new(p.x.clamp(r.l, r.r), p.y.clamp(r.t, r.b));
+        // At most one rounding unit of a three-decimal PDF coordinate,
+        // and at most a hundredth of a percent of the shorter dimension.
+        let epsilon = 0.001_f64.min((bounds.r - bounds.l).min(bounds.b - bounds.t) * 0.0001);
+        if p.distance(q) > epsilon
+            || (p.x != q.x
+                && ps
+                    .iter()
+                    .any(|v| v.x != p.x && (v.x - q.x) * (p.x - q.x) >= 0.))
+            || (p.y != q.y
+                && ps
+                    .iter()
+                    .any(|v| v.y != p.y && (v.y - q.y) * (p.y - q.y) >= 0.))
+        {
+            return None;
+        }
+        points.push(q);
+    }
+    if pairs(ps).any(|(a, b)| a.x != b.x && a.y != b.y) {
+        return None;
+    }
+    Ring::simple(&points, Rect::points(&points)?)?;
+    Some(points)
+}
+
 #[derive(Debug)]
 pub(super) struct Ring {
     points: Vec<Point>,

@@ -59,6 +59,15 @@ pub fn load(path: &Path) -> Result<Document, String> {
 }
 
 pub(crate) fn load_selected(path: &Path, page: Option<u32>) -> Result<Document, String> {
+    load_selected_inspect(path, page, |_| {})
+}
+
+/// Observe the bounded bytes once, before handing their allocation to the decoder.
+pub(crate) fn load_selected_inspect(
+    path: &Path,
+    page: Option<u32>,
+    inspect: impl FnOnce(&[u8]),
+) -> Result<Document, String> {
     let stage = crate::stage_profile::scope("read_input_file");
     let format = DrawingFormat::of(path).ok_or("Unsupported input format; use PDF or ASCII DXF")?;
     let file = File::open(path).map_err(|e| format!("Could not open drawing: {e}"))?;
@@ -69,6 +78,7 @@ pub(crate) fn load_selected(path: &Path, page: Option<u32>) -> Result<Document, 
                 .is_ok_and(|metadata| metadata.is_file() && metadata.len() > MAX_FILE));
     if uses_local_pdf_limit {
         let bytes = read_owned_local_pdf(file, page.is_some())?;
+        inspect(&bytes);
         drop(stage);
         return load_owned_pdf(bytes, page);
     }
@@ -79,6 +89,7 @@ pub(crate) fn load_selected(path: &Path, page: Option<u32>) -> Result<Document, 
     if bytes.len() as u64 > MAX_FILE {
         return Err("Drawing exceeds 128 MiB input limit".into());
     }
+    inspect(&bytes);
     drop(stage);
     match format {
         DrawingFormat::Pdf => load_owned_pdf(bytes, page),
@@ -138,7 +149,8 @@ pub fn load_bytes(format: DrawingFormat, bytes: &[u8]) -> Result<Document, Strin
     load_bytes_selected(format, bytes, None)
 }
 
-fn load_bytes_selected(
+/// Decode a selected original page without requiring a temporary file.
+pub fn load_bytes_selected(
     format: DrawingFormat,
     bytes: &[u8],
     page: Option<u32>,

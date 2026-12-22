@@ -1,7 +1,10 @@
 //! Context for fragmented stock in monochrome raster plans. A trace is
 //! never sufficient on its own. Every decision is a subset of an original
 //! measured strip, with additional independent, non-trace ink witnesses.
+pub(crate) mod apertures;
+pub(crate) mod outlined;
 mod partition;
+pub(crate) mod surveyed;
 pub(crate) use partition::{select_partition, thin_stock};
 
 use super::isolated_course::{occupied, overlap, rect};
@@ -101,6 +104,12 @@ fn observations(page: &PageScan, ds: &[WallDecision]) -> Vec<Part> {
             continue;
         }
         let Some(b) = bands.get(w) else { continue };
+        if w.source_ids
+            .iter()
+            .any(|s| s.starts_with("raster:trace:inclined-"))
+        {
+            continue;
+        }
         let trace = w.source_ids.iter().all(|s| s.starts_with("raster:trace:"));
         if !(trace || w.source_ids.iter().all(|s| s.starts_with("raster:face:")))
             || b.start != w.start

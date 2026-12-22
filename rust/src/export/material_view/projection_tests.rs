@@ -144,6 +144,7 @@ fn fixture() -> Scan {
     Scan {
         schema_version: "openplantrace.rust.scan.v56".into(),
         engine_version: "test".into(),
+        source_sha256: None,
         visual_classification: None,
         layer_profile: None,
         object_label_profile: None,

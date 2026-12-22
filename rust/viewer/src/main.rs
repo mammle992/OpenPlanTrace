@@ -28,6 +28,7 @@ const MIB: u64 = 1 << 20;
 #[derive(Clone)]
 struct Viewer {
     root: PathBuf,
+    legacy_files: bool,
     authority: String,
     scans: Arc<Semaphore>,
     reviews: Arc<review::Store>,
@@ -131,6 +132,25 @@ async fn document(
     UrlPath(kind): UrlPath<String>,
     Query(query): Query<FileQuery>,
 ) -> Result<Response, Error> {
+    if !viewer.legacy_files {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Local file routes are disabled. Upload a drawing on the native review page.",
+        ));
+    }
+    // Reject absolute, network, device and parent paths before touching disk.
+    if query.path.components().any(|part| {
+        !matches!(
+            part,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) || query.path.as_os_str().to_string_lossy().contains(':')
+    {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Use a relative path under the viewer root.",
+        ));
+    }
     // Resolve symlinks/junctions before checking the viewer's selected document root.
     let path = fs::canonicalize(viewer.root.join(query.path))
         .await
@@ -279,6 +299,16 @@ fn routes(state: Viewer) -> Router {
             post(review::upload).layer(DefaultBodyLimit::max(257 * MIB as usize)),
         )
         .route("/review/{id}", get(review::show))
+        .route(
+            "/review/{id}/edit",
+            get(review::edits::show)
+                .post(review::edits::update)
+                .layer(DefaultBodyLimit::max(129 * MIB as usize)),
+        )
+        .route(
+            "/review/{id}/note",
+            post(review::decisions::update).layer(DefaultBodyLimit::max(16 * MIB as usize)),
+        )
         .route("/review/{id}/{kind}", get(review::download))
         .route(
             "/api/health",
@@ -300,11 +330,13 @@ fn routes(state: Viewer) -> Router {
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let mut root = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut legacy_files = false;
     let mut port = 5077u16;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--root") => root = args.next().ok_or("missing viewer root")?.into(),
+            Some("--legacy-files") => legacy_files = true,
             Some("--port") => {
                 port = args
                     .next()
@@ -313,7 +345,7 @@ async fn main() -> Result<(), String> {
             }
             Some("-h" | "--help") => {
                 println!(
-                    "openplantrace-viewer [--root DIRECTORY] [--port PORT]\nServes the local review interface and scans on 127.0.0.1. Port 0 selects an available port."
+                    "openplantrace-viewer [--root DIRECTORY] [--port PORT] [--legacy-files]\nOpen the printed 127.0.0.1 address in your browser. Port 0 selects an available port. Verify your downloads before Ctrl+C stops the viewer.\nUpload drawings on the native review page. Local path requests are disabled by default. --legacy-files allows supported files under --root to be read through the legacy interface. Use a dedicated folder containing only files for review."
                 );
                 return Ok(());
             }
@@ -326,16 +358,25 @@ async fn main() -> Result<(), String> {
     }
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            format!("Cannot open local port {port}. Try --port 0 to select a free port. {e}")
+        })?;
     let authority = listener
         .local_addr()
         .map_err(|e| e.to_string())?
         .to_string();
     println!("OpenPlanTrace Viewer at http://{authority}");
+    if legacy_files {
+        eprintln!("Legacy local file access is enabled for supported files under --root.");
+    }
+    eprintln!(
+        "Open this address in your browser. Verify your downloads, then press Ctrl+C here to stop."
+    );
     axum::serve(
         listener,
         routes(Viewer {
             root,
+            legacy_files,
             authority,
             scans: Arc::new(Semaphore::new(1)),
             reviews: Arc::new(review::Store::default()),

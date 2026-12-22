@@ -18,9 +18,10 @@ mod exterior_paint_joints;
 mod exterior_thresholds;
 mod finite_paint_contacts;
 mod nominal_axis;
-mod paired_runs;
 mod painted_contact;
+mod paired_runs;
 mod stepped_jambs;
+pub(crate) mod v78;
 
 pub(crate) use paired_runs::{build_paired_runs, paired_runs_consistent};
 
@@ -81,6 +82,7 @@ pub enum ConnectionKind {
     BearingStockContact,
     WindowCornerContact,
     PanelJoint,
+    LayerTurn,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -956,6 +958,7 @@ impl Builder {
                     | ConnectionKind::BearingStockContact
                     | ConnectionKind::WindowCornerContact
                     | ConnectionKind::PanelJoint
+                    | ConnectionKind::LayerTurn
             ),
             adds_wall_material: false,
             requires_review: true,
@@ -967,6 +970,25 @@ impl Builder {
 /// Build a separate graph from a validated native scan. Observed walls, existing
 /// graph nodes, aperture measurements and placement material remain unchanged.
 pub fn build(page: &PageScan) -> Result<ConnectionPass, String> {
+    if let Some(pass) = page.exterior_connections.as_ref()
+        && pass.revision == 2
+        && v78::applicable(page)
+    {
+        // Page-only replay has no scan schema. A rejected step has no
+        // edge label to distinguish it from an older pass. Retain the
+        // historical graph only when it independently replays in full.
+        // Deep validation selects the algorithm by scan version instead.
+        if !pass
+            .edges
+            .iter()
+            .any(|edge| edge.evidence == v78::FLUSH_STEP)
+            && let Ok(historical) = v78::build(page)
+            && historical == *pass
+        {
+            return Ok(historical);
+        }
+        return v78::build_v80(page);
+    }
     if super::courses::claims(page) {
         return build_paired_runs(page);
     }
@@ -1485,7 +1507,14 @@ fn build_with_joint_paths(
     }
     profile.next("connection_body_contacts");
     let mut links = vec![];
-    let mut order: Vec<_> = (0..solids.len()).collect();
+    // The complete raster fit seats one stem on a measured face. Its
+    // trimmed axes receive only the replayable logical paths below.
+    let network_px = super::raster::apertures::network_scale(page);
+    let mut order: Vec<_> = if network_px.is_some() {
+        vec![]
+    } else {
+        (0..solids.len()).collect()
+    };
     order.sort_by(|&a, &b| {
         solids[a].rect().bbox()[0]
             .total_cmp(&solids[b].rect().bbox()[0])
@@ -1826,6 +1855,23 @@ fn build_with_joint_paths(
         evidence: "source_bounded_raster_interrupted_corner_seat",
     });
     profile.next("connection_source_paths");
+    let mut network_turns = Vec::new();
+    if let Some(px) = network_px {
+        for (i, a) in page.walls.iter().enumerate() {
+            for b in &page.walls[i + 1..] {
+                charge(&mut work, 1)?;
+                if let Some(path) = super::raster::apertures::network_turn(a, b, px) {
+                    network_turns.push(SourcePath {
+                        wall_ids: [a.id.clone(), b.id.clone()],
+                        path,
+                        source_ids: ids(a.source_ids.iter().chain(&b.source_ids).cloned()),
+                        kind: ConnectionKind::RasterCornerSeat,
+                        evidence: "source_bounded_raster_network_turn",
+                    });
+                }
+            }
+        }
+    }
     let mut panel_caps = HashSet::new();
     for mut proof in facade_paths
         .chain(shoulders)
@@ -1837,6 +1883,7 @@ fn build_with_joint_paths(
         .chain(masked_facade_corners)
         .chain(bearing_spine)
         .chain(interrupted_corners)
+        .chain(network_turns)
         .chain(panel_joints)
     {
         let mut path = proof.path;
@@ -1969,6 +2016,7 @@ fn build_with_joint_paths(
         j.wall_ids
             .iter()
             .all(|id| !bounded.contains(id.as_str()) && !core_decisions.contains_key(id.as_str()))
+            || super::raster::apertures::measured_turn(page, j)
     }) {
         let center = (joint.polygon[0] + joint.polygon[2]) * 0.5;
         let mut anchors = vec![];
@@ -3073,6 +3121,69 @@ mod tests {
                 opening_ids: vec![],
                 room_ids: vec![],
             });
+    }
+    #[test]
+    fn fitted_raster_turns_split_the_through_wall_but_keep_the_gap() {
+        for angle in [0_f64, 0.41, 2.73] {
+            let mut p = page();
+            p.pdf_input = Some(
+                serde_json::from_value(serde_json::json!({
+                    "route": "raster", "analysisRevision": 1,
+                    "vectorPrimitiveCount": 0, "sourceImageIds": ["photo"],
+                    "imageCoverage": 1., "renderWidth": 1000, "renderHeight": 1000,
+                    "threshold": 174, "rasterSourceIds": [], "bands": []
+                }))
+                .unwrap(),
+            );
+            let at = |x, y| {
+                Point::new(400., 400.)
+                    + Point::new(angle.cos(), angle.sin()) * x
+                    + Point::new(-angle.sin(), angle.cos()) * y
+            };
+            for (i, (a, b)) in [
+                (at(1., 0.), at(75., 0.)),
+                (at(199., 0.), at(125., 0.)),
+                (at(0., 5.), at(0., 95.)),
+                (at(200., 95.), at(200., 5.)),
+                (at(1., 100.), at(199., 100.)),
+                (at(100., 95.), at(100., 40.)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                wall(&mut p, &format!("pixel-band:1:{i}"), a, b, 10.);
+                let w = p.walls.last_mut().unwrap();
+                w.body = BodyEvidence::ParallelFaces;
+                w.source_ids = vec![format!("raster:{i}:a"), format!("raster:{i}:b")];
+                let ds = p.placement_decisions.as_mut().unwrap();
+                ds.last_mut().unwrap().reason = WallReason::SourceBoundedRasterNetwork;
+            }
+            p.primitives.clear();
+            let pass = build_scan_v61(&p).unwrap();
+            assert_eq!(pass.components.len(), 1);
+            assert!(pass.boundary_candidates.is_empty());
+            assert_eq!(pass.nodes.iter().filter(|n| n.degree == 1).count(), 3);
+            assert_eq!(pass.nodes.iter().filter(|n| n.degree == 3).count(), 1);
+            for tip in [at(75., 0.), at(125., 0.), at(100., 40.)] {
+                assert!(
+                    pass.nodes
+                        .iter()
+                        .any(|n| n.degree == 1 && n.position == tip)
+                );
+            }
+            let links: Vec<_> = pass
+                .edges
+                .iter()
+                .filter(|e| e.kind != ConnectionKind::Wall)
+                .collect();
+            assert_eq!(links.len(), 9);
+            assert!(links.iter().all(|e| {
+                e.kind == ConnectionKind::RasterCornerSeat
+                    && !e.adds_wall_material
+                    && !e.contributes_wall_material
+                    && e.source_ids.len() == 4
+            }));
+        }
     }
     fn house(angle: f64, split: bool, tiny_gap: bool) -> PageScan {
         let mut p = page();
