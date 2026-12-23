@@ -7,23 +7,36 @@
 
 **Turn a floor plan into editable walls, openings and room outlines.** OpenPlanTrace (OPT) scans vector, raster and mixed PDFs and ASCII DXF files. A local browser viewer shows the original PDF beside the proposed geometry. You can correct a doorway, join wall ends and export the result as JSON or vector SVG.
 
-**0.76.0-dev.3 | Rust source preview | Windows x64**
+**[Download OPT 0.76.0-dev.3 for Windows x64](https://github.com/mammle992/OpenPlanTrace/releases/download/v0.76.0-dev.3/OpenPlanTrace-0.76.0-dev.3-Windows-x64.zip)** | [Release notes](https://github.com/mammle992/OpenPlanTrace/releases/tag/v0.76.0-dev.3) | [SHA-256](https://github.com/mammle992/OpenPlanTrace/releases/download/v0.76.0-dev.3/SHA256SUMS.txt)
 
-Use the results for review. Check the scale, wall thickness, missing partitions and every opening against the drawing before using measurements.
+This experimental preview is unsigned. Check the scale, wall thickness, missing partitions and every opening against the drawing before using measurements.
+
+## How much does OPT find?
+
+OPT produced at least one ready wall on **81 of 81 development PDFs**. We tested one page per PDF. A ready wall is a proposed span you can review and edit.
+
+| Measured against the drawings | 0.76.0-dev.3 |
+| --- | ---: |
+| Marked wall length ready for placement | **76.44%**, up from 70.92% |
+| Vector / mixed / raster wall length ready | 87.87% / 70.76% / 55.42% |
+| Marked doors matched | 27.27% (27 of 99) |
+| Marked windows matched | 23.58% (25 of 106) |
+
+Wall coverage measures the length recovered along 199 marked sections on 60 plans. These figures describe the development set. They do not measure false positives or predict accuracy on a new project. **Check doors, windows and room boundaries manually.** [Full results and limitations](docs/validation.md)
 
 ## Run OPT on Windows
 
-**The current GitHub download contains source code.** There is no public Windows ZIP for this preview. [Download the source ZIP](https://github.com/mammle992/OpenPlanTrace/archive/refs/heads/main.zip), right-click it in File Explorer and choose **Extract All**. Open the inner `OpenPlanTrace-main` folder.
+1. [Download the Windows x64 ZIP](https://github.com/mammle992/OpenPlanTrace/releases/download/v0.76.0-dev.3/OpenPlanTrace-0.76.0-dev.3-Windows-x64.zip). No Rust installation is needed.
+2. Right-click the ZIP in File Explorer and choose **Extract All**. Open the extracted folder and double-click **openplantrace-viewer.exe**. Keep the console open.
+3. Choose **Try practice plan** in the browser. Look for **12 ready wall spans and two orange windows**. [Follow the walkthrough](#try-the-practice-drawing) to make and save your first correction.
 
-| What you see in the extracted folder | Where to start |
-| --- | --- |
-| `README.md`, `rust`, `samples` and `docs` | [Build from GitHub](#build-from-github) |
-| `openplantrace-viewer.exe` from a local build | [Run the Windows build](#run-the-windows-build) |
-| A working build on another computer | [Copy it to a second Windows PC](#use-a-second-windows-pc) |
+If your ZIP contains `rust` and `docs` but no executable, you downloaded the source. Use the Windows ZIP above or [build from GitHub](#build-from-github).
 
-The [older Windows releases](https://github.com/mammle992/OpenPlanTrace/releases) have different features and instructions.
+[Startup help](#run-the-windows-build) | [Another Windows PC](#use-a-second-windows-pc) | [Troubleshooting](#troubleshooting)
 
 ### Build from GitHub
+
+[Download the source ZIP](https://github.com/mammle992/OpenPlanTrace/archive/refs/heads/main.zip), choose **Extract All** and open the inner `OpenPlanTrace-main` folder.
 
 1. Install [Rust with rustup](https://rust-lang.org/tools/install/). On Windows, accept the C++ build tools prompt. If installing separately, choose **Desktop development with C++**, the MSVC x64 build tools and a Windows SDK. [Windows build prerequisites](https://rust-lang.github.io/rustup/installation/windows-msvc.html)
 2. Close old terminals. In File Explorer open the folder that contains **both** `rust` and `samples`. Click the address bar, type `powershell`, then press Enter. Check the folder and toolchain.
@@ -46,7 +59,7 @@ The [older Windows releases](https://github.com/mammle992/OpenPlanTrace/releases
 
 ### Run the Windows build
 
-1. For later runs, open `rust\viewer\target\release` in File Explorer. If you copied the viewer from another PC, open its destination folder instead.
+1. Open the extracted Windows ZIP folder in File Explorer. If you built from source, open `rust\viewer\target\release` instead.
 2. Double-click **openplantrace-viewer.exe**. Keep the console open. The viewer starts your browser on port 5077 or another free port. Each launch starts a separate review. Use the address in that console if the browser doesn't open.
 3. [Try the practice drawing](#try-the-practice-drawing). If the console closes or a DLL is missing, see [Troubleshooting](#troubleshooting).
 
@@ -54,7 +67,9 @@ For the scanner CLI, other operating systems and running the compiled programs a
 
 ## Use a second Windows PC
 
-The viewer runs on the PC that starts it. The address from a work computer only works on that computer. To try the viewer at home without installing Rust there, make a new folder and copy the following from your Windows x64 build.
+The viewer runs on the PC that starts it. To use it at home, copy the [Windows ZIP](https://github.com/mammle992/OpenPlanTrace/releases/download/v0.76.0-dev.3/OpenPlanTrace-0.76.0-dev.3-Windows-x64.zip) to that PC, extract it and start the viewer there. The address from a work computer only works on that computer.
+
+If you built from source, make a new folder and copy the following from your Windows x64 build.
 
 | Copy from the project folder | Purpose |
 | --- | --- |
@@ -85,7 +100,7 @@ Transfer that folder to the second Windows x64 PC, extract it first if zipped, t
 
 | Symptom | What to do |
 | --- | --- |
-| No program in the ZIP | The source ZIP contains Rust code. Follow [Build from GitHub](#build-from-github). |
+| No program in the ZIP | [Download the Windows build](#run-opt-on-windows) or [build from source](#build-from-github). |
 | The viewer does not start | In File Explorer, open the folder containing the viewer, type `powershell` in the address bar and press Enter. Run `.\openplantrace-viewer.exe --port 0 --no-browser`. Read the message there. |
 | `VCRUNTIME140.dll` missing | Install or repair the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170), then reopen the viewer. |
 | `cargo` is unknown or Rust is too old | Install rustup, open a new PowerShell window and run `rustup update stable`. Check `rustc --version`. |
@@ -100,6 +115,6 @@ Transfer that folder to the second Windows x64 PC, extract it first if zipped, t
 
 The Rust viewer adds editable walls and openings, undo, saved corrections and room reconstruction after edits. The scanner checks scale against dimension marks, recognizes more door and window symbols and improves wall continuity on some raster and mixed plans. The integration export can now flag openings with a supported wall end on each side for review. These links leave the physical gap clear.
 
-All 81 development PDFs produced at least one ready wall. The scanner covered 76.44% of the wall length marked on 60 of those plans. A drawing may still have missing walls, openings and room boundaries. [Test results and limitations](docs/validation.md)
+Version 0.76.0-dev.3 adds 38 ready spans on four mixed drawings while retaining the earlier placements. More wall material also left more disconnected ends. Check joins against the original before accepting a room outline.
 
 [CLI and tests](rust/README.md) · [Integration example](rust/INTEGRATION.md) · [History](docs/history.md) · [BSD 2-Clause license](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md)

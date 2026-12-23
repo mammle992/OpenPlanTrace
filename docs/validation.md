@@ -15,6 +15,8 @@ We ran dev.2 and dev.3 on the same selected page from each of 81 distinct PDFs. 
 | Marked wall length detected before placement | 88.56% | 92.13% |
 | Marked wall length ready for placement | 70.92% | 76.44% |
 | Wall marks at least 80% covered | 139/199 | 147/199 |
+| Marked doors matched | 27/99 (27.27%) | 27/99 (27.27%) |
+| Marked windows matched | 25/106 (23.58%) | 25/106 (23.58%) |
 | Mixed pages, marked length ready | 60.81% | 70.76% |
 | Vector pages, marked length ready | 87.87% | 87.87% |
 | Raster pages, marked length ready | 55.42% | 55.42% |
@@ -26,7 +28,7 @@ The fixed score weights 199 reference lines on 60 plans by length in PDF points.
 
 **Where to review the results.** The previously empty page now has 21 spans, but six full-edge contacts are still missing graph links. An earlier exterior analysis can still report no eligible material even though the final placement contains recovered walls. Use the final barriers and graph together. A short raster branch overshoots the printed edge by about 1.5 source pixels. One perpendicular crossing adds overlapping material at the joint. We found no new parallel duplicates.
 
-The four improved pages have no classified openings. Across the complete set, 284 door and 298 window observations were retained. The 582 detected opening strips stayed clear, with no new obstructions at the reference marks. Only 27 of 99 marked doors and 25 of 106 marked windows matched. A previously flagged window reference over a pier and one clear mark clipped by 0.49 points remain unresolved. All 259 historical false-wall checks and 20 additional guards stayed clear.
+The four improved pages have no classified openings. Across the complete set, 284 door and 298 window observations were retained. All 582 detected opening centre strips (up to 0.5 PDF points wide) stayed clear, with no new obstructions at the reference marks. These narrow checks cannot confirm clearance through the full wall thickness. The match rates above measure how many marked doors and windows the scanner found. The checks do not establish what fraction of all detections were correct. A previously flagged window reference over a pier and one clear mark clipped by 0.49 points remain unresolved. All 259 historical false-wall checks and 20 additional guards stayed clear.
 
 The Windows x64 comparison ran once per selected page with alternating build order and two workers. Mean time including startup and exports went from 0.635 to 0.632 seconds. Median time went from 0.401 to 0.426 seconds. Concurrent local work adds timing noise. This run does not establish a speedup.
 
@@ -80,7 +82,7 @@ One legacy window mark lies on the pier between two windows. We kept it in the d
 
 ## Where to check carefully
 
-- **Mixed and raster pages.** Through dev.2 the remaining empty drawing used the mixed route. In dev.3 every route produces at least one wall on every tested page. On an earlier generated test of 120 views, ordinary raster wall matches improved from 16 to 34 of 88. Severely degraded pages remained difficult. The stricter recovery target failed because door and window matches stayed at 45/156 and 46/150.
+- **Mixed and raster pages.** Through dev.2 the remaining empty drawing used the mixed route. In dev.3 all 81 selected pages produced a ready wall using their respective scan routes. On an earlier generated test of 120 views, ordinary raster wall matches improved from 16 to 34 of 88. Severely degraded pages remained difficult. The stricter recovery target failed because door and window matches stayed at 45/156 and 46/150.
 - **Opening symbols.** Page paint can obscure a door swing or suppress a real window. Inspect the original jambs and the full wall thickness before accepting a cut. A new scan can change an opening's ID, so reopen the original saved scan when restoring corrections.
 - **Corrections.** On three drawings, unrelated edits preserved the 53 room candidates and 32 between-room door connections. Eight conflicting wall connections on one large drawing were withheld during reconstruction. Check each affected boundary.
 - **Measurements.** Repeated or stacked dimension labels can conflict. Verify the scale against known dimensions and distinguish net floor area from area measured to wall axes.
