@@ -145,6 +145,79 @@ fn section(
     })
 }
 
+// Neither return beside a thin partition may be long enough to seed a
+// wall. Two complete windows in the same proof can establish *both*
+// limits, but only if a single filled tee actually spans their jambs.
+fn between(shape: &Shape, f: Frame, g: Frame, stem: &Wall, rows: &[Row]) -> Option<Wall> {
+    let Shape::Polyline {
+        points,
+        closed: true,
+        filled: true,
+    } = shape
+    else {
+        return None;
+    };
+    if points.len() != 8 || f.vertical != g.vertical || f.hi >= g.lo {
+        return None;
+    }
+    let at = |p| xy(p, f.vertical);
+    let (a, b) = (at(stem.start), at(stem.end));
+    if a.x != b.x {
+        return None;
+    }
+    let cap = |station: f64| {
+        segment_iter(shape).find_map(|(p, q)| {
+            let (p, q) = (at(p), at(q));
+            (p.x == q.x && (p.x - station).abs() < EPS).then_some((p.x, p.y.min(q.y), p.y.max(q.y)))
+        })
+    };
+    let (l, low, high) = cap(f.hi)?;
+    let (r, lo, hi) = cap(g.lo)?;
+    let t = high - low;
+    let axis = (high + low) * 0.5;
+    let h = stem.thickness * 0.5;
+    if low != lo
+        || high != hi
+        || ![f, g]
+            .iter()
+            .all(|w| (1.8..=3.8).contains(&(t / w.depth)) && (axis - w.axis).abs() < 0.04 * t)
+        || !(0.21..=0.44).contains(&(stem.thickness / t))
+        || (b.y - a.y).abs() < 3. * t
+        || ![a.x - h - l, r - a.x - h]
+            .iter()
+            .all(|d| (0.5..2.2).contains(&(d / t)))
+    {
+        return None;
+    }
+    // Verify the intact back, both returns and the two exposed faces of
+    // the stem. Corner order and the side carrying the stem can vary.
+    let (face, tip, back) = if a.y.min(b.y) == high {
+        (high, a.y.max(b.y), low)
+    } else if a.y.max(b.y) == low {
+        (low, a.y.min(b.y), high)
+    } else {
+        return None;
+    };
+    let edge = |p: Point, q: Point| {
+        segment_iter(shape).any(|(u, v)| {
+            let (u, v) = (at(u), at(v));
+            (p.distance(u) < EPS && q.distance(v) < EPS)
+                || (p.distance(v) < EPS && q.distance(u) < EPS)
+        })
+    };
+    let p = Point::new;
+    if !edge(p(l, back), p(r, back))
+        || !edge(p(l, face), p(a.x - h, face))
+        || !edge(p(r, face), p(a.x + h, face))
+        || ![a.x - h, a.x + h]
+            .iter()
+            .all(|&x| edge(p(x, face), p(x, tip)))
+    {
+        return None;
+    }
+    section(shape, points, at(p(l, axis)), at(p(r, axis)), t, stem, rows)
+}
+
 // A local widening (e.g. a service return) can interrupt the decomposition
 // of the outside wall even though its outer face is a single long PDF edge.
 // Inscribe only the established core between exactly matching sections.
@@ -263,6 +336,30 @@ pub(crate) fn proposed(page: &PageScan, rows: &[Row]) -> Vec<Row> {
     if work == 0 || out.len() + rows.len() > 256 {
         return vec![];
     }
+    // Append only. Keep earlier short sections and corner receipts stable,
+    // including sparse scans where an eraser removed a supporting stem.
+    for (stem, proof) in rows {
+        if out.len() + rows.len() >= 256 {
+            break;
+        }
+        let mut pair = proof
+            .iter()
+            .filter_map(|id| frames.get(ids.get(id.as_str())?).copied().flatten());
+        let (Some(f), Some(g), None) = (pair.next(), pair.next(), pair.next()) else {
+            continue;
+        };
+        let (f, g) = if f.lo < g.lo { (f, g) } else { (g, f) };
+        let source = ids[stem.source_ids[0].as_str()];
+        if let Some(w) = between(&ink[source].shape, f, g, stem, rows) {
+            let rect = corners(w.start, w.end, w.thickness);
+            if !out
+                .iter()
+                .any(|(q, _)| overlaps(rect, corners(q.start, q.end, q.thickness), EPS))
+            {
+                out.push((w, proof.clone()));
+            }
+        }
+    }
     out
 }
 
@@ -303,6 +400,65 @@ mod tests {
             points,
             closed: true,
             filled: true,
+        }
+    }
+
+    #[test]
+    fn paired_frames_require_a_matching_partition_and_an_unbroken_back_face() {
+        for vertical in [false, true] {
+            for scale in [0.125, 1., 4.5] {
+                for sign in [-1., 1.] {
+                    let p = |x, y| xy(Point::new(x, y * sign) * scale, vertical);
+                    let mut contour = vec![
+                        p(10., -5.),
+                        p(46., -5.),
+                        p(46., 5.),
+                        p(27., 5.),
+                        p(27., 40.),
+                        p(24., 40.),
+                        p(24., 5.),
+                        p(10., 5.),
+                    ];
+                    if sign < 0. {
+                        contour.reverse();
+                    }
+                    let f = Frame {
+                        sources: [0; 4],
+                        vertical,
+                        lo: -20. * scale,
+                        hi: 10. * scale,
+                        axis: 0.,
+                        depth: 4. * scale,
+                    };
+                    let g = Frame {
+                        lo: 46. * scale,
+                        hi: 76. * scale,
+                        ..f
+                    };
+                    let rows = [row(p(25.5, 5.), p(25.5, 40.), 3. * scale)];
+                    let shape = fill(contour.clone());
+                    let stem = &rows[0].0;
+                    let w = between(&shape, f, g, stem, &rows).unwrap();
+                    assert_eq!(
+                        (w.start, w.end, w.thickness),
+                        (p(10., 0.), p(46., 0.), 10. * scale)
+                    );
+                    let misaligned = Frame {
+                        lo: 45.99 * scale,
+                        ..g
+                    };
+                    assert!(between(&shape, f, misaligned, stem, &rows).is_none());
+                    let wrong_stem = row(p(25., 5.), p(25., 40.), 3. * scale);
+                    assert!(between(&shape, f, g, &wrong_stem.0, &rows).is_none());
+                    let blocked = [rows[0].clone(), (w, vec![])];
+                    assert!(between(&shape, f, g, stem, &blocked).is_none());
+                    if sign > 0. {
+                        contour
+                            .splice(1..1, [p(14., -5.), p(14., -4.9), p(15., -4.9), p(15., -5.)]);
+                        assert!(between(&fill(contour), f, g, stem, &rows).is_none());
+                    }
+                }
+            }
         }
     }
 

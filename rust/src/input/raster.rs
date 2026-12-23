@@ -1032,6 +1032,39 @@ pub(crate) fn validate_for_revision(
             return Err("pixel-derived face cannot claim authored pen or fill".into());
         }
     }
+    let mut dividers: HashSet<_> = raster
+        .iter()
+        .copied()
+        .filter(|id| id.starts_with("raster:divider:"))
+        .collect();
+    if !dividers.is_empty() {
+        for b in &info.bands {
+            if !b
+                .face_source_ids
+                .iter()
+                .any(|id| id.starts_with("raster:divider:"))
+            {
+                continue;
+            }
+            if revision < 86
+                || b.hatch.is_some()
+                || !(7.0..=100.).contains(&b.width_pixels)
+                || b.dark_fraction < 0.975
+                || b.mean_luma > 45.
+                || b.boundary_coverage.iter().any(|&e| e < 0.8)
+                || b.start.distance(b.end) <= 15. * b.thickness
+                || !b
+                    .face_source_ids
+                    .iter()
+                    .all(|id| dividers.remove(id.as_str()))
+            {
+                return Err("invalid measured raster divider".into());
+            }
+        }
+        if !dividers.is_empty() {
+            return Err("unpaired raster divider face".into());
+        }
+    }
     for b in &info.bands {
         if b.face_source_ids[0] == b.face_source_ids[1]
             || !b.start.finite()

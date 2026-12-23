@@ -1,6 +1,6 @@
 [package]
 name = "openplantrace-rs"
-version = "0.76.0-dev.2"
+version = "0.76.0-dev.3"
 edition = "2024"
 rust-version = "1.99"
 license = "BSD-2-Clause"

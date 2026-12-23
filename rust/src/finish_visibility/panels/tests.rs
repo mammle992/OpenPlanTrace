@@ -13,6 +13,44 @@ const A: &str = "pdf:p1:path:1:subpath:1";
 const B: &str = "pdf:p1:path:2:subpath:1";
 
 #[test]
+fn layerless_junction_tiles_are_private_and_fail_closed_on_a_cut() {
+    let mut h = PaintHistory::default();
+    let mut paths = vec![];
+    for i in 1..=3 {
+        let q = quad(4. * i as f64);
+        let [a, b, c, d] = q;
+        let id = |part: usize| format!("pdf:p1:path:{i}:subpath:{part}");
+        h.record_junction_tile(id(1), id(2), 2 * i, q);
+        for (j, points) in [vec![a, b, c], vec![a, c, d]].into_iter().enumerate() {
+            paths.push(Primitive {
+                id: id(j + 1),
+                layer: None,
+                layer_category_override: None,
+                stroke_width: None,
+                shape: Shape::Polyline {
+                    points,
+                    closed: true,
+                    filled: false,
+                },
+            });
+        }
+    }
+    let src = paths.iter().map(|p| (p.id.as_str(), p)).collect();
+    let mut v = h.clone().certify_with_optional(1, vec![], vec![]);
+    assert_eq!(v.visible_junction_tiles.len(), 3);
+    assert!(v.visible_panels.is_empty());
+    validate(&v, 1, &src).unwrap();
+    v.visible_junction_tiles[0].corners[1].x += 0.01;
+    assert!(validate(&v, 1, &src).is_err());
+    // Erase only inside the wall. Widths on its two faces can both survive.
+    let mut pale = h.clone();
+    pale.junction_mask(8, [4.2, 10., 5.8, 10.5]);
+    assert!(pale.visible_junction_tiles().is_none());
+    h.record_bounds(8, Point::new(4.2, 10.), Point::new(5.8, 10.5));
+    assert!(h.visible_junction_tiles().is_none());
+}
+
+#[test]
 fn only_later_covers_intersecting_material_cancel_a_panel() {
     let mut h = PaintHistory::default();
     h.record_bounds(1, Point::new(0., 10.), Point::new(2., 25.));

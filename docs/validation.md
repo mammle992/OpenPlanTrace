@@ -1,8 +1,38 @@
-# Validation for 0.76.0-dev.2
+# Validation for 0.76.0-dev.3
 
 **Experimental Windows x64 preview.** OpenPlanTrace proposes geometry for review. A page with one ready wall counts as a nonempty scan. That measure says nothing about how much of the building was recovered.
 
-## What changed in dev.2
+## What changed in dev.3
+
+The scanner now recognizes some walls drawn as paired triangles in a PDF spot colour. It also checks the visibility of dark wall cores behind text, requires a surviving jamb at a tiled T-junction and follows a solid raster partition when intersecting walls interrupt one of its edges. The built-in practice drawing now shows **12 ready spans and two windows**. Check the new pier between the two frames.
+
+We ran dev.2 and dev.3 on the same selected page from each of 81 distinct PDFs. We also ran a mixed derivative and a negative control separately. The comparison covered 415 exports and 332 deep validation checks. All 38 additional wall spans were checked against their source drawings. The earlier placements were retained. The other 77 PDFs and both companion inputs matched after normalizing the engine version and native schema fields.
+
+| Test | dev.2 | dev.3 |
+| --- | ---: | ---: |
+| Pages with at least one ready span | 80/81 | 81/81 |
+| Ready wall spans | 2,103 | 2,141 |
+| Marked wall length detected before placement | 88.56% | 92.13% |
+| Marked wall length ready for placement | 70.92% | 76.44% |
+| Wall marks at least 80% covered | 139/199 | 147/199 |
+| Mixed pages, marked length ready | 60.81% | 70.76% |
+| Vector pages, marked length ready | 87.87% | 87.87% |
+| Raster pages, marked length ready | 55.42% | 55.42% |
+| Separate groups in the wall graph | 893 | 926 |
+| Unconnected ends | 2,090 | 2,162 |
+| Room candidates / direct exterior rings | 76 / 7 | 76 / 7 |
+
+The fixed score weights 199 reference lines on 60 plans by length in PDF points. A ready wall can match within five degrees and half its thickness plus 1.5 points. Nine marks improved and none declined. All gains came from four mixed drawings. Excluding the largest contributor, coverage rose from 71.92% to 75.58%. These drawings guided development. Performance on unseen projects remains unmeasured.
+
+**Where to review the results.** The previously empty page now has 21 spans, but six full-edge contacts are still missing graph links. An earlier exterior analysis can still report no eligible material even though the final placement contains recovered walls. Use the final barriers and graph together. A short raster branch overshoots the printed edge by about 1.5 source pixels. One perpendicular crossing adds overlapping material at the joint. We found no new parallel duplicates.
+
+The four improved pages have no classified openings. Across the complete set, 284 door and 298 window observations were retained. The 582 detected opening strips stayed clear, with no new obstructions at the reference marks. Only 27 of 99 marked doors and 25 of 106 marked windows matched. A previously flagged window reference over a pier and one clear mark clipped by 0.49 points remain unresolved. All 259 historical false-wall checks and 20 additional guards stayed clear.
+
+The Windows x64 comparison ran once per selected page with alternating build order and two workers. Mean time including startup and exports went from 0.635 to 0.632 seconds. Median time went from 0.401 to 0.426 seconds. Concurrent local work adds timing noise. This run does not establish a speedup.
+
+The Windows build passed 1,177 scanner tests, 26 viewer tests and 108 scoring tests. Two optional development diagnostics were skipped. We compared 114 downloads with the original files and CLI exports through the local viewer server. That check included archived scans and fresh uploads. The viewer also restored older practice edits and notes and rejected mismatched PDFs. We have not verified installation on a fresh computer.
+
+## Earlier results for dev.2
 
 The [integration export](../rust/INTEGRATION.md) can now suggest which two wall ends support an observed opening. On four development drawings, nine doors and four windows gained review links. All 13 matched the original drawings. Each full opening was clear of placed material across the wall depth. Seven suggestions came from the same two-floor drawing. These suggestions leave the openings unresolved until a reviewer checks them. The 220 existing single-axis cuts and eight previous paired attachments were unchanged.
 
@@ -10,7 +40,7 @@ We replayed the same page of 81 PDFs plus two companion cases against dev.1. All
 
 Fresh scans can also retain a visible window when a small paint mark interrupts an adjacent wall section. The affected section stays out of placement. The synthetic paint checks improved from 58/62 to 62/62. In a separate set of 135 synthetic variants, placement remained byte-identical. We still miss some windows around erased corners. These are development tests. Accuracy on new projects remains unmeasured.
 
-## What you can reproduce
+### Reproducing the dev.2 checks
 
 Follow the [Windows guide](../README.md), then open the [five synthetic PDFs](../samples/self-test/README.md). The first two should each show one ready wall. The remaining three remove support for a finish and should show zero ready walls. Each has a separate door symbol and no enclosed room.
 
@@ -18,7 +48,7 @@ In the browser, we opened the practice drawing, added a door near a corner and u
 
 The first test build lost a corner when a new opening left a short piece of wall next to it. The corrected build passed 28 corner scenarios, including nine where the edit should remove the corner. It also retained all 64 supported corners across 14 synthetic layouts with different scales and rotations. Nine of the 28 scenarios still had a manual opening without a confirmed graph link. Check room boundaries after an edit, particularly where a doorway meets a corner or another opening.
 
-The clean checkout passed 1,161 scanner tests, 25 viewer tests and 108 Python scoring tests. Two development diagnostics were skipped. The Rust tests used the default features. For the Rust and scoring suites, see [test commands](../rust/README.md#test-this-checkout). The [review example](../rust/INTEGRATION.md) demonstrates why an importer should verify scale separately. The [previous public report](https://github.com/mammle992/OpenPlanTrace/blob/16501c22ace2ee6993381cb1426195ad721ddced/docs/validation.md) covers version 0.74.
+The dev.2 checkout passed 1,161 scanner tests, 25 viewer tests and 108 Python scoring tests. Two development diagnostics were skipped. The Rust tests used the default features. For the Rust and scoring suites, see [test commands](../rust/README.md#test-this-checkout). The [review example](../rust/INTEGRATION.md) demonstrates why an importer should verify scale separately. The [previous public report](https://github.com/mammle992/OpenPlanTrace/blob/16501c22ace2ee6993381cb1426195ad721ddced/docs/validation.md) covers version 0.74.
 
 ## Earlier comparison on the same development drawings
 
@@ -50,7 +80,7 @@ One legacy window mark lies on the pier between two windows. We kept it in the d
 
 ## Where to check carefully
 
-- **Mixed and raster pages.** The empty page was previously described as raster. It used the mixed route. All 15 raster pages, all 26 vector pages and 39 of 40 mixed pages produced at least one ready wall. On an earlier generated test of 120 views, ordinary raster wall matches improved from 16 to 34 of 88. Severely degraded pages remained difficult. The stricter recovery target failed because door and window matches stayed at 45/156 and 46/150.
+- **Mixed and raster pages.** Through dev.2 the remaining empty drawing used the mixed route. In dev.3 every route produces at least one wall on every tested page. On an earlier generated test of 120 views, ordinary raster wall matches improved from 16 to 34 of 88. Severely degraded pages remained difficult. The stricter recovery target failed because door and window matches stayed at 45/156 and 46/150.
 - **Opening symbols.** Page paint can obscure a door swing or suppress a real window. Inspect the original jambs and the full wall thickness before accepting a cut. A new scan can change an opening's ID, so reopen the original saved scan when restoring corrections.
 - **Corrections.** On three drawings, unrelated edits preserved the 53 room candidates and 32 between-room door connections. Eight conflicting wall connections on one large drawing were withheld during reconstruction. Check each affected boundary.
 - **Measurements.** Repeated or stacked dimension labels can conflict. Verify the scale against known dimensions and distinguish net floor area from area measured to wall axes.

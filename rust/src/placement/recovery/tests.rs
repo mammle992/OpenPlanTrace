@@ -74,6 +74,38 @@ fn only_empty_pages_recover_and_replay_requires_exact_sections() {
 }
 
 #[test]
+fn a_first_tiled_junction_retains_disjoint_fallback_and_blocks_duplicates() {
+    let mut page = drawing(1.);
+    let baseline = derive(&page);
+    let mut junction = baseline[..3].to_vec();
+    let at = Point::new(300., 300.);
+    for (i, (w, _)) in junction.iter_mut().enumerate() {
+        w.id = format!("junction-arm-{i}");
+        w.start = w.start + at;
+        w.end = w.end + at;
+    }
+    axis_resolution::record(&mut page, junction, WallReason::SourceBoundedWallSection).unwrap();
+    assert!(derive(&page).is_empty());
+    let v = page.finish_visibility.as_mut().unwrap();
+    v.visible_junction_tiles = v.visible_panels[..3].to_vec();
+    assert!(derive_version(&page, 85).is_empty());
+    assert_eq!(derive(&page), baseline);
+    let mut replay = page.clone();
+    append(&mut replay).unwrap();
+    assert!(rewind(&mut Cow::Borrowed(&replay), true).is_ok());
+    // Overlap one old body exactly. The other seven still qualify.
+    page.walls[0].start = baseline[0].0.start;
+    page.walls[0].end = baseline[0].0.end;
+    let reduced = derive(&page);
+    assert_eq!(reduced.len(), baseline.len() - 1);
+    assert!(
+        !reduced
+            .iter()
+            .any(|(w, _)| w.start == baseline[0].0.start && w.end == baseline[0].0.end)
+    );
+}
+
+#[test]
 fn masks_cannot_turn_two_facings_into_independent_walls() {
     let mut page = drawing(1.);
     let inventory = &mut page.finish_visibility.as_mut().unwrap().visible_panels;

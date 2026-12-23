@@ -17,7 +17,17 @@ pub(super) fn cover(
     let Some(clip) = g.clip.or(g.uncertain_clip) else {
         return;
     };
+    // Near-white pens are not literal PDF white, so the general knockout
+    // history can miss them. Carry their conservative bounds independently
+    // for neutral junction tiles. Only native contrasting ink is exempt.
+    let possible_mask = !matches!(g.stroke_ink,
+        Some(super::visibility::NativeInk::Gray([v])) if (0.0..0.8).contains(&f64::from_bits(v)))
+        && !matches!(g.stroke_ink, Some(super::visibility::NativeInk::Rgb(rgb))
+            if rgb.iter().all(|&v|(0.0..0.8).contains(&f64::from_bits(v))));
     if g.pen_width <= 0. || !g.pen_width.is_finite() {
+        if possible_mask {
+            history.junction_mask(order, [clip.l, clip.t, clip.r, clip.b]);
+        }
         history.local_cover(order, [clip.l, clip.t, clip.r, clip.b]);
         return;
     }
@@ -49,6 +59,9 @@ pub(super) fn cover(
             t: r.t - dy,
             b: r.b + dy,
         }) {
+            if possible_mask {
+                history.junction_mask(order, [bounds.l, bounds.t, bounds.r, bounds.b]);
+            }
             history.local_cover(order, [bounds.l, bounds.t, bounds.r, bounds.b]);
         }
     }

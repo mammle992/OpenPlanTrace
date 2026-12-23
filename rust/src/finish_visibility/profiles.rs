@@ -393,10 +393,19 @@ impl PaintHistory {
         let rect = section.footprint();
         let bounds = bbox(&rect).ok_or(())?;
         let mut anchor = false;
-        spend(work, self.local_covers.len())?;
-        if self.local_covers.iter().any(|&(later, b)| {
-            later > order && overlaps(bounds, b) && self.profile_pens.binary_search(&later).is_err()
-        }) {
+        // A zero-width PDF hairline, or a blended stroke without a
+        // general cover event, may still cross the actual solid.
+        spend(work, self.local_covers.len() + self.profile_hairlines.len())?;
+        if self
+            .local_covers
+            .iter()
+            .chain(&self.profile_hairlines)
+            .any(|&(later, b)| {
+                later > order
+                    && overlaps(bounds, b)
+                    && self.profile_pens.binary_search(&later).is_err()
+            })
+        {
             return Ok(false);
         }
         spend(work, self.events.len())?;

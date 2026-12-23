@@ -435,7 +435,7 @@ impl<T> VisibleFills<T> {
     }
 }
 
-fn triangle(path: &Subpath) -> Option<[Point; 3]> {
+pub(super) fn triangle(path: &Subpath) -> Option<[Point; 3]> {
     if path.curves != 0 {
         return None;
     }

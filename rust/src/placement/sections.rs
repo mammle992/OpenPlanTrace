@@ -58,6 +58,9 @@ fn derive(page: &PageScan, reason: WallReason, revision: u8) -> Vec<Row> {
             ("layer-section:", super::nested_interiors::recover)
         }
         WallReason::CompoundWallSection if empty && !raster => ("compound-body:", compound),
+        WallReason::SparseWallSection if empty && !raster && revision >= 86 => {
+            ("sparse-body:", super::sparse_recovery::recover_v86)
+        }
         WallReason::SparseWallSection if empty && !raster => {
             ("sparse-body:", super::sparse_recovery::recover)
         }
@@ -179,14 +182,26 @@ pub(crate) fn rewind_layers(
         "layered wall disagrees with surviving faces or measured frames",
     )
 }
-pub(crate) fn rewind(page: &mut Cow<'_, PageScan>, enabled: bool) -> Result<(), String> {
+fn legacy_sparse(page: &mut PageScan) -> Result<(), String> {
+    let reason = WallReason::SparseWallSection;
+    axis_resolution::record(page, derive(page, reason, 85), reason)
+}
+pub(crate) fn rewind(
+    page: &mut Cow<'_, PageScan>,
+    enabled: bool,
+    revision: u8,
+) -> Result<(), String> {
     for (prefix, reason, add) in STEPS.into_iter().rev() {
         grouped_hosts::rewind_frames(
             page,
             enabled,
             prefix,
-            |p| !derive(p, reason, crate::model::CURRENT_REVISION).is_empty(),
-            add,
+            |p| !derive(p, reason, revision).is_empty(),
+            if revision < 86 && reason == WallReason::SparseWallSection {
+                legacy_sparse
+            } else {
+                add
+            },
             "additional wall section disagrees with source, openings or visible placement",
         )?;
     }

@@ -38,6 +38,10 @@ fn metrics<'a>(doc: &'a Pdf, font: &'a Dictionary) -> Option<(u8, &'a [Object], 
     if widths.len() != usize::from(last.checked_sub(first)?) + 1 {
         return None;
     }
+    Some((first, widths, descriptor_box(doc, desc)?))
+}
+
+fn descriptor_box(doc: &Pdf, desc: &Dictionary) -> Option<[f64; 4]> {
     let bbox = numbers::<4>(obj(doc, desc.get(b"FontBBox").ok()?)?.as_array().ok()?)?;
     let [l, b, r, t] = bbox;
     let ascent = num(desc.get(b"Ascent").ok()?)?;
@@ -54,7 +58,111 @@ fn metrics<'a>(doc: &'a Pdf, font: &'a Dictionary) -> Option<(u8, &'a [Object], 
     {
         return None;
     }
-    Some((first, widths, bbox))
+    Some(bbox)
+}
+
+fn text_matrix(g: &Graphics, tm: Mat) -> Option<Mat> {
+    if g.tr != 0
+        || g.masked
+        || g.finish_clip_unsafe
+        || g.uncertain_clip.is_some()
+        || g.size <= 0.
+        || g.hscale == 0.
+        || ![g.size, g.hscale, g.rise, g.spacing, g.word_spacing]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 10000.)
+    {
+        return None;
+    }
+    let m = g.ctm.then(tm);
+    (m.det().is_finite() && m.det().abs() >= 1e-12).then_some(m)
+}
+
+/// A single Identity-H code starts at the independently positioned origin.
+/// There is no prior advance, kerning or decoding guess in this envelope.
+/// Restrict the proof to one embedded, explicitly mapped TrueType glyph.
+pub(super) fn single_cid_bounds(
+    doc: &Pdf,
+    font: &Dictionary,
+    g: &Graphics,
+    tm: Mat,
+    values: &[Object],
+) -> Option<[f64; 4]> {
+    let [text] = values else { return None };
+    let cid = u16::from_be_bytes(text.as_str().ok()?.try_into().ok()?);
+    let m = text_matrix(g, tm)?;
+    if cid == 0
+        || font.get(b"Type").ok()?.as_name().ok()? != b"Font"
+        || font.get(b"Subtype").ok()?.as_name().ok()? != b"Type0"
+        || font.get(b"Encoding").ok()?.as_name().ok()? != b"Identity-H"
+        || font.has(b"FontMatrix")
+        || font.has(b"CharProcs")
+        || font.has(b"Widths")
+    {
+        return None;
+    }
+    let [entry] = obj(doc, font.get(b"DescendantFonts").ok()?)?
+        .as_array()
+        .ok()?
+        .as_slice()
+    else {
+        return None;
+    };
+    let child = dict(doc, entry)?;
+    let base = font.get(b"BaseFont").ok()?.as_name().ok()?;
+    let info = dict(doc, child.get(b"CIDSystemInfo").ok()?)?;
+    if base.is_empty()
+        || base.len() > 127
+        || child.get(b"Type").ok()?.as_name().ok()? != b"Font"
+        || child.get(b"Subtype").ok()?.as_name().ok()? != b"CIDFontType2"
+        || child.get(b"BaseFont").ok()?.as_name().ok()? != base
+        || child.get(b"CIDToGIDMap").ok()?.as_name().ok()? != b"Identity"
+        || child.has(b"FontMatrix")
+        || child.has(b"CharProcs")
+        || info.get(b"Registry").ok()?.as_str().ok()? != b"Adobe"
+        || info.get(b"Ordering").ok()?.as_str().ok()? != b"Identity"
+        || info.get(b"Supplement").ok()?.as_i64().ok()? != 0
+    {
+        return None;
+    }
+    // Require positive width evidence for this exact code. Only the
+    // unambiguous single-array form is considered, in constant time.
+    let [first, widths] = obj(doc, child.get(b"W").ok()?)?.as_array().ok()?.as_slice() else {
+        return None;
+    };
+    let first = u16::try_from(first.as_i64().ok()?).ok()?;
+    let widths = obj(doc, widths)?.as_array().ok()?;
+    let width = num(widths.get(usize::from(cid.checked_sub(first)?))?)?;
+    if widths.len() > 65536 - usize::from(first) || width <= 0. || width > 8000. {
+        return None;
+    }
+    let desc = dict(doc, child.get(b"FontDescriptor").ok()?)?;
+    let name = desc.get(b"FontName").ok()?.as_name().ok()?;
+    // A descriptor can carry a six-uppercase-letter subset tag while both
+    // PDF font dictionaries use the same untagged name.
+    if !(name == base
+        || (name.len() == base.len() + 7
+            && name[..6].iter().all(u8::is_ascii_uppercase)
+            && name[6] == b'+'
+            && &name[7..] == base))
+        || desc.get(b"Type").ok()?.as_name().ok()? != b"FontDescriptor"
+        || desc.has(b"FontFile")
+        || desc.has(b"FontFile3")
+    {
+        return None;
+    }
+    let stream = obj(doc, desc.get(b"FontFile2").ok()?)?.as_stream().ok()?;
+    if stream.content.is_empty() || stream.dict.has(b"F") {
+        return None;
+    }
+    let advance = g.size * (width * 0.001) + g.spacing;
+    envelope(
+        g,
+        m,
+        descriptor_box(doc, desc)?,
+        advance.min(0.),
+        advance.max(0.),
+    )
 }
 
 /// `tm` is the start of the run, before processing any TJ adjustments.
@@ -65,24 +173,11 @@ pub(super) fn bounds(
     tm: Mat,
     values: &[Object],
 ) -> Option<[f64; 4]> {
-    if g.tr != 0
-        || g.masked
-        || g.finish_clip_unsafe
-        || g.uncertain_clip.is_some()
-        || values.len() > LIMIT
-        || g.size <= 0.
-        || g.hscale == 0.
-        || ![g.size, g.hscale, g.rise, g.spacing, g.word_spacing]
-            .iter()
-            .all(|v| v.is_finite() && v.abs() <= 10000.)
-    {
+    if values.len() > LIMIT {
         return None;
     }
-    let (first, widths, [l, b, r, t]) = metrics(doc, font)?;
-    let m = g.ctm.then(tm);
-    if !m.det().is_finite() || m.det().abs() < 1e-12 {
-        return None;
-    }
+    let m = text_matrix(g, tm)?;
+    let (first, widths, bbox) = metrics(doc, font)?;
     let mut n = 0usize;
     let (mut at, mut lo, mut hi) = (0f64, 0f64, 0f64);
     for value in values {
@@ -115,6 +210,10 @@ pub(super) fn bounds(
     if n == 0 {
         return None;
     }
+    envelope(g, m, bbox, lo, hi)
+}
+
+fn envelope(g: &Graphics, m: Mat, [l, b, r, t]: [f64; 4], lo: f64, hi: f64) -> Option<[f64; 4]> {
     // Include the font's entire box at every pen position. Add a full em
     // to a minimum [-1, 2] em box to cover bearings, hinting and rounding.
     let left = (lo + g.size * ((l * 0.001).min(-1.) - 1.)) * g.hscale;
@@ -159,6 +258,69 @@ mod tests {
         );
         g.size = 10.;
         (doc, font, g)
+    }
+
+    #[test]
+    fn cid_text_requires_one_positioned_glyph_in_an_identified_embedded_font() {
+        let (doc, simple, mut g) = setup();
+        let mut desc = dict(&doc, simple.get(b"FontDescriptor").unwrap())
+            .unwrap()
+            .clone();
+        desc.set("FontName", "ABCDEF+Test");
+        let child = dictionary! {
+            "Type"=>"Font", "Subtype"=>"CIDFontType2","BaseFont"=>"Test",
+            "CIDToGIDMap"=>"Identity","FontDescriptor"=>desc.clone(),
+            "CIDSystemInfo"=>dictionary!{
+                "Registry"=>Object::string_literal("Adobe"),
+                "Ordering"=>Object::string_literal("Identity"),"Supplement"=>0
+            },
+            "W"=>vec![12.into(),Object::Array(vec![400.into(),500.into()])]
+        };
+        let font = dictionary! {
+            "Type"=>"Font","Subtype"=>"Type0","BaseFont"=>"Test","Encoding"=>"Identity-H",
+            "DescendantFonts"=>vec![Object::Dictionary(child.clone())]
+        };
+        let values = [Object::string_literal(vec![0, 13])];
+        g.rise = 3.;
+        g.hscale = -0.5;
+        let tm = Mat([0., 1., -1., 0., 50., 60.]);
+        assert_eq!(
+            single_cid_bounds(&doc, &font, &g, tm, &values),
+            Some([17., 42.5, 67., 70.])
+        );
+        assert!(bounds(&doc, &font, &g, tm, &values).is_none());
+        let rejected = |font: &Dictionary, text: &[Object]| {
+            assert!(single_cid_bounds(&doc, font, &g, tm, text).is_none());
+        };
+        for text in [
+            vec![Object::string_literal(vec![0, 0])],
+            vec![Object::string_literal(vec![0, 14])],
+            vec![Object::string_literal(vec![0, 12, 0, 13])],
+            vec![Object::string_literal("!")],
+            vec![5.into(), values[0].clone()],
+            vec![values[0].clone(), values[0].clone()],
+        ] {
+            rejected(&font, &text);
+        }
+        let mut vertical = font.clone();
+        vertical.set("Encoding", "Identity-V");
+        rejected(&vertical, &values);
+        desc.set("FontName", "ABCDEf+Test");
+        for (key, obj) in [
+            ("CIDToGIDMap", Object::Null),
+            ("BaseFont", "Other".into()),
+            ("Subtype", "CIDFontType0".into()),
+            ("W", Object::Array(vec![12.into(), 13.into(), 500.into()])),
+            ("FontDescriptor", Object::Dictionary(desc)),
+        ] {
+            let mut bad = child.clone();
+            bad.set(key, obj);
+            let mut f = font.clone();
+            f.set("DescendantFonts", vec![Object::Dictionary(bad)]);
+            rejected(&f, &values);
+        }
+        g.finish_clip_unsafe = true;
+        assert!(single_cid_bounds(&doc, &font, &g, tm, &values).is_none());
     }
 
     #[test]

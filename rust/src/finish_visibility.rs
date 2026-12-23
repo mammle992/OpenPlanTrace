@@ -98,6 +98,10 @@ pub struct FinishVisibility {
     pub local_pens: Vec<crate::input::local_pen::Evidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visible_panels: Vec<VisiblePanel>,
+    /// Surviving layerless, neutral triangular pairs. Can only authorize
+    /// a face-traced junction, never general panel or wall placement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_junction_tiles: Vec<VisiblePanel>,
     /// Additional uninterrupted opaque quadrilateral fills. Does not authorize
     /// placement without independent shape and connection evidence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -135,6 +139,7 @@ impl FinishVisibility {
             layer_pen_widths: BTreeMap::new(),
             local_pens: vec![],
             visible_panels: vec![],
+            visible_junction_tiles: vec![],
             visible_core_ids: vec![],
             inset_core_ids: vec![],
             compound_sections: vec![],
@@ -778,6 +783,7 @@ impl PaintHistory {
             result.broad_strokes = self.visible_broad().unwrap_or_default();
             result.local_pens = self.visible_local().unwrap_or_default();
             result.visible_panels = self.visible_panels().unwrap_or_default();
+            result.visible_junction_tiles = self.visible_junction_tiles().unwrap_or_default();
             (result.visible_core_ids, result.inset_core_ids) =
                 self.visible_cores().unwrap_or_default();
             result.partition_cuts = self.partition_cuts(page_number);
@@ -864,6 +870,7 @@ impl PaintHistory {
             layer_pen_widths: BTreeMap::new(),
             local_pens: vec![],
             visible_panels: vec![],
+            visible_junction_tiles: vec![],
             visible_core_ids: vec![],
             inset_core_ids: vec![],
             compound_sections: vec![],
@@ -1011,6 +1018,7 @@ impl PaintHistory {
             layer_pen_widths: BTreeMap::new(),
             local_pens: vec![],
             visible_panels: vec![],
+            visible_junction_tiles: vec![],
             visible_core_ids: vec![],
             inset_core_ids: vec![],
             compound_sections: vec![],

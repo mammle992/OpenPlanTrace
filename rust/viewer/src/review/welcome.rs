@@ -13,7 +13,7 @@ const INTRO: &str = r##"<aside class="practice">
 <path fill="#21577d" fill-rule="evenodd" d="M27 12H67V22H37V70H87V73H37V137H27ZM102 12H142V22H125V59H122V22H102ZM177 12H217V137H207V73H157V70H207V22H177Z"/>
 <path fill="none" stroke="#bb610e" stroke-width="2" d="M67 17H102M142 17H177M68 14V20M101 14V20M143 14V20M176 14V20"/></svg>
 <h3>First time here?</h3>
-<p>Scan a built-in example. Look for 11 ready wall spans and two orange window marks.</p>
+<p>Scan a built-in example. Look for 12 ready wall spans and two orange window marks.</p>
 <form method="post" action="/review/upload" enctype="multipart/form-data">
 <input type="hidden" name="replace" value="none">
 <button name="practice" value="framed" type="submit">Try practice plan</button></form>

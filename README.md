@@ -7,7 +7,7 @@
 
 **Turn a floor plan into editable walls, openings and room outlines.** OpenPlanTrace (OPT) scans vector, raster and mixed PDFs and ASCII DXF files. A local browser viewer shows the original PDF beside the proposed geometry. You can correct a doorway, join wall ends and export the result as JSON or vector SVG.
 
-**0.76.0-dev.2 | Rust source preview | Windows x64**
+**0.76.0-dev.3 | Rust source preview | Windows x64**
 
 Use the results for review. Check the scale, wall thickness, missing partitions and every opening against the drawing before using measurements.
 
@@ -66,8 +66,8 @@ Transfer that folder to the second Windows x64 PC, extract it first if zipped, t
 
 ## Try the practice drawing
 
-1. Select **Try practice plan**. The viewer scans a built-in copy of [framed-walls.pdf](samples/framed-walls.pdf). Look for 11 ready wall spans and two orange window marks. Blue shows solid material. This sample has no enclosed room.
-2. Compare the top wall to the PDF. This preview misses the short section between the windows. The 11 walls needing review can overlap ready spans. Keep the counts separate.
+1. Select **Try practice plan**. The viewer scans a built-in copy of [framed-walls.pdf](samples/framed-walls.pdf). Look for 12 ready wall spans and two orange window marks. Blue shows solid material. This sample has no enclosed room.
+2. Compare the top wall to the PDF. The short blue section between the windows should meet the thin partition and stop at both window frames. The walls needing review can overlap ready spans. Keep the counts separate.
 3. To try a hypothetical door, choose **Edit plan** and **Add door or window**. Click two distinct points inside the thick left wall above the short partition. Leave some blue wall above the door. Check both coordinates, select **Door** and click **Add opening**. A green mark should span a clear gap. Check that the upper corners and both orange windows remain. Try **Undo last change**. Add the door again before saving.
 4. In **Edit plan**, choose **Save native scan** and **Download corrected JSON**. Use **Original scan and notes** to return. For a practice note, select **Investigate** on the scale item, enter a note and click **Save decision**. Use **Download local notes**. Verify the files in Downloads and keep your PDF alongside them.
 5. To switch drawings, select **Open another drawing**. If prompted, download changes and refresh. Under **Drawing or native scan**, choose a PDF or ASCII DXF. Confirm replacement and click **Replace and review**. A fresh session uses **Open and review**. File limit is 128 MiB each.
@@ -100,6 +100,6 @@ Transfer that folder to the second Windows x64 PC, extract it first if zipped, t
 
 The Rust viewer adds editable walls and openings, undo, saved corrections and room reconstruction after edits. The scanner checks scale against dimension marks, recognizes more door and window symbols and improves wall continuity on some raster and mixed plans. The integration export can now flag openings with a supported wall end on each side for review. These links leave the physical gap clear.
 
-On 81 development PDFs, 80 produced at least one ready wall. A drawing may still have missing walls, openings and room boundaries. [Test results and limitations](docs/validation.md)
+All 81 development PDFs produced at least one ready wall. The scanner covered 76.44% of the wall length marked on 60 of those plans. A drawing may still have missing walls, openings and room boundaries. [Test results and limitations](docs/validation.md)
 
 [CLI and tests](rust/README.md) · [Integration example](rust/INTEGRATION.md) · [History](docs/history.md) · [BSD 2-Clause license](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md)

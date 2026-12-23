@@ -17,9 +17,12 @@ pub struct VisiblePanel {
 #[derive(Clone, Default, Debug)]
 pub(super) struct Candidates {
     alias_pens: HashSet<usize>,
+    core_glyphs: HashMap<usize, [f64; 4]>,
     cores: Vec<(String, u64, [Point; 4])>,
     fills: Vec<(String, u64, Vec<Point>)>,
     pairs: Vec<(String, String, u64, [Point; 4])>,
+    junction_tiles: Vec<(String, String, u64, [Point; 4])>,
+    junction_masks: Vec<(u64, [f64; 4])>,
     ink: HashSet<u64>,
     text: HashMap<usize, [f64; 4]>,
     pens: HashSet<usize>,
@@ -124,6 +127,14 @@ impl Candidates {
 }
 
 impl PaintHistory {
+    // Single explicitly positioned CID glyphs are bounded independently.
+    // Do not change the older material and profile ledgers.
+    pub(crate) fn core_glyph(&mut self, index: usize, bounds: [f64; 4]) {
+        if self.panels.core_glyphs.len() < LIMIT {
+            self.panels.core_glyphs.insert(index, bounds);
+        }
+    }
+
     pub(crate) fn protect_core_pen(&mut self, first: usize) {
         if self
             .panels
@@ -162,6 +173,7 @@ impl PaintHistory {
                         || c.ink.contains(&e.order)
                         || c.pens.contains(&i)
                         || c.alias_pens.contains(&i)
+                        || c.core_glyphs.get(&i).is_some_and(|&b| !overlaps(bounds, b))
                         || c.text.get(&i).is_some_and(|&b| !overlaps(bounds, b))
                     {
                         continue;
@@ -243,6 +255,61 @@ impl PaintHistory {
         }
     }
 
+    pub(crate) fn record_junction_tile(
+        &mut self,
+        a: String,
+        b: String,
+        order: u64,
+        corners: [Point; 4],
+    ) {
+        if self.panels.junction_tiles.len() <= 512 {
+            self.panels.junction_tiles.push((a, b, order, corners));
+        }
+    }
+
+    pub(crate) fn junction_mask(&mut self, order: u64, bounds: [f64; 4]) {
+        let c = &mut self.panels;
+        if !c.junction_tiles.is_empty() && c.junction_masks.len() <= LIMIT {
+            c.junction_masks.push((order, bounds));
+        }
+    }
+    pub(super) fn visible_junction_tiles(&self) -> Option<Vec<VisiblePanel>> {
+        let tiles = &self.panels.junction_tiles;
+        let masks = &self.panels.junction_masks;
+        if self.exhausted || masks.len() > LIMIT || !(3..=512).contains(&tiles.len()) {
+            return None;
+        }
+        let mut work = MAX_WORK / 4;
+        let mut result = vec![];
+        'tile: for (a, b, order, corners) in tiles {
+            let bounds = bbox(corners)?;
+            work = work.checked_sub(self.events.len() + masks.len())?;
+            if masks
+                .iter()
+                .any(|&(later, mask)| later > *order && overlaps(mask, bounds))
+            {
+                continue;
+            }
+            for e in &self.events {
+                // Same-operation native fill and matching seam were checked
+                // in paired_stock. Never exempt a later white pen, image,
+                // uncertain paint, or an internal cut missing both faces.
+                if e.order > *order
+                    && !e.neutral_black
+                    && overlaps(bounds, e.bounds)
+                    && event_hits(corners, e, &mut work).ok()?
+                {
+                    continue 'tile;
+                }
+            }
+            result.push(VisiblePanel {
+                source_ids: vec![a.clone(), b.clone()],
+                corners: *corners,
+            });
+        }
+        (result.len() >= 3).then_some(result)
+    }
+
     pub(super) fn visible_panels(&self) -> Option<Vec<VisiblePanel>> {
         let c = &self.panels;
         if self.exhausted || c.fills.len() + c.pairs.len() > LIMIT || c.cost > MAX_WORK / 8 {
@@ -301,7 +368,7 @@ pub(super) fn validate(
     sources: &HashMap<&str, &crate::model::Primitive>,
 ) -> Result<(), String> {
     const ERR: &str = "invalid visible wall section";
-    if v.visible_panels.is_empty() {
+    if v.visible_panels.is_empty() && v.visible_junction_tiles.is_empty() {
         return Ok(());
     }
     if v.status != VisibilityStatus::Available || v.visible_panels.len() > LIMIT {
@@ -327,6 +394,30 @@ pub(super) fn validate(
             _ => None,
         }
     };
+    if !v.visible_junction_tiles.is_empty() {
+        if !(3..=512).contains(&v.visible_junction_tiles.len()) {
+            return Err(ERR.into());
+        }
+        let mut prior = None;
+        for t in &v.visible_junction_tiles {
+            let [a, b] = t.source_ids.as_slice() else {
+                return Err(ERR.into());
+            };
+            let (Some((oa, None, false, pa)), Some((ob, None, false, pb))) = (source(a), source(b))
+            else {
+                return Err(ERR.into());
+            };
+            if oa != ob
+                || prior.is_some_and(|before| before >= oa)
+                || !a.ends_with(":subpath:1")
+                || !b.ends_with(":subpath:2")
+                || paired_fill::rectangle(pa, pb) != Some(t.corners)
+            {
+                return Err(ERR.into());
+            }
+            prior = Some(oa);
+        }
+    }
     for panel in &v.visible_panels {
         let q = panel.corners;
         if !seen.insert((&panel.source_ids, q.map(crate::placement::point_key))) {

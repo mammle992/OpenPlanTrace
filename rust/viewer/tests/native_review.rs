@@ -532,9 +532,9 @@ fn practice_plan_runs_the_real_scanner_and_cannot_replace_an_active_review() {
     assert_eq!(sample.status, 303, "{}", sample.body);
     let url = sample.header("location");
     let page = server.get(url);
-    assert!(page.body.contains("11 ready walls") && page.body.contains("2 opening observations"));
+    assert!(page.body.contains("12 ready walls") && page.body.contains("2 opening observations"));
     let before = server.json(&format!("{url}/placement.json"));
-    assert_eq!(before["pages"][0]["barriers"].as_array().unwrap().len(), 11);
+    assert_eq!(before["pages"][0]["barriers"].as_array().unwrap().len(), 12);
     assert!(
         before["pages"][0]["openings"]
             .as_array()

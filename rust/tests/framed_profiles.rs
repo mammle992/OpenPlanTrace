@@ -105,7 +105,7 @@ fn empty(scan: &Scan) {
 
 #[test]
 fn an_invisible_rail_never_certifies_an_opening() {
-    assert_eq!(sections(&painted("/NormalInk gs", "", false)).len(), 9);
+    assert_eq!(sections(&painted("/NormalInk gs", "", false)).len(), 10);
     for rail in ["/ScreenInk gs", "/TransparentInk gs", "0.97 G"] {
         empty(&painted(rail, "", false));
     }
@@ -114,13 +114,13 @@ fn an_invisible_rail_never_certifies_an_opening() {
 #[test]
 fn painted_profiles_distinguish_dark_ink_from_a_local_eraser() {
     let original = scan("");
-    assert_eq!(sections(&original).len(), 9);
+    assert_eq!(sections(&original).len(), 10);
     let dark = scan("0 G 1 w 25 105 m 50 105 l S");
     assert_eq!(sections(&dark), sections(&original));
     assert_eq!(joints(&dark), joints(&original));
     let mut intact = sections(&original).to_vec();
     intact.retain(|s| !(s.start.x == 35. && s.start.y == 65.));
-    assert_eq!(intact.len(), 8);
+    assert_eq!(intact.len(), 9);
     for mask in [
         "1 G 1 w 25 105 m 50 105 l S",
         "0.97 G 1 w 25 105 m 50 105 l S",
@@ -192,7 +192,7 @@ fn an_erased_window_rail_cannot_support_the_chain() {
         empty(&scan(mask));
     }
     let remote = scan("q 85 145 4 4 re W n /Shade sh Q");
-    assert_eq!(sections(&remote).len(), 9);
+    assert_eq!(sections(&remote).len(), 10);
     assert_eq!(remote.pages[0].openings.len(), 2);
 }
 
@@ -261,7 +261,7 @@ fn check_cells(scan: &Scan, erased: Option<[f64; 2]>, wide: bool) {
         centers.push([126.5, 60.]);
     }
     let page = &export::placement(scan)["pages"][0];
-    assert_eq!(sections(scan).len(), if wide { 11 } else { 9 });
+    assert_eq!(sections(scan).len(), if wide { 11 } else { 10 });
     assert_eq!(
         joints(scan).len(),
         centers.len() - usize::from(erased.is_some())
@@ -282,6 +282,35 @@ fn check_cells(scan: &Scan, erased: Option<[f64; 2]>, wide: bool) {
     }
     for x in [85., 165.] {
         assert_eq!(material_count(page, [x, 60.]), 0);
+    }
+}
+
+#[test]
+fn short_stock_is_one_solid_between_frames_and_never_spans_a_knockout() {
+    let intact = scan("");
+    let placement = export::placement(&intact);
+    let page = &placement["pages"][0];
+    assert_eq!(intact.pages[0].openings.len(), 2);
+    for x in [105.01, 124., 126.5, 128.5, 144.99] {
+        assert_eq!(material_count(page, [x, 60.]), 1);
+        assert!(graph_at(page, [x, 60.]));
+    }
+    for x in [70.01, 85., 104.99, 145.01, 160., 179.99] {
+        assert_eq!(material_count(page, [x, 60.]), 0);
+    }
+    for mask in [
+        "1 g 111 56 2 1 re f",
+        "1 g 126 58 1 4 re f",
+        "1 G 0 w 134 58 m 134 61 l S",
+        "/ScreenInk gs 0 G 1 w 134 58 m 134 61 l S",
+        "1 g 126 74 1 3 re f",
+    ] {
+        let masked = scan(mask);
+        let placement = export::placement(&masked);
+        let page = &placement["pages"][0];
+        for x in [111., 126.5, 134.] {
+            assert_eq!(material_count(page, [x, 60.]), 0, "{mask}");
+        }
     }
 }
 
@@ -424,7 +453,7 @@ fn an_unsafe_later_pen_cannot_be_ignored_based_on_its_color() {
     for width in ["0", "1"] {
         let over = |state: &str| scan(&format!("q /{state} gs 0 G {width} w 88 54 m 88 70 l S Q"));
         let normal = over("NormalInk");
-        assert_eq!(sections(&normal).len(), 9);
+        assert_eq!(sections(&normal).len(), 10);
         assert_eq!(normal.pages[0].openings.len(), 2);
         for state in ["ScreenInk", "TransparentInk"] {
             let masked = over(state);

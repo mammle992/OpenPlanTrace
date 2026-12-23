@@ -1,6 +1,6 @@
 # Build the scanner and viewer
 
-The [Windows quick start](../README.md) covers the browser workflow. This page covers building **0.76.0-dev.2** from source and running the command line. Use the full checkout, including `docs/`, `samples/` and `tools/`. The Rust build embeds schemas and viewer assets. Run these commands from the folder containing the top-level README. The two Rust crates have separate Cargo manifests.
+The [Windows quick start](../README.md) covers the browser workflow. This page covers building **0.76.0-dev.3** from source and running the command line. Use the full checkout, including `docs/`, `samples/` and `tools/`. The Rust build embeds schemas and viewer assets. Run these commands from the folder containing the top-level README. The two Rust crates have separate Cargo manifests.
 
 ## Build once
 
@@ -57,12 +57,12 @@ The first page is 1. Omit `--scan-page` to scan the whole document. OPT selects 
 
 | File | Contents |
 | --- | --- |
-| `scan.json` and `scan.json.gz` | Native v85 source evidence and decisions. In the viewer, open the uncompressed JSON. Optionally attach the exact original PDF for comparison. |
+| `scan.json` and `scan.json.gz` | Native v86 source evidence and decisions. In the viewer, open the uncompressed JSON. Optionally attach the exact original PDF for comparison. |
 | `placement.json` | Proposed wall spans, openings, connection graph and reconstructed rooms. |
 | `connections.svg` | Zoomable graph when exterior connection data is available. Graph links across openings add no wall material. |
 | `walls.svg`, `openings.svg` | Separate inspection views. Use **Placement material** in the viewer to check the solid wall shape. |
 
-The first scanned page uses the SVG names above. Later pages add a prefix such as `page-2-`. OPT still reads earlier native scan versions through v84. Open scans without a source fingerprint alone for unverified review. Rescan the original drawing to edit it.
+The first scanned page uses the SVG names above. Later pages add a prefix such as `page-2-`. OPT still reads earlier native scan versions through v85. Open scans without a source fingerprint alone for unverified review. Rescan the original drawing to edit it.
 
 Keep the exact native JSON with any corrections. The original placement remains distinct from a corrected copy. For applications consuming proposed walls and openings, see the [integration example](INTEGRATION.md). Successful validation checks file consistency. Compare the result against the original drawing before applying it.
 

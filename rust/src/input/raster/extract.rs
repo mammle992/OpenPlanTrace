@@ -5,6 +5,7 @@
 use super::{RasterBand, RasterHatch, support};
 use crate::model::{Point, Primitive, Shape};
 mod course_receipts;
+mod divider;
 mod face_continuation;
 mod framing;
 mod glazing_cut;
@@ -1339,6 +1340,9 @@ pub(super) fn extract_with_residual_hatch(
                 shape: Shape::Line { start, end },
             });
         }
+    }
+    if unmarked {
+        divider::recover(&source_pixels, &faces, &mut primitives, &mut bands);
     }
     Ok(Extracted {
         pixel_swings,

@@ -11,6 +11,7 @@ mod panel_text;
 pub mod partition_batt_fragments;
 pub mod pocket_stock;
 mod rectangular_remainders;
+mod sampled_spot;
 mod strokes;
 pub mod terminal_stock;
 mod visibility;
@@ -22,6 +23,7 @@ use lopdf::{
     Dictionary, Document as Pdf, Encoding, LoadOptions, Object, ObjectId, content::Content,
 };
 pub(crate) use rectangular_remainders::validate as validate_paint_remainders;
+pub(crate) use sampled_spot::valid_sampled_triangle;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -303,6 +305,8 @@ struct Graphics {
     stroke_ink: Option<visibility::NativeInk>,
     fill_device: Option<strokes::Device>,
     fill_ink: Option<visibility::NativeInk>,
+    spot_fill: sampled_spot::Color,
+    spot_pen: sampled_spot::Color,
     // Unlayered bodies can use dark tint evidence. Never give an ICC alternate
     // authority to attest exact black pens, patterns, or material identity.
     // Named aliases are narrower than ICC alternate spaces. Only the new
@@ -371,6 +375,8 @@ impl Graphics {
             stroke_ink: Some(visibility::NativeInk::Gray([0])),
             fill_device: Some(strokes::Device::Gray),
             fill_ink: Some(visibility::NativeInk::Gray([0])),
+            spot_fill: Default::default(),
+            spot_pen: Default::default(),
             core_pen: None,
             core_outline: false,
             core_device: None,
@@ -636,6 +642,7 @@ struct Draw<'a> {
     placement_paint: visibility::RectangularFills,
     partition_paint: visibility::RectangularFills,
     placement_polygon_paint: visibility::VisibleFills,
+    spot: sampled_spot::Inventory,
     composite: composite::Tracker,
     neutral_strips: composite::Tracker,
     placement_remainders: rectangular_remainders::Tracker,
@@ -847,6 +854,7 @@ impl<'a> Draw<'a> {
         self.placement_paint.unknown(bounds);
         self.partition_paint.unknown(bounds);
         self.placement_polygon_paint.unknown(bounds);
+        self.spot.cover(bounds);
         self.composite.unknown(bounds);
         self.neutral_strips.unknown(bounds);
         if let Some(visible) = self.normalized_tile_visibility.active() {
@@ -1075,6 +1083,21 @@ impl<'a> Draw<'a> {
         {
             self.finish_history.layer_ink(events_before);
         }
+        // Device aliases use the same dark-ink test for filled paths and
+        // pens. Retain all uncertain paint as a potential eraser.
+        if fill
+            && !stroke
+            && g.fill
+            && g.fill_alpha == 1.
+            && !g.masked
+            && g.panel_state_safe
+            && !g.panel_overprint
+            && g.panel_intent
+            && !g.finish_clip_unsafe
+            && g.core_ink.is_some_and(visibility::NativeInk::dark_tint)
+        {
+            self.finish_history.protect_core_pen(events_before);
+        }
         // Smoothness changes how a curve is approximated, not its ink.
         // An opaque dark pen therefore cannot erase earlier dark material.
         if !fill
@@ -1135,6 +1158,7 @@ impl<'a> Draw<'a> {
         }
         // Separate v14 evidence: preserve the frozen rectangular tracker while
         // conservatively retiring nonrectangular receipts under later paint.
+        self.spot.paint(subs, g, fill, stroke, even_odd);
         if fill && g.fill_alpha != 0. {
             self.placement_polygon_paint
                 .paint_clipped(subs, g, even_odd, |_| true);
@@ -1259,6 +1283,23 @@ impl<'a> Draw<'a> {
                     }
                 }
             }
+        }
+        // The alternate colour of a spot ink is only a contrast hint. It
+        // never makes a native device fill, wall stock, or a text primitive.
+        if fill
+            && !stroke
+            && let [sub] = subs
+            && let Some(id) = self.spot.observe(&paint_id, g, sub)
+        {
+            return self.emit(
+                id,
+                layer,
+                Shape::Polyline {
+                    points: sub.ps.clone(),
+                    closed: true,
+                    filled: true,
+                },
+            );
         }
         let fill = fill && g.fill && g.fill_alpha > 0.;
         let stroke = stroke && g.stroke && g.stroke_alpha > 0. && !g.dashed;
@@ -1586,6 +1627,7 @@ impl<'a> Draw<'a> {
         let Some(font) = resource(self.doc, res, b"Font", &g.font).and_then(|o| dict(self.doc, o))
         else {
             if has_text {
+                self.spot.cover(g.clip.or(g.uncertain_clip));
                 finish::unknown_text(&mut self.finish_history, g, self.path_count * 2 + 1);
                 self.remainder_text(g, false);
                 self.contact_paint.text(g, false);
@@ -1605,6 +1647,7 @@ impl<'a> Draw<'a> {
             overlay.text(g, known_font);
         }
         if has_text {
+            self.spot.text(g, known_font);
             self.remainder_text(g, known_font);
             self.contact_paint.text(g, known_font);
             self.white_nested
@@ -1649,13 +1692,31 @@ impl<'a> Draw<'a> {
         {
             // A known dark glyph cannot clear an opaque dark section.
             self.finish_history.panel_pen(first_event);
+        } else if known_font
+            && has_text
+            && g.tr == 0
+            && g.fill
+            && g.fill_alpha == 1.
+            && !g.masked
+            && g.panel_state_safe
+            && !g.panel_overprint
+            && g.panel_intent
+            && !g.finish_clip_unsafe
+            && g.core_ink.is_some_and(visibility::NativeInk::dark_tint)
+        {
+            self.finish_history.protect_core_pen(first_event);
         } else if known_origin
             && known_font
             && has_text
             && self.finish_history.event_count() == first_event + 1
-            && let Some(bounds) = panel_text::bounds(self.doc, font, g, *tm, values)
         {
-            self.finish_history.panel_text(first_event, bounds);
+            if let Some(bounds) = panel_text::bounds(self.doc, font, g, *tm, values) {
+                self.finish_history.panel_text(first_event, bounds);
+            } else if let Some(bounds) =
+                panel_text::single_cid_bounds(self.doc, font, g, *tm, values)
+            {
+                self.finish_history.core_glyph(first_event, bounds);
+            }
         }
         let mut text = String::new();
         let mut advance = 0.;
@@ -1820,6 +1881,7 @@ impl<'a> Draw<'a> {
         let bounds = Rect::points(&footprint);
         let covered = bounds.and_then(|r| g.clip.or(g.uncertain_clip)?.intersect(r));
         if g.fill_alpha == 0. && (!g.pen_state_safe || g.masked) {
+            self.spot.cover(covered);
             self.composite.unknown(covered);
             self.neutral_strips.unknown(covered);
             self.terminal_stock.unknown(self.path_count, covered);
@@ -1903,6 +1965,10 @@ impl<'a> Draw<'a> {
         // Resource replacement of a device space makes cross-paint equality unknown.
         for space in [&mut g.stroke_device, &mut g.fill_device] {
             *space = space.and_then(|s| strokes::Device::native(self.doc, res, s.name()));
+        }
+        if strokes::Device::native(self.doc, res, b"DeviceRGB").is_none() {
+            g.spot_fill = Default::default();
+            g.spot_pen = Default::default();
         }
         if self.decoded > DOC_BUDGET {
             return Err("PDF expanded content budget exceeded".into());
@@ -2109,6 +2175,16 @@ impl<'a> Draw<'a> {
                         "k" | "K" => Some(b"DeviceCMYK"),
                         _ => None,
                     };
+                    let spot = if stroke {
+                        &mut g.spot_pen
+                    } else {
+                        &mut g.spot_fill
+                    };
+                    if direct.is_some() {
+                        *spot = Default::default();
+                    } else {
+                        spot.select(a);
+                    }
                     let space: &[u8] = match direct {
                         Some(name) => name,
                         None if stroke => &g.stroke_space,
@@ -2151,6 +2227,12 @@ impl<'a> Draw<'a> {
                                     .add("Unsupported PDF tiling pattern: uncertain paint omitted");
                             }
                             false // Material patterns remain separate from solid drawing geometry.
+                        }
+                        b"Separation" if spot.resolved() => {
+                            self.warnings.add(
+                                "PDF sampled spot colour used only for visible triangle contrast",
+                            );
+                            false
                         }
                         _ => {
                             self.warnings
@@ -2263,6 +2345,7 @@ impl<'a> Draw<'a> {
                         None
                     };
                     if code == "CS" {
+                        g.spot_pen = Default::default();
                         g.core_pen = None;
                         g.core_outline = false;
                         g.stroke_device = device;
@@ -2273,6 +2356,7 @@ impl<'a> Draw<'a> {
                         g.black_pen = device.is_some();
                         g.profile_pen_dark = device.is_some();
                     } else {
+                        g.spot_fill = Default::default();
                         g.core_device = None;
                         g.core_ink = None;
                         g.fill_device = device;
@@ -2297,6 +2381,16 @@ impl<'a> Draw<'a> {
                             .and_then(|arr| arr.first())
                             .and_then(|o| o.as_name().ok());
                         let space = match family {
+                            Some(b"Separation") if a.len() == 1 && device.is_none() => {
+                                let color =
+                                    self.spot.space(self.doc, res, alias, &mut self.decoded);
+                                if code == "cs" {
+                                    g.spot_fill = color;
+                                } else {
+                                    g.spot_pen = color;
+                                }
+                                b"Separation".as_slice()
+                            }
                             Some(b"CalGray") => b"DeviceGray".as_slice(),
                             Some(b"CalRGB") => b"DeviceRGB".as_slice(),
                             // Alternate is the PDF-defined fallback when ICC transform is not applied.
@@ -2885,6 +2979,7 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             placement_paint: visibility::VisibleFills::new(page_bounds),
             partition_paint: visibility::VisibleFills::new(page_bounds),
             placement_polygon_paint: visibility::VisibleFills::new(page_bounds),
+            spot: sampled_spot::Inventory::new(page_bounds),
             composite: composite::Tracker::new(page_bounds),
             neutral_strips: composite::Tracker::strips(page_bounds),
             placement_remainders: rectangular_remainders::Tracker::new(page_bounds),
@@ -2950,7 +3045,7 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
         let white_nested_walls = draw.white_nested.finish(&draw.items);
         draw.finish_history.composite_paint_ids = draw.composite.finish();
         draw.finish_history.neutral_strip_ids = draw.neutral_strips.finish_strips();
-        let polygon_paint = draw.placement_polygon_paint.ids();
+        let mut polygon_paint = draw.placement_polygon_paint.ids();
         let placement_contact_paint =
             draw.contact_paint
                 .finish(&draw.items, number, &polygon_paint);
@@ -2993,6 +3088,8 @@ pub(super) fn read_document(doc: &Pdf, selected: Option<u32>) -> Result<Document
             draw.pocket_stock
                 .finish(&draw.items, &placement_paint_ids, number);
         let terminal_stock = draw.terminal_stock.finish(&draw.items, number);
+        draw.spot
+            .finish(&mut draw.items, &mut polygon_paint, draw.warnings);
         result.push(Page {
             finish_history: Some(draw.finish_history),
             pdf_input: None,
@@ -3057,10 +3154,106 @@ mod tests {
         b
     }
     #[test]
+    fn sampled_spot_triangles_keep_visible_native_ink_only() {
+        let mut d = Pdf::with_version("1.7");
+        let function = d.add_object(Stream::new(
+            dictionary! {
+                "FunctionType" => 0,
+                "Domain" => vec![0.into(), 1.into()],
+                "Range" => vec![0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()],
+                "Size" => vec![2.into()],
+                "BitsPerSample" => 8,
+            },
+            vec![255, 255, 255, 23, 27, 20],
+        ));
+        let res = dictionary! {
+            "ColorSpace" => dictionary! {
+                "Ink" => vec!["Separation".into(), "Plate".into(), "DeviceRGB".into(), function.into()],
+                "Hidden" => vec!["Separation".into(), "None".into(), "DeviceRGB".into(), function.into()]
+            },
+            "ExtGState" => dictionary! {
+                "State" => dictionary! {"OP"=>false, "op"=>false, "SM"=>0.02, "SA"=>true},
+                "Light" => dictionary! {"ca"=>0.5},
+                "Over" => dictionary! {"op"=>true},
+            }
+        };
+        let pair = "30 50 m 70 50 l 70 53 l f* 30 50 m 30 53 l 70 53 l f*";
+        for (before, after, count) in [
+            ("/Ink cs 1 scn", "", 2),
+            (
+                "/State gs /Ink cs 1 scn",
+                "/Ink CS 1 SCN 0.2 w 30 50 m 70 50 l S",
+                2,
+            ),
+            ("/Ink cs 1 scn q 1 g Q", "1 g 80 50 3 3 re f", 2),
+            ("/Ink cs 0 scn", "", 0),
+            ("/Ink cs 0.5 scn", "", 0),
+            ("/Hidden cs 1 scn", "", 0),
+            ("/Ink cs 1 scn 0 g", "", 0),
+            ("/Ink cs 1 scn /Light gs", "", 0),
+            ("/Ink cs 1 scn /Over gs", "", 0),
+            ("/Ink cs 1 scn 30 49 24 5 re W n", "", 0),
+            ("/Ink cs 1 scn", "1 g 42 48 3 7 re f", 0),
+            // A differently tinted dark pen end at the right jamb. Decimal
+            // transforms leave a sub-ulp contact. Real intrusions, white
+            // ink and uncertain opacity still withhold the covered half.
+            (
+                "/Ink cs 1 scn",
+                "q 1 0 0 1 69 0 cm .8 scn .999999 50.8 m .999999 51.3 l 7 51 l f Q",
+                2,
+            ),
+            (
+                "/Ink cs 1 scn",
+                "q 1 0 0 1 69 0 cm .8 scn .999 50.8 m .999 51.3 l 7 51 l f Q",
+                1,
+            ),
+            (
+                "/Ink cs 1 scn",
+                "q 1 0 0 1 69 0 cm 0 scn .999999 50.8 m .999999 51.3 l 7 51 l f Q",
+                1,
+            ),
+            (
+                "/Ink cs 1 scn",
+                "q 1 0 0 1 69 0 cm /Light gs .8 scn .999999 50.8 m .999999 51.3 l 7 51 l f Q",
+                1,
+            ),
+            ("/Ink cs 1 scn", "1 G 2 w 48 49 m 48 54 l S", 0),
+            ("/Ink cs 1 scn", "/Ink CS 0 SCN 2 w 48 49 m 48 54 l S", 0),
+        ] {
+            let body = format!("{before} {pair} {after}");
+            let scan = read(&bytes(&body, 90, res.clone(), d.clone())).unwrap();
+            let page = &scan.pages[0];
+            let ids = page.placement_polygon_paint_ids.as_ref().unwrap();
+            let marked = page
+                .primitives
+                .iter()
+                .filter(|p| p.id.contains(":opt:sampled-rgb:"))
+                .collect::<Vec<_>>();
+            assert_eq!(marked.len(), count, "{body}");
+            for p in marked {
+                assert!(valid_sampled_triangle(p));
+                assert!(ids.binary_search(&p.id).is_ok());
+                assert!(p.layer.is_none());
+                assert!(matches!(
+                    p.shape,
+                    Shape::Polyline {
+                        filled: true,
+                        closed: true,
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn device_alias_may_prove_ink_but_never_a_whiteout() {
         let res = dictionary! {"ColorSpace"=>dictionary!{"Dark"=>"DeviceRGB"}};
         for (ops, full, inset) in [
             ("", 1, 0),
+            ("/Dark cs 0 0 0 scn 40 50 3 3 re f", 1, 0),
+            ("/Dark cs 1 1 1 scn 40 50 3 3 re f", 0, 0),
+            ("/Dark cs 0 0 0 scn 40 50 3 3 re f 1 g 40 50 3 3 re f", 0, 0),
             ("1 g 40 50 3 3 re f", 0, 0),
             ("1 g 30 50 40 0.2 re f", 0, 1),
         ] {

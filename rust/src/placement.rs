@@ -53,6 +53,7 @@ pub(crate) mod capped_facade;
 mod capped_swing;
 mod cavity_cores;
 pub(crate) mod cavity_material;
+mod coincident_core;
 pub(crate) mod composite_stock;
 pub(crate) mod dark_stock;
 pub mod frame_axis;
@@ -96,6 +97,7 @@ mod staggered_cores;
 pub(crate) mod stepped_facade;
 pub(crate) mod stroked;
 pub(crate) mod stud_returns;
+mod tiled_junction;
 pub(crate) mod visible_stock;
 pub(crate) mod wall_layers;
 pub(crate) mod white_mitres;
@@ -178,6 +180,7 @@ pub enum WallReason {
     SourceBoundedInsulationWave,
     SourceBoundedParallelStrip,
     SourceBoundedStructuralFaces,
+    SourceBoundedCoincidentCore,
     SourceBoundedDarkStock,
     SourceBoundedVisibleStock,
     SourceBoundedFramedStock,
@@ -604,6 +607,10 @@ pub(crate) fn finalize_local(page: &PageScan, decisions: &mut [WallDecision], re
     }
     if revision >= 80 {
         raster::rim::clip(page, decisions);
+    }
+    if revision >= 86 {
+        coincident_core::recover(page, decisions);
+        tiled_junction::recover(page, decisions);
     }
     if revision >= 74 {
         shelving::demote(page, decisions);

@@ -7,6 +7,7 @@ use super::slabs;
 use crate::model::{BodyEvidence, PageScan, Point, Primitive, Shape, Wall};
 mod insulated;
 mod tessellated;
+mod triangles;
 
 #[derive(Clone, Copy)]
 struct Strip {
@@ -404,6 +405,15 @@ fn sections(ink: &[Primitive]) -> Vec<(Strip, Vec<usize>)> {
         }
     }
     out
+}
+
+pub(crate) fn recover_v86(page: &PageScan) -> Vec<(Wall, Vec<String>)> {
+    let previous = recover(page);
+    if previous.is_empty() {
+        triangles::recover(page)
+    } else {
+        previous
+    }
 }
 
 pub(crate) fn recover(page: &PageScan) -> Vec<(Wall, Vec<String>)> {

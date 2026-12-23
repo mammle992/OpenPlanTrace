@@ -23,6 +23,7 @@ pub use pdf::recessed_stock;
 pub use pdf::stepped_stock;
 #[doc(hidden)]
 pub use pdf::terminal_stock;
+pub(crate) use pdf::valid_sampled_triangle;
 pub(crate) use pdf::validate_contact_paint;
 pub(crate) use pdf::validate_paint_remainders;
 #[doc(hidden)]

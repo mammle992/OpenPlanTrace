@@ -110,9 +110,36 @@ fn derive_version(page: &PageScan, revision: u8) -> Vec<Row> {
         .filter(|(_, d)| d.status == WallStatus::Ready)
         .map(|(w, d)| (effective_wall(w, Some(d)), d))
         .collect::<Vec<_>>();
+    // A first tiled T must not suppress the independent facade hatching
+    // fallback. Replay the original reviews for proposal generation only.
+    // Keep all three actual bodies as obstacles below, including the stem.
+    let mut initial = Cow::Borrowed(initial);
+    if revision >= 86
+        && !ready.is_empty()
+        && page
+            .finish_visibility
+            .as_ref()
+            .is_some_and(|v| !v.visible_junction_tiles.is_empty())
+        && ready.iter().all(|(w, d)| {
+            d.reason == WallReason::SourceBoundedWallSection
+                && !w.id.starts_with(PREFIX)
+                && d.placement_extent.is_none()
+        })
+    {
+        for d in initial
+            .to_mut()
+            .iter_mut()
+            .filter(|d| d.status == WallStatus::Ready)
+        {
+            d.status = WallStatus::Review;
+            d.reason = WallReason::ConnectedWallNeedsReview;
+            d.support_source_ids.clear();
+        }
+    }
+    let fallback = ready.is_empty() || matches!(&initial, Cow::Owned(_));
     let mut continuations = vec![];
-    let mut rows = if ready.is_empty() {
-        proposals(page, initial, revision, &mut continuations)
+    let mut rows = if fallback {
+        proposals(page, &initial, revision, &mut continuations)
     } else if current
         && ready.len() == 1
         && ready[0].1.reason == WallReason::SupportedPhysicalEndpoints
@@ -124,8 +151,8 @@ fn derive_version(page: &PageScan, revision: u8) -> Vec<Row> {
     } else {
         return vec![];
     };
-    if current && ready.is_empty() && !rows.is_empty() {
-        rows.extend(divider::select(page, initial));
+    if current && fallback && !rows.is_empty() {
+        rows.extend(divider::select(page, &initial));
     }
     if rows.is_empty() || rows.len() > LIMIT {
         return vec![];

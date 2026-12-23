@@ -578,6 +578,39 @@ pub fn validate(s: &Scan) -> Result<(), String> {
         {
             return Err("visible cores require native scan v75".into());
         }
+        if revision < 86
+            && page
+                .primitives
+                .iter()
+                .any(|p| p.id.starts_with("raster:divider:"))
+        {
+            return Err("solid raster dividers require native scan v86".into());
+        }
+        if (revision < 86 || page.pdf_input.is_none())
+            && page
+                .finish_visibility
+                .as_ref()
+                .is_some_and(|v| !v.visible_junction_tiles.is_empty())
+        {
+            return Err("visible junction tiles require a native PDF scan v86".into());
+        }
+        // These triangles are an import-time visibility proof. Never reinterpret
+        // unverified spot paint as ordinary vector stock in an older save.
+        for source in &page.primitives {
+            if source.id.contains(":opt:sampled-rgb:")
+                && (revision < 86
+                    || !crate::input::valid_sampled_triangle(source)
+                    || !source
+                        .id
+                        .starts_with(&format!("pdf:p{}:", page.page_number))
+                    || !page
+                        .placement_polygon_paint_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.binary_search(&source.id).is_ok()))
+            {
+                return Err("invalid or unverified sampled triangle in native scan".into());
+            }
+        }
         if revision < 84
             && page
                 .finish_visibility
@@ -671,7 +704,11 @@ pub fn validate(s: &Scan) -> Result<(), String> {
             revision >= 77 && !specialized,
             revision,
         )?;
-        crate::placement::sections::rewind(&mut pre_continuations, revision >= 75 && !specialized)?;
+        crate::placement::sections::rewind(
+            &mut pre_continuations,
+            revision >= 75 && !specialized,
+            revision,
+        )?;
         crate::placement::recovery::rewind_version(
             &mut pre_continuations,
             revision >= 71 && !specialized,

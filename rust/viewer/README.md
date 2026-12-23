@@ -1,6 +1,6 @@
 # Local drawing review
 
-**OpenPlanTrace 0.76.0-dev.2** runs a viewer in your browser on this PC. Each launch starts a separate review session. Keep the terminal open while working.
+**OpenPlanTrace 0.76.0-dev.3** runs a viewer in your browser on this PC. Each launch starts a separate review session. Keep the terminal open while working.
 
 - **Source from GitHub** — Follow the Windows setup in the top-level README. In PowerShell, open the folder containing `rust` and `samples`. Run `cargo run --release --locked --manifest-path rust/viewer/Cargo.toml -- --port 0 --open`.
 - **Locally built Windows viewer** — Double-click **openplantrace-viewer.exe**. Windows opens the viewer in your browser. If the console closes, open PowerShell in the folder containing the program and run `.\openplantrace-viewer.exe --port 0 --no-browser`.
@@ -9,7 +9,7 @@ If no tab appears, copy the full address printed in the terminal into a browser 
 
 ## Try a practice edit
 
-Select **Try practice plan**. Look for 11 ready spans and two orange windows. Its original is `samples\framed-walls.pdf`. The additional 11 walls needing review are candidates. They can overlap the ready spans, so don't add those two counts together. Compare the short wall between the windows with the PDF. This build misses that part of the top wall.
+Select **Try practice plan**. Look for 12 ready spans and two orange windows. Compare the top wall with `samples\framed-walls.pdf`. The short blue section between the windows should meet the thin partition and stop at both window frames. Walls needing review can overlap ready spans, so keep those counts separate.
 
 Choose **Edit plan**, then **Add door or window**. Click twice inside the thick left wall above the short partition, once for each end of a hypothetical door. Select **Door** and **Add opening**. Verify a green mark spans the new gap. Try **Undo last change**. The practice PDF stays unchanged.
 
@@ -20,7 +20,7 @@ Choose **Edit plan**, then **Add door or window**. Click twice inside the thick 
 3. Choose **Investigate**, **Reject** or **Checked**. **Save decision** stores that item in memory. Saving another decision for the same item replaces the previous one. **Clear this decision and note** removes just that item when saved. These actions leave geometry, exports, scale and source files unchanged. Retain a copy of prior notes if you need history.
 4. Select **Download native scan** and **Download local notes**. Check your Downloads folder before replacing the review or pressing Ctrl+C in the terminal. To return later, open the saved native scan and optionally attach the original PDF. Under **Restore notes for this scan**, choose your notes and click **Restore** before entering new ones. Older v1 notes open as a read-only list if the scan and identifiers match. New v2 notes carry a checksum to detect accidental edits. It does not authenticate the author.
 
-The viewer reads native v85 and previous scan versions. Older scans without a source fingerprint open alone for unverified review. To edit those, rescan the drawing. If the generated native JSON exceeds 128 MiB, use the scanner CLI with `--scan-page 1` before starting corrections. Change the page number as needed. Check the resulting JSON fits the limit.
+The viewer reads native v86 and previous scan versions. Older scans without a source fingerprint open alone for unverified review. To edit those, rescan the drawing. If the generated native JSON exceeds 128 MiB, use the scanner CLI with `--scan-page 1` before starting corrections. Change the page number as needed. Check the resulting JSON fits the limit.
 
 ### Change drawings safely
 
@@ -34,7 +34,7 @@ An interactive Windows launch without arguments requests a browser tab. Argument
 
 Open **Edit plan** from a scan with a source fingerprint. Keep the original PDF open for comparison. The editor works on a separate copy. **Reject** in the review notes leaves geometry intact. Use **Remove** in the editor to exclude an item from the corrected copy.
 
-When you add a door near a corner, check the remaining wall between the opening and the turn. On new v85 scans, OPT can retain the original corner when the full end of the wall still meets it. A cut through that end removes its support. Older saved scans keep their original correction rules. To use the new rules on an older project, scan the original again and review your changes on that copy.
+When you add a door near a corner, check the remaining wall between the opening and the turn. On v85 and newer scans, OPT can retain the original corner when the full end of the wall still meets it. A cut through that end removes its support. Older saved scans keep their original correction rules. To use the new rules on an older project, scan the original again and review your changes on that copy.
 
 1. Under **Calibrate this page**, enter a known dimension and its length in drawing units, or supply millimetres per drawing unit. Check the scale on each page.
 2. Select a wall or opening in the drawing or list. Edit its coordinates, thickness or opening type. For a straight wall, **Connect to another endpoint** moves one end to the selected end of another wall. Confirm the join on the original and inspect any change to a doorway.

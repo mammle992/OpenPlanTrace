@@ -83,7 +83,18 @@ struct Issue {
 /// Re-read original page geometry, including image footprints and raster
 /// observations, before aligning a supplied PDF. Old digests alone cannot
 /// establish that a saved page actually came from that sheet.
+// The digest and the saved scan have already been checked. Only the
+// *freshly imported* inventory may contain additional revision-specific
+// measurements. Keep the complete older inventory, its order and its shapes.
+fn in_source_revision(id: &str, revision: u8) -> bool {
+    revision >= 86
+        || !(id.starts_with("raster:divider:")
+            || id.starts_with("pdf:") && id.contains(":opt:sampled-rgb:"))
+}
+
 pub(super) fn check_frames(scan: &Scan, bytes: &[u8]) -> Result<(), String> {
+    let revision = openplantrace_rs::model::native_scan_revision(&scan.schema_version)
+        .ok_or("Unknown native scan revision")?;
     let selected = (scan.pages.len() == 1).then(|| scan.pages[0].page_number);
     let doc = input::load_bytes_selected(input::DrawingFormat::Pdf, bytes, selected)?;
     for page in &scan.pages {
@@ -92,15 +103,19 @@ pub(super) fn check_frames(scan: &Scan, bytes: &[u8]) -> Result<(), String> {
             .iter()
             .find(|p| p.number == page.page_number)
             .ok_or("Original PDF page missing")?;
+        let imported = source
+            .primitives
+            .iter()
+            .filter(|p| in_source_revision(&p.id, revision));
         if page.pdf_input.is_none()
             || source.width != page.width
             || source.height != page.height
-            || source.primitives.len() != page.primitives.len()
+            || imported.clone().count() != page.primitives.len()
         {
             return Err("The selected page or frame does not match the source PDF.".into());
         }
         // IDs for text/image operators were document-relative before v76.
-        for (a, b) in source.primitives.iter().zip(&page.primitives) {
+        for (a, b) in imported.zip(&page.primitives) {
             if a.layer != b.layer
                 || a.stroke_width != b.stroke_width
                 || serde_json::to_vec(&a.shape).map_err(|e| e.to_string())?
@@ -551,6 +566,26 @@ pub(crate) async fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archived_overlay_uses_only_the_original_evidence_types() {
+        for id in [
+            "pdf:p2:path:8:subpath:1:opt:sampled-rgb:0000",
+            "raster:divider:5",
+        ] {
+            assert!(!in_source_revision(id, 84));
+            assert!(!in_source_revision(id, 85));
+            assert!(in_source_revision(id, 86));
+        }
+        for id in [
+            "pdf:p2:path:8:subpath:1",
+            "raster:face:5",
+            "pdf:p1:image:1",
+            "raster:divider-extra:1",
+        ] {
+            assert!(in_source_revision(id, 85));
+            assert!(in_source_revision(id, 86));
+        }
+    }
     #[test]
     fn placement_supports_and_material_edges_are_not_opening_links() {
         let page = serde_json::json!({

@@ -19,7 +19,7 @@ pub(super) fn gray(ink: NativeInk) -> bool {
     }
 }
 
-fn opaque_union(subs: &[Subpath], g: &Graphics) -> Option<[Point; 4]> {
+fn opaque_union(subs: &[Subpath], g: &Graphics, junction: bool) -> Option<[Point; 4]> {
     let [a, b] = subs else { return None };
     if !a.closed
         || !b.closed
@@ -42,14 +42,15 @@ fn opaque_union(subs: &[Subpath], g: &Graphics) -> Option<[Point; 4]> {
     if Some(ink) != g.stroke_ink {
         return None;
     }
-    // Restrict this additional source to neutral native ink which covers
-    // more than half of each channel. Keep ICC and spot aliases excluded.
+    // Keep ICC and spot aliases excluded. Layerless junctions have
+    // independent dark strokes and are certified in a separate ledger.
     let gray = match ink {
         NativeInk::Gray([v]) => f64::from_bits(v),
         NativeInk::Rgb([r, g, b]) if r == g && g == b => f64::from_bits(r),
         _ => return None,
     };
-    if !(0.0..0.5).contains(&gray) {
+    let limit = if junction { 0.8 } else { 0.5 };
+    if !(0.0..limit).contains(&gray) {
         return None;
     }
     let corners = paired_fill::rectangle(&a.ps, &b.ps)?;
@@ -70,10 +71,25 @@ pub(super) fn observe(
 ) {
     if fill
         && stroke
+        && layer.is_none()
+        && !g.panel_overprint
+        && g.panel_state_safe
+        && let Some(prefix) = path_id.strip_suffix(":subpath:1")
+        && let Some(corners) = opaque_union(subs, g, true)
+    {
+        history.record_junction_tile(
+            path_id.to_owned(),
+            format!("{prefix}:subpath:2"),
+            order,
+            corners,
+        );
+    }
+    if fill
+        && stroke
         && subs.len() == 2
         && layer.is_some_and(paired_fill::accepts)
         && let Some(prefix) = path_id.strip_suffix(":subpath:1")
-        && let Some(corners) = opaque_union(subs, g)
+        && let Some(corners) = opaque_union(subs, g, false)
     {
         history.record_panel_pair(
             path_id.to_owned(),
@@ -115,12 +131,20 @@ mod tests {
     #[test]
     fn only_an_exact_pair_has_no_hole() {
         let (mut paths, g) = example();
-        assert_eq!(opaque_union(&paths, &g), Some(g.clip.unwrap().corners()));
+        assert_eq!(
+            opaque_union(&paths, &g, false),
+            Some(g.clip.unwrap().corners())
+        );
         assert!(
-            opaque_union(&[paths[0].clone(), paths[1].clone(), paths[0].clone()], &g).is_none()
+            opaque_union(
+                &[paths[0].clone(), paths[1].clone(), paths[0].clone()],
+                &g,
+                false
+            )
+            .is_none()
         );
         paths[1].ps[0].y -= 0.001;
-        assert!(opaque_union(&paths, &g).is_none());
+        assert!(opaque_union(&paths, &g, false).is_none());
     }
 
     #[test]
@@ -146,7 +170,8 @@ mod tests {
         for mutate in bad {
             let mut altered = g.clone();
             mutate(&mut altered);
-            assert!(opaque_union(&paths, &altered).is_none());
+            assert!(opaque_union(&paths, &altered, false).is_none());
+            assert!(opaque_union(&paths, &altered, true).is_none());
         }
     }
 }
