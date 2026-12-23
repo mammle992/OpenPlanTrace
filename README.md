@@ -67,9 +67,9 @@ For the scanner CLI, other operating systems and running the compiled programs a
 
 ## Use a second Windows PC
 
-The viewer runs on the PC that starts it. To use it at home, copy the [Windows ZIP](https://github.com/mammle992/OpenPlanTrace/releases/download/v0.76.0-dev.3/OpenPlanTrace-0.76.0-dev.3-Windows-x64.zip) to that PC, extract it and start the viewer there. The address from a work computer only works on that computer.
+On the second PC, download and extract the [Windows ZIP](https://github.com/mammle992/OpenPlanTrace/releases/download/v0.76.0-dev.3/OpenPlanTrace-0.76.0-dev.3-Windows-x64.zip), then double-click **openplantrace-viewer.exe**. The viewer runs locally, so its browser address works only on the PC where you start it.
 
-If you built from source, make a new folder and copy the following from your Windows x64 build.
+If you built OPT from source, copy the following files and folders from your Windows x64 build into a new folder.
 
 | Copy from the project folder | Purpose |
 | --- | --- |
@@ -77,7 +77,7 @@ If you built from source, make a new folder and copy the following from your Win
 | `samples` | Original practice PDF for restoring a scan, plus other test drawings. |
 | `rust\target\release\openplantrace-rs.exe` | Optional terminal program. [Build the scanner separately](rust/README.md#build-once) if you need it. |
 
-Transfer that folder to the second Windows x64 PC, extract it first if zipped, then [start the viewer there](#run-the-windows-build). Leave private plans and scan outputs out of the folder. A standard MSVC build may need the Microsoft runtime listed below.
+Exclude private plans and scan outputs before transferring the folder to the second PC. If you compressed the folder, extract it before you [start the viewer](#run-the-windows-build). A standard MSVC build may require the Microsoft runtime listed under [Troubleshooting](#troubleshooting).
 
 ## Try the practice drawing
 
